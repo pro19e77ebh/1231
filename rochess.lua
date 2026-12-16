@@ -1914,31 +1914,75 @@ local function autoDelay(session)
     return delay
 end
 
--- ChessAssist value25/value139: the game's own board handler. Current RoChess
--- builds expose App.onBoardMove(from, to, promo, false) with a1=1..h8=64
--- indices; App.playMove(uci) and the older session.commit(...) are fallbacks.
--- onBoardMove may return false/nil even when the move was accepted, so the
--- caller confirms the move through session.ucis/version instead of the result.
+-- ChessAssist value25/value139: use the controller which owns the live board.
+-- Some current builds return a read-only facade from require(App), while the
+-- actual controller is reachable through the client function registry.
 local PROMO_CODES = {n = 2, b = 3, r = 4, q = 5}
 
-local function hasMoveHandler(app, session)
-    if type(app) == "table"
-        and (type(app.onBoardMove) == "function" or type(app.playMove) == "function") then
-        return true
-    end
-    return type(session) == "table" and type(session.commit) == "function"
+local function hasMoveHandler(app)
+    return type(app) == "table"
+        and (type(app.onBoardMove) == "function" or type(app.playMove) == "function")
 end
 
-local function moveHandler(session, app, preferred)
-    local order = {"onBoardMove", "playMove", "commit"}
-    for pass = 1, 2 do
-        for _, name in ipairs(order) do
-            local handler
-            if name == "commit" then
-                handler = type(session) == "table" and session.commit
-            elseif type(app) == "table" then
-                handler = app[name]
+local function isLiveController(value, session)
+    if type(value) ~= "table" or value.session ~= session then return false end
+    return type(value.onBoardMove) == "function" and type(value.playMove) == "function"
+        and type(value.setSession) == "function" and type(value.render) == "function"
+        and type(value.board) == "table"
+end
+
+local function controllerUpvalues(fn, session)
+    if type(debug) ~= "table" then return nil end
+    if type(debug.getupvalues) == "function" then
+        local ok, values = pcall(debug.getupvalues, fn)
+        if ok and type(values) == "table" then
+            for _, entry in pairs(values) do
+                -- getupvalues may return {name = value} or {value}; some
+                -- executors expose {name, value} records instead.
+                if isLiveController(entry, session) then return entry end
+                if type(entry) == "table" then
+                    local value = entry.value
+                    if value == nil then value = entry[2] end
+                    if isLiveController(value, session) then return value end
+                end
             end
+        end
+    end
+    if type(debug.getupvalue) == "function" then
+        for index = 1, 60 do
+            local ok, name, value = pcall(debug.getupvalue, fn, index)
+            if not ok or name == nil then break end
+            if isLiveController(value, session) then return value end
+        end
+    end
+    return nil
+end
+
+local function findLiveController(app, session)
+    if hasMoveHandler(app) then return app end
+    local getgc = globalValue("getgc")
+    if type(getgc) ~= "function" or type(session) ~= "table" then return app end
+    local ok, objects = pcall(getgc, true)
+    if not ok or type(objects) ~= "table" then
+        ok, objects = pcall(getgc)
+    end
+    if not ok or type(objects) ~= "table" then return app end
+    for _, value in pairs(objects) do
+        if isLiveController(value, session) then return value end
+    end
+    for _, value in pairs(objects) do
+        if type(value) == "function" then
+            local controller = controllerUpvalues(value, session)
+            if controller then return controller end
+        end
+    end
+    return app
+end
+
+local function moveHandler(app, preferred)
+    for pass = 1, 2 do
+        for _, name in ipairs({"onBoardMove", "playMove"}) do
+            local handler = type(app) == "table" and app[name]
             if type(handler) == "function" and (pass == 2 or name == preferred) then
                 return name, handler
             end
@@ -1949,7 +1993,7 @@ end
 local function commitMove(session, uci, app, preferred)
     local from, to = rules.indices[uci:sub(1, 2)], rules.indices[uci:sub(3, 4)]
     if not from or not to then return false, "Invalid move" end
-    local name, handler = moveHandler(session, app, preferred)
+    local name, handler = moveHandler(app, preferred)
     if not handler then return false, "Game API has no move handler" end
     local promo = PROMO_CODES[uci:sub(5, 5)] or 0
     -- One API call per attempt. Auto play verifies session state and rotates
@@ -1960,10 +2004,8 @@ local function commitMove(session, uci, app, preferred)
     local ok, err
     if name == "onBoardMove" then
         ok, err = pcall(handler, from, to, promo, false)
-    elseif name == "playMove" then
-        ok, err = pcall(handler, uci)
     else
-        ok, err = pcall(handler, session, from, to, promo, false)
+        ok, err = pcall(handler, uci)
     end
     if ok then return true, nil, name end
     warn("[Byster Hub] RoChess " .. name .. " failed: " .. tostring(err))
@@ -1975,7 +2017,19 @@ local function startAssistant(app)
     local stats, queued
     local turnClock = os.clock()
     local autoToken, autoKey, autoTries, autoBusy = 0, nil, 0, false
-    local autoHandler
+    local autoHandler, controller, controllerSession, lastControllerScan = nil, app, app.session, 0
+
+    local function liveController(session)
+        if session ~= controllerSession then
+            controller, controllerSession = app, session
+        end
+        if hasMoveHandler(controller) and controller.session == session then return controller end
+        local now = os.clock()
+        if now - lastControllerScan < 1 then return controller end
+        lastControllerScan = now
+        controller = findLiveController(app, session)
+        return controller
+    end
 
     local function clearAuto()
         autoToken += 1
@@ -2020,8 +2074,8 @@ local function startAssistant(app)
     scheduleAutoPlay = function()
         if not state.autoPlay or not best or not active then return end
         if autoKey == active.key then return end
-        if not hasMoveHandler(app, active.session) then
-            detail.Text = "Auto play: game API has no move handler"
+        if not hasMoveHandler(liveController(active.session)) then
+            detail.Text = "Auto play: no live board controller"
             return
         end
         autoToken += 1
@@ -2048,10 +2102,15 @@ local function startAssistant(app)
                 local version, ply = session.version, #pos.moves
                 tries += 1
                 autoTries = tries
-                local ok, err, handler = commitMove(session, uci, app, autoHandler)
-                autoHandler = handler == "onBoardMove" and "playMove"
-                    or handler == "playMove" and "commit" or "onBoardMove"
+                local target = liveController(session)
+                local ok, err, handler = commitMove(session, uci, target, autoHandler)
+                autoHandler = handler == "onBoardMove" and "playMove" or "onBoardMove"
                 if not ok then
+                    if tries < ASSIST.autoRetry then
+                        gameStatus.Text = "Move API failed, retrying…"
+                        task.wait(0.2)
+                        continue
+                    end
                     autoBusy = false
                     detail.Text = "Auto play: " .. tostring(err)
                     return
