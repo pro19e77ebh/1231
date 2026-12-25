@@ -64,7 +64,7 @@ local LP = Players.LocalPlayer
 --==============================================================
 -- log
 --==============================================================
-local LOG_FILE = "byster_swaga.log"
+local LOG_FILE = "byster_vd.log"
 local lines = {}
 local lastFlush = 0
 local function flush(force)
@@ -157,7 +157,7 @@ local UI_DEFAULTS = {
     tpLobby = false, tpOffset = 3, exitPoint = "Lobby (original)",
     hud = false,
     watermarkEnabled = false, watermarkSize = 15, watermarkPosition = "Top Right", watermarkColor = "White",
-    streamer = false, streamerName = "SwagaUser", streamerLevel = "999",
+    streamer = false, streamerName = "VdUser", streamerLevel = "999",
 }
 local state = {}
 for k, v in pairs(UI_DEFAULTS) do state[k] = v end
@@ -165,7 +165,7 @@ local DEFAULTS = UI_DEFAULTS
 
 ;ENGINE = (function()
 local function notify(msg, dur)
-    pcall(add, "SWAGA", tostring(msg))
+    pcall(add, "VD", tostring(msg))
 end
 _G["VD_Notify"] = notify
 local Players = game:GetService("Players")
@@ -5428,7 +5428,7 @@ function StreamerManager.new()
     local self = setmetatable({}, StreamerManager)
     self.OriginalName = LocalPlayer.Name
     self.OriginalDisplayName = LocalPlayer.DisplayName
-    self.fakeName = "SwagaUser"
+    self.fakeName = "VdUser"
     self.fakeLevel = "999"
     self.isSpoofing = false
     self.slots = {}
@@ -7516,7 +7516,7 @@ applyState = function()
     bool("streamer", function(v)
         if v then st:enableSpoofer() else st:disableSpoofer() end
     end)
-    str("streamerName", "SwagaUser", function(v) st:setFakeName(v) end)
+    str("streamerName", "VdUser", function(v) st:setFakeName(v) end)
     str("streamerLevel", "999", function(v) st:setFakeLevel(v) end)
 
     --==========================================================
@@ -12241,7 +12241,7 @@ local function createMenu(onUnloaded)
     addDef({ cat = 6, title = "Streamer Mode", icon = "player", key = "streamer",
         controls = {
             { type = "toggle", key = "streamer", label = "Enabled" },
-            { type = "textbox", label = "Fake name", placeholder = "SwagaUser", buttonLabel = "Set",
+            { type = "textbox", label = "Fake name", placeholder = "VdUser", buttonLabel = "Set",
                 onApply = function(text)
                     local value = tostring(text or ""):match("^%s*(.-)%s*$")
                     if value == "" then return "Enter a name" end
@@ -12259,7 +12259,7 @@ local function createMenu(onUnloaded)
                 end },
         },
         keywords = "streamer spoofer fake name level hide identity",
-        subFn = function() return tostring(state.streamerName or "SwagaUser") .. " · lvl " .. tostring(state.streamerLevel or "999") end })
+        subFn = function() return tostring(state.streamerName or "VdUser") .. " · lvl " .. tostring(state.streamerLevel or "999") end })
 
     -- HUD (7)
     addDef({ cat = 7, title = "Custom HUD", icon = "hud", key = "hud", keywords = "hud overlay custom gui" })
@@ -13377,4 +13377,4 @@ if not stopped and applyState then
     local okApply, errApply = pcall(applyState)
     if not okApply then add("APPLY", "initial apply error: " .. tostring(errApply), true) end
 end
-add("BOOT", "Byster SWAGA loaded", true)
+add("BOOT", "Byster VD loaded", true)
