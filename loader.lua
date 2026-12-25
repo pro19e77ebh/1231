@@ -1,9 +1,9 @@
 -- Byster Hub · cinematic startup loader. Standalone LocalScript for StarterPlayerScripts.
--- One loader for RoChess!, DOORS, SCP: Roleplay and Violence District: RoChess!,
--- SCP: Roleplay and Violence District are gated by their places lists (and by
--- universe ID for secondary places), DOORS is allowed only outside listed
--- games (no Place ID binding), and any other unbound script can add its own
--- places list here.
+-- One loader for RoChess!, DOORS, SCP: Roleplay, Violence District and
+-- Hypershot: RoChess!, SCP: Roleplay, Violence District and Hypershot are gated
+-- by their places lists (and by universe ID for secondary places), DOORS is
+-- allowed only outside listed games (no Place ID binding), and any other
+-- unbound script can add its own places list here.
 -- UI lives in the same protected container the in-game Byster Hub menu uses
 -- (gethui -> CoreGui -> PlayerGui): game scripts never see the loader's
 -- ScreenGui in PlayerGui, so client-side GUI scans stay quiet.
@@ -190,6 +190,29 @@ local entries = {
         accent = "FF7A5C",
         accent2 = "FFC06B",
     },
+    {
+        key = "hypershot",
+        name = "Hypershot",
+        title = "Hypershot",
+        publisher = "Frosted Studio",
+        universeId = 5995470825,
+        places = {
+            {id = 17516596118, name = "Hypershot"},
+        },
+        iconName = "HypershotIcon",
+        scriptUrl = "https://raw.githubusercontent.com/pro19e77ebh/1231/refs/heads/main/hypershot.lua",
+        chunkName = "@BysterHypershot",
+        -- Same build already published in this repo (commit 5b7ed8a, 26 Dec 2026, 231845 bytes).
+        -- Used only when scriptUrl fails to fetch or compile.
+        fallbackUrls = {
+            "https://raw.githubusercontent.com/pro19e77ebh/1231/5b7ed8a061bd31cb52e3f110ce64f47d1adc13f6/hypershot.lua",
+        },
+        assistant = "Hypershot assistant",
+        openText = "Hypershot is open",
+        startingText = "Starting the Hypershot helper…",
+        accent = "FF6B6B",
+        accent2 = "FFB36B",
+    },
 }
 local placeIndex = {}
 local fallbackEntry
@@ -232,7 +255,7 @@ local unsupported = {
     key = "hub",
     name = "Byster Hub",
     title = "Byster Hub",
-    publisher = "RoChess! · DOORS · SCP: Roleplay · Violence District",
+    publisher = "RoChess! · DOORS · SCP: Roleplay · Violence District · Hypershot",
     universeId = 0,
     places = {},
     iconName = "LoaderIcon",
