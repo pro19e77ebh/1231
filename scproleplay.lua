@@ -145,6 +145,7 @@ local config = {
     noclip = false,
     antiAfk = true,
     spoof = true,           -- humanoid WalkSpeed spoof for game scripts
+    -- Feature ports (activated from state in applyState)
     speedHack = false,
     speedMult = 15,
     antiSlowdown = false,
@@ -199,7 +200,7 @@ local UI_DEFAULTS = {
     antiNameTag = false, fallReducer = false,
     autoBuy = false, autoBuyItem = "M9", autoHatch = false,
     interactHack = false, interactPrompt = false,
-    
+    -- cosmetics
     cageSkin = "Default", crateSkin = "Default", bagSkin = "Default",
     backItem = "None", backHideHair = false, backHideClothes = false,
     killFxMaster = false, killEffect = "None", killFxSelf = false, killFxOthers = false,
@@ -316,6 +317,7 @@ local function sameTeam(plr, character)
     return false
 end
 
+--===== Silent-aim config helpers (own hook stays) =====
 local SA_HITBOXES = {
     "Head", "HumanoidRootPart", "Torso", "UpperTorso", "LowerTorso",
     "LeftUpperArm", "LeftLowerArm", "LeftHand", "RightUpperArm", "RightLowerArm", "RightHand",
@@ -1637,6 +1639,7 @@ local function antiAfkPulse()
 end
 
 --==============================================================
+-- Feature ports (plain Luau; Byster menu owns the UI)
 --==============================================================
 local F = (function()
 -- forward declarations shared between features
@@ -1654,6 +1657,7 @@ local function refreshCollision()
     end
 end
 
+-- ---- Auto Reload (ammo detection + reload remotes) ----
 local autoReloadLastPress = 0
 local ammoTool, ammoAt, ammoItems = nil, 0, {}
 local function getAmmoValue(tool)
@@ -1841,6 +1845,7 @@ local function updateScpEsp()
     end
 end
 
+-- ---- Teleport (path-replay tp) ----
 local teleportId = 0
 local function advancedTeleport(tx, ty, tz)
     local char = LP.Character or LP.CharacterAdded:Wait()
@@ -2196,6 +2201,7 @@ local function autoInteractStep()
     end
 end
 
+-- ---- Weapon skins (textures) ----
 local weaponSkinTextures = {
     ["Obsidian"] = "rbxassetid://6822193586", ["Gold"] = "rbxassetid://6822161361",
     ["Diamond"] = "rbxassetid://6822175471", ["Emerald"] = "rbxassetid://6822194233",
@@ -2462,6 +2468,7 @@ local function setFlingV2(on)
     refreshCollision()
 end
 
+-- ---- Fly ----
 local flyState = nil
 local flyGeneration = 0
 local flyRebind
@@ -2802,6 +2809,7 @@ return {
 end)()
 
 --==============================================================
+-- Cosmetics: SCP object skins, back accessories,
 -- kill/C4 effects and particle aura. Plain Luau, no extra hooks.
 --==============================================================
 local C = (function()
@@ -4214,6 +4222,7 @@ local function SetupExtraFx()
     end
     return api
 end
+-- ---- Particle Aura (own module API) ----
 local Aura = (function()
     local auraActive = false
     local auraColor = Color3.fromRGB(255, 255, 255)
@@ -9483,6 +9492,7 @@ heartConn = RunService.Heartbeat:Connect(function(dt)
         lastCollisionApply = now
         pcall(F.refreshCollision)
     end
+    -- Anti-Slowdown: keep real WalkSpeed at least 16
     if config.antiSlowdown and now - lastAntiSlow >= 0.1 then
         lastAntiSlow = now
         local hum = currentHumanoid()
