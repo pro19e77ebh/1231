@@ -1,8 +1,9 @@
 -- Byster Hub · cinematic startup loader. Standalone LocalScript for StarterPlayerScripts.
 -- One loader for RoChess!, DOORS, SCP: Roleplay and Violence District: RoChess!,
--- SCP: Roleplay and Violence District are gated by their places lists, DOORS is
--- allowed in any place (no Place ID binding), and any other unbound script can
--- add its own places list here.
+-- SCP: Roleplay and Violence District are gated by their places lists (and by
+-- universe ID for secondary places), DOORS is allowed only outside listed
+-- games (no Place ID binding), and any other unbound script can add its own
+-- places list here.
 -- UI lives in the same protected container the in-game Byster Hub menu uses
 -- (gethui -> CoreGui -> PlayerGui): game scripts never see the loader's
 -- ScreenGui in PlayerGui, so client-side GUI scans stay quiet.
@@ -153,6 +154,8 @@ local entries = {
         universeId = 1742264997,
         places = {
             {id = 5041144419, name = "SCP: Roleplay"},
+            {id = 6939657427, name = "SCP: Roleplay (700 players)"},
+            {id = 10953555034, name = "SCP: Roleplay VC"},
         },
         iconName = "ScpIcon",
         scriptUrl = "https://raw.githubusercontent.com/pro19e77ebh/1231/refs/heads/main/scproleplay.lua",
@@ -209,7 +212,19 @@ for _, item in ipairs(entries) do
     end
 end
 local function entryForPlace(placeId)
-    return placeIndex[placeId] or fallbackEntry
+    local direct = placeIndex[placeId]
+    if direct then return direct end
+    -- Same experience, secondary place (e.g. SCP: Roleplay VC / 700-player server):
+    -- match by universe so DOORS fallback never claims another place of a known game.
+    local ok, gameId = pcall(function() return Game.GameId end)
+    if ok and gameId then
+        for _, item in ipairs(entries) do
+            if not item.anyPlace and item.universeId == gameId then
+                return item
+            end
+        end
+    end
+    return fallbackEntry
 end
 local entry = entryForPlace(Game.PlaceId)
 local matched = entry ~= nil
