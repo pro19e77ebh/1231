@@ -1,7 +1,8 @@
 -- Byster Hub · cinematic startup loader. Standalone LocalScript for StarterPlayerScripts.
--- One loader for RoChess!, DOORS and SCP: Roleplay: RoChess! and SCP: Roleplay
--- are gated by their places lists, DOORS is allowed in any place (no Place ID
--- binding), and any other unbound script can add its own places list here.
+-- One loader for RoChess!, DOORS, SCP: Roleplay and Violence District: RoChess!,
+-- SCP: Roleplay and Violence District are gated by their places lists, DOORS is
+-- allowed in any place (no Place ID binding), and any other unbound script can
+-- add its own places list here.
 -- UI lives in the same protected container the in-game Byster Hub menu uses
 -- (gethui -> CoreGui -> PlayerGui): game scripts never see the loader's
 -- ScreenGui in PlayerGui, so client-side GUI scans stay quiet.
@@ -94,8 +95,8 @@ end
 -- Place/universe IDs and icons were read from the public Roblox API:
 -- Each script entry can list the places where it may run. DOORS has no Place
 -- ID binding at all: its entry sets anyPlace and stays the fallback for every
--- place not listed in another entry. RoChess and SCP: Roleplay are bound to
--- their places lists.
+-- place not listed in another entry. RoChess, SCP: Roleplay and Violence
+-- District are bound to their places lists.
 -- https://games.roblox.com/v1/games?universeIds=10773907070,2440500124,1742264997
 -- https://develop.roblox.com/v1/universes/10773907070/places?limit=100
 -- https://develop.roblox.com/v1/universes/1742264997/places?limit=100
@@ -167,6 +168,25 @@ local entries = {
         accent = "8CE6C6",
         accent2 = "C9F5E4",
     },
+    {
+        key = "violencedistrict",
+        name = "Violence District",
+        title = "Violence District",
+        publisher = "VIOLENCE DISTRICT",
+        universeId = 6739698191,
+        places = {
+            {id = 93978595733734, name = "Violence District"},
+            {id = 9245727061, name = "Ranked"},
+        },
+        iconName = "ViolenceIcon",
+        scriptUrl = "https://raw.githubusercontent.com/pro19e77ebh/1231/refs/heads/main/VIOLENCE.lua",
+        chunkName = "@BysterViolenceDistrict",
+        assistant = "Violence District assistant",
+        openText = "Violence District is open",
+        startingText = "Starting the Violence District helper…",
+        accent = "FF7A5C",
+        accent2 = "FFC06B",
+    },
 }
 local placeIndex = {}
 local fallbackEntry
@@ -197,12 +217,12 @@ local unsupported = {
     key = "hub",
     name = "Byster Hub",
     title = "Byster Hub",
-    publisher = "RoChess! · DOORS · SCP: Roleplay",
+    publisher = "RoChess! · DOORS · SCP: Roleplay · Violence District",
     universeId = 0,
     places = {},
     iconName = "LoaderIcon",
     chunkName = "@BysterHub",
-    assistant = "RoChess! · DOORS · SCP loader",
+    assistant = "RoChess! · DOORS · SCP · Violence loader",
     openText = "Unsupported place",
     startingText = "Starting the script…",
     accent = "FF9CBD",
