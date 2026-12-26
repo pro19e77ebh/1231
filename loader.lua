@@ -1,9 +1,9 @@
 -- Byster Hub · cinematic startup loader. Standalone LocalScript for StarterPlayerScripts.
--- One loader for RoChess!, DOORS, SCP: Roleplay, Violence District and
--- Hypershot: RoChess!, SCP: Roleplay, Violence District and Hypershot are gated
--- by their places lists (and by universe ID for secondary places), DOORS is
--- allowed only outside listed games (no Place ID binding), and any other
--- unbound script can add its own places list here.
+-- One loader for RoChess!, DOORS, SCP: Roleplay, Violence District,
+-- Hypershot and Forsaken: RoChess!, SCP: Roleplay, Violence District,
+-- Hypershot and Forsaken are gated by their places lists (and by universe ID
+-- for secondary places), DOORS is allowed only outside listed games (no Place
+-- ID binding), and any other unbound script can add its own places list here.
 -- UI lives in the same protected container the in-game Byster Hub menu uses
 -- (gethui -> CoreGui -> PlayerGui): game scripts never see the loader's
 -- ScreenGui in PlayerGui, so client-side GUI scans stay quiet.
@@ -96,11 +96,12 @@ end
 -- Place/universe IDs and icons were read from the public Roblox API:
 -- Each script entry can list the places where it may run. DOORS has no Place
 -- ID binding at all: its entry sets anyPlace and stays the fallback for every
--- place not listed in another entry. RoChess, SCP: Roleplay and Violence
--- District are bound to their places lists.
--- https://games.roblox.com/v1/games?universeIds=10773907070,2440500124,1742264997
+-- place not listed in another entry. RoChess, SCP: Roleplay, Violence District,
+-- Hypershot and Forsaken are bound to their places lists.
+-- https://games.roblox.com/v1/games?universeIds=10773907070,2440500124,1742264997,6739698191,5995470825,6331902150
 -- https://develop.roblox.com/v1/universes/10773907070/places?limit=100
 -- https://develop.roblox.com/v1/universes/1742264997/places?limit=100
+-- https://develop.roblox.com/v1/universes/6331902150/places?limit=100
 local entries = {
     {
         key = "rochess",
@@ -213,6 +214,34 @@ local entries = {
         accent = "FF6B6B",
         accent2 = "FFB36B",
     },
+    {
+        key = "forsaken",
+        name = "Forsaken",
+        title = "Forsaken",
+        publisher = "Forsaken Dev Team",
+        universeId = 6331902150,
+        places = {
+            {id = 18687417158, name = "Forsaken"},
+            {id = 83645629621104, name = "Forsaken [N]"},
+            {id = 86454545238517, name = "Forsaken [VC]"},
+            {id = 94626476208514, name = "Forsaken [Randomizer]"},
+            {id = 106560117662077, name = "Forsaken [2v12]"},
+            {id = 121734482848047, name = "Forsaken [Snowball FFA]"},
+        },
+        iconName = "ForsakenIcon",
+        scriptUrl = "https://raw.githubusercontent.com/pro19e77ebh/1231/refs/heads/main/forsaek.lua",
+        chunkName = "@BysterForsaken",
+        -- Pinned build of the same file (commit ed7f06b, 26 Dec 2026, 1194804 bytes).
+        -- Used only when scriptUrl fails to fetch or compile.
+        fallbackUrls = {
+            "https://raw.githubusercontent.com/pro19e77ebh/1231/ed7f06b528f65b4884146e45d42b540dbcea4aa2/forsaek.lua",
+        },
+        assistant = "Forsaken assistant",
+        openText = "Forsaken is open",
+        startingText = "Starting the Forsaken helper…",
+        accent = "B36BFF",
+        accent2 = "FF7AA8",
+    },
 }
 local placeIndex = {}
 local fallbackEntry
@@ -255,12 +284,12 @@ local unsupported = {
     key = "hub",
     name = "Byster Hub",
     title = "Byster Hub",
-    publisher = "RoChess! · DOORS · SCP: Roleplay · Violence District · Hypershot",
+    publisher = "RoChess! · DOORS · SCP: Roleplay · Violence District · Hypershot · Forsaken",
     universeId = 0,
     places = {},
     iconName = "LoaderIcon",
     chunkName = "@BysterHub",
-    assistant = "RoChess! · DOORS · SCP · Violence loader",
+    assistant = "RoChess! · DOORS · SCP · Violence · Hypershot · Forsaken loader",
     openText = "Unsupported place",
     startingText = "Starting the script…",
     accent = "FF9CBD",
