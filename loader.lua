@@ -1,9 +1,9 @@
 -- Byster Hub · cinematic startup loader. Standalone LocalScript for StarterPlayerScripts.
 -- One loader for RoChess!, DOORS, SCP: Roleplay, Violence District,
--- Hypershot and Forsaken: RoChess!, SCP: Roleplay, Violence District,
--- Hypershot and Forsaken are gated by their places lists (and by universe ID
--- for secondary places), DOORS is allowed only outside listed games (no Place
--- ID binding), and any other unbound script can add its own places list here.
+-- Hypershot, Forsaken and Bee Swarm Simulator: every bound game is gated by
+-- its places list (and by universe ID for secondary places), DOORS is allowed
+-- only outside listed games (no Place ID binding), and any other unbound script
+-- can add its own places list here.
 -- UI lives in the same protected container the in-game Byster Hub menu uses
 -- (gethui -> CoreGui -> PlayerGui): game scripts never see the loader's
 -- ScreenGui in PlayerGui, so client-side GUI scans stay quiet.
@@ -97,11 +97,12 @@ end
 -- Each script entry can list the places where it may run. DOORS has no Place
 -- ID binding at all: its entry sets anyPlace and stays the fallback for every
 -- place not listed in another entry. RoChess, SCP: Roleplay, Violence District,
--- Hypershot and Forsaken are bound to their places lists.
--- https://games.roblox.com/v1/games?universeIds=10773907070,2440500124,1742264997,6739698191,5995470825,6331902150
+-- Hypershot, Forsaken and Bee Swarm Simulator are bound to their places lists.
+-- https://games.roblox.com/v1/games?universeIds=10773907070,2440500124,1742264997,6739698191,5995470825,6331902150,601130232
 -- https://develop.roblox.com/v1/universes/10773907070/places?limit=100
 -- https://develop.roblox.com/v1/universes/1742264997/places?limit=100
 -- https://develop.roblox.com/v1/universes/6331902150/places?limit=100
+-- https://develop.roblox.com/v1/universes/601130232/places?limit=100
 local entries = {
     {
         key = "rochess",
@@ -242,6 +243,29 @@ local entries = {
         accent = "B36BFF",
         accent2 = "FF7AA8",
     },
+    {
+        key = "beeswarm",
+        name = "Bee Swarm Simulator",
+        title = "Bee Swarm Simulator",
+        publisher = "Onett",
+        universeId = 601130232,
+        places = {
+            {id = 1537690962, name = "Bee Swarm Simulator"},
+        },
+        iconName = "BeeSwarmIcon",
+        scriptUrl = "https://raw.githubusercontent.com/pro19e77ebh/1231/refs/heads/main/bbs.lua",
+        chunkName = "@BysterBeeSwarm",
+        -- Pinned build of the same file (commit a05dd9f, 26 Dec 2026, 342097 bytes).
+        -- Used only when scriptUrl fails to fetch or compile.
+        fallbackUrls = {
+            "https://raw.githubusercontent.com/pro19e77ebh/1231/a05dd9f4efe17352a2f8521003ba368812cc40ba/bbs.lua",
+        },
+        assistant = "Bee Swarm Simulator assistant",
+        openText = "Bee Swarm Simulator is open",
+        startingText = "Starting the Bee Swarm helper:",
+        accent = "FFD75E",
+        accent2 = "FFB347",
+    },
 }
 local placeIndex = {}
 local fallbackEntry
@@ -284,12 +308,12 @@ local unsupported = {
     key = "hub",
     name = "Byster Hub",
     title = "Byster Hub",
-    publisher = "RoChess! · DOORS · SCP: Roleplay · Violence District · Hypershot · Forsaken",
+    publisher = "RoChess! · DOORS · SCP: Roleplay · Violence District · Hypershot · Forsaken · Bee Swarm Simulator",
     universeId = 0,
     places = {},
     iconName = "LoaderIcon",
     chunkName = "@BysterHub",
-    assistant = "RoChess! · DOORS · SCP · Violence · Hypershot · Forsaken loader",
+    assistant = "RoChess! · DOORS · SCP · Violence · Hypershot · Forsaken · Bee Swarm Simulator loader",
     openText = "Unsupported place",
     startingText = "Starting the script…",
     accent = "FF9CBD",
@@ -563,7 +587,7 @@ icon:GetPropertyChangedSignal("IsLoaded"):Connect(syncIcon)
 icon.Image = rbxThumb(selected.universeId)
 syncIcon()
 
-label(panel,selected.title,155,10,216,35,24,text,bold)
+label(panel,selected.title,155,10,216,35,(#selected.title > 16) and 20 or 24,text,bold)
 label(panel,selected.publisher,156,45,216,20,13,muted)
 if entry then
     if entry.anyPlace then
