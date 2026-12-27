@@ -1,7 +1,7 @@
 -- Byster Hub · cinematic startup loader. Standalone LocalScript for StarterPlayerScripts.
 -- One loader for RoChess!, DOORS, SCP: Roleplay, Violence District,
--- Hypershot, Forsaken and Bee Swarm Simulator: every bound game is gated by
--- its places list (and by universe ID for secondary places), DOORS is allowed
+-- Hypershot, Forsaken, Bee Swarm Simulator and Evade: every bound game is gated
+-- by its places list (and by universe ID for secondary places), DOORS is allowed
 -- only outside listed games (no Place ID binding), and any other unbound script
 -- can add its own places list here.
 -- UI lives in the same protected container the in-game Byster Hub menu uses
@@ -97,12 +97,13 @@ end
 -- Each script entry can list the places where it may run. DOORS has no Place
 -- ID binding at all: its entry sets anyPlace and stays the fallback for every
 -- place not listed in another entry. RoChess, SCP: Roleplay, Violence District,
--- Hypershot, Forsaken and Bee Swarm Simulator are bound to their places lists.
--- https://games.roblox.com/v1/games?universeIds=10773907070,2440500124,1742264997,6739698191,5995470825,6331902150,601130232
+-- Hypershot, Forsaken, Bee Swarm Simulator and Evade are bound to their places lists.
+-- https://games.roblox.com/v1/games?universeIds=10773907070,2440500124,1742264997,6739698191,5995470825,6331902150,601130232,3647333358
 -- https://develop.roblox.com/v1/universes/10773907070/places?limit=100
 -- https://develop.roblox.com/v1/universes/1742264997/places?limit=100
 -- https://develop.roblox.com/v1/universes/6331902150/places?limit=100
 -- https://develop.roblox.com/v1/universes/601130232/places?limit=100
+-- https://develop.roblox.com/v1/universes/3647333358/places?limit=100
 local entries = {
     {
         key = "rochess",
@@ -186,6 +187,11 @@ local entries = {
         iconName = "ViolenceIcon",
         scriptUrl = "https://raw.githubusercontent.com/pro19e77ebh/1231/refs/heads/main/VIOLENCE.lua",
         chunkName = "@BysterViolenceDistrict",
+        -- Pinned build of the same file (commit 7f1a37d, 27 Dec 2026, 697187 bytes).
+        -- Used only when scriptUrl fails to fetch or compile.
+        fallbackUrls = {
+            "https://raw.githubusercontent.com/pro19e77ebh/1231/7f1a37d606809692c5e2de978ae9aff67d46a24f/VIOLENCE.lua",
+        },
         assistant = "Violence District assistant",
         openText = "Violence District is open",
         startingText = "Starting the Violence District helper…",
@@ -266,6 +272,38 @@ local entries = {
         accent = "FFD75E",
         accent2 = "FFB347",
     },
+    {
+        key = "evade",
+        name = "Evade",
+        title = "Evade",
+        publisher = "Hexagon Development Community",
+        universeId = 3647333358,
+        places = {
+            {id = 9872472334, name = "Evade"},
+            {id = 10324346056, name = "Big Team"},
+            {id = 10324347967, name = "Social Space"},
+            {id = 10662542523, name = "Casual"},
+            {id = 10808838353, name = "VC Only"},
+            {id = 11353528705, name = "Pro"},
+            {id = 70944249669056, name = "Freeze Tag"},
+            {id = 96537472072550, name = "Legacy Evade"},
+            {id = 99214917572799, name = "Custom Servers"},
+            {id = 121187466233357, name = "Exploding Presents"},
+        },
+        iconName = "EvadeIcon",
+        scriptUrl = "https://raw.githubusercontent.com/pro19e77ebh/1231/refs/heads/main/evade.lua",
+        chunkName = "@BysterEvade",
+        -- Pinned build of the same file (commit 29fa180, 27 Dec 2026, 356772 bytes).
+        -- Used only when scriptUrl fails to fetch or compile.
+        fallbackUrls = {
+            "https://raw.githubusercontent.com/pro19e77ebh/1231/29fa1803dd1ae8439d981ae2820ba462d849808b/evade.lua",
+        },
+        assistant = "Evade assistant",
+        openText = "Evade is open",
+        startingText = "Starting the Evade helper…",
+        accent = "FF5C8A",
+        accent2 = "FFB86B",
+    },
 }
 local placeIndex = {}
 local fallbackEntry
@@ -308,12 +346,12 @@ local unsupported = {
     key = "hub",
     name = "Byster Hub",
     title = "Byster Hub",
-    publisher = "RoChess! · DOORS · SCP: Roleplay · Violence District · Hypershot · Forsaken · Bee Swarm Simulator",
+    publisher = "RoChess! · DOORS · SCP: Roleplay · Violence District · Hypershot · Forsaken · Bee Swarm Simulator · Evade",
     universeId = 0,
     places = {},
     iconName = "LoaderIcon",
     chunkName = "@BysterHub",
-    assistant = "RoChess! · DOORS · SCP · Violence · Hypershot · Forsaken · Bee Swarm Simulator loader",
+    assistant = "RoChess! · DOORS · SCP · Violence · Hypershot · Forsaken · Bee Swarm Simulator · Evade loader",
     openText = "Unsupported place",
     startingText = "Starting the script…",
     accent = "FF9CBD",
@@ -1154,6 +1192,12 @@ action.Activated:Connect(function()
         end
         report(index == 1 and "Fetching script…" or "Trying fallback build…", pink)
         local fetched, source = pcall(function()
+            if index == 1 then
+                -- Cache-buster: bypass a stale CDN copy of the main build.
+                local busted = url .. (url:find("?") and "&" or "?") .. "_=" .. tostring(os.time())
+                local okBust, body = pcall(function() return Game:HttpGet(busted) end)
+                if okBust and type(body) == "string" and #body > 0 then return body end
+            end
             return Game:HttpGet(url)
         end)
         if entryForPlace(Game.PlaceId) ~= entry then
@@ -1167,19 +1211,46 @@ action.Activated:Connect(function()
         else
             setLaunchStage(.75, "Compiling script…", "Preparing the downloaded build for launch…")
             report("Compiling script…", pink)
-            -- Remove the non-Luau banner and duplicated plain-source tail from this obfuscated file.
+            -- Remove the non-Luau banner and duplicated plain-source tail from obfuscated builds.
+            -- Clean builds (normal Luau source) pass through untouched; malformed leading
+            -- banner lines such as a bare "-" are skipped instead of breaking the compile.
             local banner = "- - - Obfuscator by TryHarder"
-            if source:sub(1,#banner) == banner then
-                local firstLine = source:find("\n",1,true)
-                if firstLine then
-                    source = source:sub(firstLine+1)
-                    local duplicate = source:find("\nlocal Players = game:GetService(\"Players\")",1,true)
-                    if duplicate then source = source:sub(1,duplicate-1) end
-                else
-                    source = ""
+            local tries = {}
+            local cleaned = source
+            if cleaned:sub(1,3) == "\239\187\191" then
+                cleaned = cleaned:sub(4)
+            end
+            local firstLine, rest = cleaned:match("^([^\r\n]*)[\r\n]+(.*)$")
+            local isObfBanner, isJunkLine = false, false
+            if firstLine then
+                isObfBanner = firstLine:sub(1,#banner) == banner
+                    or firstLine:match("^%-%s*%-%s*%-%s*Obfuscator") ~= nil
+                -- A bare "-" line (mangled banner) is junk, not an obfuscated layout.
+                isJunkLine = isObfBanner or firstLine:match("^%-+%s*$") ~= nil
+            end
+            if isObfBanner then
+                -- Obfuscated layout: banner + payload + duplicated plain-source tail.
+                local duplicate = rest:find("\nlocal Players = game:GetService(\"Players\")",1,true)
+                if duplicate then
+                    tries[#tries+1] = rest:sub(1,duplicate-1)
+                end
+                tries[#tries+1] = rest
+            elseif isJunkLine then
+                -- Clean source with a broken banner line: drop only that line.
+                tries[#tries+1] = rest
+                if cleaned ~= source then tries[#tries+1] = source end
+            else
+                tries[1] = cleaned
+                if cleaned ~= source then tries[#tries+1] = source end
+            end
+
+            local compiled, result, compileErr
+            for _, candidate in ipairs(tries) do
+                compiled, result, compileErr = pcall(compiler,candidate,entry.chunkName)
+                if compiled and type(result) == "function" then
+                    break
                 end
             end
-            local compiled, result, compileErr = pcall(compiler,source,entry.chunkName)
             if compiled and type(result) == "function" then
                 chunk = result
                 if index > 1 then warn("[Byster Loader] "..entry.name.." using fallback build:", url) end
