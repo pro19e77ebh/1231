@@ -1,3 +1,11 @@
+--[[
+    BysterHub Menu (extracted from scp_head_silent_aim.lua).
+    Menu layer: Window / sidebar / tabs / feature cards / search / active list /
+    settings panel / configs. Includes the SCP: Roleplay client-side anticheat
+    guard (__namecall filter, hidden GUI parent) and a live animated Particle
+    Aura (state.auraEnabled). Other feature actions remain UI state only.
+    Run as a LocalScript or via executor loadstring.
+]]--
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -406,13 +414,6 @@ local DEFAULTS = {
     autoPuzzle = false, instantInteract = true, autoCollect = false, proximitySpoof = false,
 }
 
-DEFAULTS.aimKey = "Right Mouse"
-DEFAULTS.aimSmooth = 5
-DEFAULTS.triggerDelay = 60
-DEFAULTS.triggerRadius = 10
-DEFAULTS.noRecoil = false
-DEFAULTS.unlockSkins = false
-DEFAULTS.unlockWeapons = false
 local state = deepCopy(DEFAULTS)
 
 --==============================================================
@@ -4682,7 +4683,6 @@ worldColorList = { "Default", "Sunset", "Night", "Neon", "Crimson", "Ice", "Toxi
     densityList = { "Compact", "Normal", "Spacious" },
 }
 
-OPT.aimKeyList = { "Right Mouse", "Left Mouse", "Always" }
 local TELEPORT_LOCATIONS = {
     "Class D Cell", "Sector 1", "Sector 2", "Sector 3", "Biohazard Sector",
     "Bunker", "Helipad", "MTF Spawn", "CI Spawn", "Outside MTF Base",
@@ -4882,64 +4882,13 @@ end
 --==============================================================
 -- MENU (UI only)
 --==============================================================
--- Custom Back sync helper (moved out of the replaced menu)
-local BackSync = (function()
-    local lastItem, lastHair, lastClothes, lastCustom, lastAnim = nil, nil, nil, nil, nil
-    local function sync()
-        local item = tostring(state.backItem or "None")
-        if item ~= lastItem then
-            lastItem = item
-            pcall(function() Back.Select(item ~= "None" and { item } or {}) end)
-        end
-        local hh = state.backHideHair and true or false
-        if hh ~= lastHair then lastHair = hh; pcall(function() Back.SetHair(hh) end) end
-        local hc = state.backHideClothes and true or false
-        if hc ~= lastClothes then lastClothes = hc; pcall(function() Back.SetClothes(hc) end) end
-        local cid = tostring(state.customBackId or ""):match("%d+")
-        local anim = state.customBackAnim and true or false
-        if cid and cid ~= "" then
-            if cid ~= lastCustom or anim ~= lastAnim then
-                lastCustom = cid; lastAnim = anim
-                pcall(function() Back.WearCustom(cid, anim) end)
-            end
-        elseif lastCustom ~= nil then
-            lastCustom, lastAnim = nil, nil
-            pcall(function() Back.ClearCustom() end)
-        end
-    end
-    local function rotate() pcall(function() Back.Rotate() end) end
-    local function clear()
-        pcall(function() Back.Clear() end)
-        lastItem, lastHair, lastClothes, lastCustom, lastAnim = nil, nil, nil, nil, nil
-        state.backItem = "None"
-        state.backHideHair = false
-        state.backHideClothes = false
-        state.customBackId = ""
-        state.customBackUrl = ""
-    end
-    local function cleanup() pcall(function() Back.Cleanup() end) end
-    return { sync = sync, rotate = rotate, clear = clear, cleanup = cleanup }
-end)()
-
 local function createMenu(onUnloaded)
-    -- pick the first font enum the client actually has, so one missing glyph set never breaks the menu
-    local FONT, FONT_B, FONT_D
-    do
-        local function pickFont(names, fallback)
-            for _, name in ipairs(names) do
-                local ok, f = pcall(function() return Enum.Font[name] end)
-                if ok and f ~= nil then return f end
-            end
-            return fallback
-        end
-        FONT = pickFont({ "BuilderSansMedium", "Roboto", "GothamMedium", "Gotham" }, Enum.Font.Gotham)
-        FONT_B = pickFont({ "BuilderSansBold", "GothamBold", "Roboto" }, Enum.Font.GothamBold)
-        FONT_D = pickFont({ "BuilderSansExtraBold", "GothamBlack", "GothamBold" }, FONT_B)
-    end
-    local S_HEAD, S_TITLE, S_CAP = 18, 15, 12
+    local FONT = Enum.Font.Gotham
+    local FONT_B = Enum.Font.GothamBold
+    local S_BRAND, S_HEAD, S_TITLE, S_CAP = 20, 19, 15, 12
     local center, right = Enum.TextXAlignment.Center, Enum.TextXAlignment.Right
 
-    local W, H = 960, 640
+    local W, H = 960, 628
     local SIDEBAR, ACTIVE_W, TOPBAR = 236, 222, 72
     local MAIN_W = W - SIDEBAR - ACTIVE_W
     local PAD = 14
@@ -4947,9 +4896,9 @@ local function createMenu(onUnloaded)
     local PANEL_W = 316
 
     local DENSITY = {
-        Compact  = { w = 148, h = 58, gap = 10, minW = 136, titleY = 7,  subY = 30 },
-        Normal   = { w = 150, h = 72, gap = 8,  minW = 140, titleY = 11, subY = 38 },
-        Spacious = { w = 232, h = 88, gap = 12, minW = 212, titleY = 13, subY = 46 },
+        Compact  = { w = 150, h = 58, gap = 12, minW = 140, titleY = 5,  subY = 31 },
+        Normal   = { w = 154, h = 66, gap = 6,  minW = 150, titleY = 8,  subY = 36 },
+        Spacious = { w = 232, h = 84, gap = 10, minW = 220, titleY = 12, subY = 46 },
     }
 
     local connections = {}
@@ -4992,7 +4941,7 @@ local function createMenu(onUnloaded)
     local function clamp01(v) return math.clamp(v, 0, 1) end
     local function lerp(a, b, t) return a + (b - a) * t end
 
-    local function anim(key, target, dur, easeName, setter, delay, onDone, fresh)
+    local function anim(key, target, dur, easeName, setter, delay, onDone)
         local c = channels[key]
         if not c then
             -- a fresh channel starts idle at 0, so the first show/hover/toggle animates in
@@ -5002,7 +4951,6 @@ local function createMenu(onUnloaded)
         if setter then c.set = setter end
         -- always replace the completion callback: an interrupted animation must not fire its old done
         c.done = onDone
-        if fresh then c.cur = 0 end
         c.from = c.cur
         c.target = target
         c.t = 0
@@ -5037,6 +4985,23 @@ local function createMenu(onUnloaded)
         for i = #activeKeys, 1, -1 do
             if activeKeys[i] == key then table.remove(activeKeys, i); break end
         end
+    end
+
+    local function resetAnimCur(key, value)
+        value = value or 0
+        local c = channels[key]
+        if not c then
+            c = { cur = value, target = value, from = value, t = 0, dur = 0, active = false, delay = 0 }
+            channels[key] = c
+        else
+            c.cur, c.from, c.target = value, value, value
+            c.t, c.dur, c.active, c.delay = 0, 0, false, 0
+            c.done = nil
+        end
+        for i = #activeKeys, 1, -1 do
+            if activeKeys[i] == key then table.remove(activeKeys, i); break end
+        end
+        return c
     end
 
     local function stepAnim(dt)
@@ -5158,25 +5123,6 @@ local function createMenu(onUnloaded)
         })
     end
 
-    -- gradients keyed by theme names: repaint automatically when the palette animates
-    local gradPaints = {}
-    local function themeGrad(grad, aKey, bKey)
-        grad.Color = ColorSequence.new(theme[aKey] or white, theme[bKey] or white)
-        gradPaints[#gradPaints + 1] = { grad = grad, a = aKey, b = bKey }
-        return grad
-    end
-
-    local function repaintGrads()
-        for i = #gradPaints, 1, -1 do
-            local g = gradPaints[i]
-            if g.grad and g.grad.Parent then
-                g.grad.Color = ColorSequence.new(theme[g.a] or white, theme[g.b] or white)
-            else
-                table.remove(gradPaints, i)
-            end
-        end
-    end
-
     local function pointer(input)
         return input.UserInputType == Enum.UserInputType.MouseButton1
             or input.UserInputType == Enum.UserInputType.Touch
@@ -5263,25 +5209,54 @@ local function createMenu(onUnloaded)
         return icon
     end
 
-    local function menuParent()
-        if type(gethuiFn) == "function" then
-            local ok, h = pcall(gethuiFn)
-            if ok and typeof(h) == "Instance" then return h end
-        end
-        local okCg, cg = pcall(function() return game:GetService("CoreGui") end)
-        if okCg and cg then return cg end
-        local ok, pg = pcall(function() return LP:FindFirstChildOfClass("PlayerGui") end)
-        if ok and pg then return pg end
-        return nil
-    end
-
     local function protectGui(gui)
+        local okSyn, synTbl = pcall(resolveApi, "syn")
+        if okSyn and type(synTbl) == "table" and type(synTbl.protect_gui) == "function" then
+            if pcall(synTbl.protect_gui, gui) then return end
+        end
         for _, name in ipairs({ "protect_gui", "protectgui" }) do
             local fn = resolveApi(name)
             if type(fn) == "function" then
                 if pcall(fn, gui) then return end
             end
         end
+    end
+
+    local function menuParents()
+        local list = {}
+        if type(gethuiFn) == "function" then
+            local ok, h = pcall(gethuiFn)
+            if ok and typeof(h) == "Instance" then list[#list + 1] = h end
+        end
+        local okCg, cg = pcall(function() return game:GetService("CoreGui") end)
+        if okCg and cg then list[#list + 1] = cg end
+        local ok, pg = pcall(function() return LP:FindFirstChildOfClass("PlayerGui") end)
+        if ok and pg then list[#list + 1] = pg end
+        return list
+    end
+
+    -- Try each parent in order (hidden gethui container first) until the
+    -- ScreenGui actually parents; the first working one wins.
+    local function createMenuGui()
+        for _, parent in ipairs(menuParents()) do
+            local okOld, old = pcall(function() return parent:FindFirstChild("BysterSCP") end)
+            if okOld and old then pcall(function() old:Destroy() end) end
+            local okNew, gui = pcall(function()
+                local g = Instance.new("ScreenGui")
+                g.Name = "BysterSCP"
+                g.ResetOnSpawn = false
+                g.IgnoreGuiInset = true
+                g.DisplayOrder = 150
+                g.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+                g.Parent = parent
+                return g
+            end)
+            if okNew and gui then
+                protectGui(gui)
+                return gui
+            end
+        end
+        return nil
     end
 
     local function repaintAll()
@@ -5301,7 +5276,6 @@ local function createMenu(onUnloaded)
                 end
             end
         end
-        repaintGrads()
     end
 
     --========================================================
@@ -5318,21 +5292,20 @@ local function createMenu(onUnloaded)
         { id = 7, name = "Settings",  icon = "settings", section = 2 },
     }
     local activeRows, activeMap = {}, {}
-    local activeScroll, activeRowW, emptyLabel, countBadge, countGrad, countLabel, countScale
+    local activeScroll, activeRowW, emptyLabel, countBadge, countGrad, countLabel
     local scroll, mainScroll, gridLayout
-    local gridCols, gridCellH, gridGap = 1, DENSITY.Normal.h, DENSITY.Normal.gap
-    local searchBox, searchCount, magStroke, magHandle, searchStroke, searchClear
+    local searchBox, searchCount, magStroke, magHandle
     local tabPill, tabGrad, content, windowBgStroke
-    local tabStroke, tabGlow, sidebarGrad, sideLine, activeLine, topLine, shadow, shadowScale
-    local CAT = { icons = {} }
-    local TOAST = {}
-    local TIP = {}
-    local panelFrame, panelScale, panelContent, closeSettingsNow, closeSettings
-    local ensurePanel
-    local panelBinds = {}
-    local CFG = { removing = {}, statusKey = "dim", armed = {}, overwrite = nil }
+    local closeSettingsNow, closeSettings, ensurePanel, insideGui
+    local P = {
+        binds = {}, sliderFx = {}, btnRegistry = {},
+        headH = 46, curH = 100, gen = 0, fxClock = 0, innerW = PANEL_W - 30,
+    }
+    local configsFrame, configsScale, configsListFrame, configsStatus, configsInput, configsAutoTarget
+    local configsStatusKey = "dim"
+    local configsRemoving = {}
     local openSettings, openConfigs, closeConfigsNow
-    local refresh, applyFilterInstant, contentShow, switchCategory, jumpToTile
+    local refresh, applyFilterInstant, contentShow, switchCategory
     local setMode, fit, place, updatePanelPos, updateConfigsPos, updateCategoryRows, rebuildActive
     local relayoutTiles
     local openConfigsPanelHide
@@ -5345,6 +5318,7 @@ local function createMenu(onUnloaded)
     local activeCat = 1
     local activeClosing = 0
     local wantedCount = 0
+    local toastLabel = nil
     local tick = nil
 
     local activeConfigName = trimName(state.activeConfig)
@@ -5367,8 +5341,7 @@ local function createMenu(onUnloaded)
         end
         local s = { frame = frame, target = 0, pos = 0, max = 0, hover = 0, owner = owner }
         scrolls[#scrolls + 1] = s
-        -- thin fixed-width scrollbar; fades in on hover / wheel, never reflows the content
-        frame.ScrollBarThickness = 4
+        -- scrollbar starts hidden and fades in on hover / wheel
         frame.ScrollBarImageTransparency = 1
         frame.MouseEnter:Connect(function() hoveredScroll = s end)
         frame.MouseLeave:Connect(function()
@@ -5380,12 +5353,11 @@ local function createMenu(onUnloaded)
     --========================================================
     -- screen-space effects (snow, rain, sakura, stars, ...)
     --========================================================
-    local FX = {
-        MaxDots = 150, MaxTexts = 110, MaxWaves = 4,
-        Chars = { "0","1","2","3","4","5","6","7","8","9","A","B","C","D","E","F","X","Z","#","$","%","&","@","*","+","=" },
-    }
+    local ScreenFx = (function()
+    local FX_MAX_DOTS, FX_MAX_TEXTS, FX_MAX_WAVES = 150, 110, 4
+    local FX_CHARS = { "0","1","2","3","4","5","6","7","8","9","A","B","C","D","E","F","X","Z","#","$","%","&","@","*","+","=" }
 
-    function FX.build(parent)
+    local function buildScreenFx(parent)
         local ok, layer = pcall(Instance.new, "CanvasGroup")
         if not ok or not layer then layer = Instance.new("Frame") end
         layer.Name = "ScreenFx"
@@ -5405,7 +5377,7 @@ local function createMenu(onUnloaded)
             BorderSizePixel = 0, ZIndex = 1, Active = false,
         })
         local dotsPool = {}
-        for i = 1, FX.MaxDots do
+        for i = 1, FX_MAX_DOTS do
             local d = new("Frame", dots, {
                 Name = "fxDot" .. i, Size = UDim2.fromOffset(3, 3),
                 BackgroundColor3 = white, BackgroundTransparency = 1,
@@ -5420,7 +5392,7 @@ local function createMenu(onUnloaded)
             BorderSizePixel = 0, ZIndex = 1, Active = false,
         })
         local textPool = {}
-        for i = 1, FX.MaxTexts do
+        for i = 1, FX_MAX_TEXTS do
             local t = new("TextLabel", texts, {
                 Name = "fxChar" .. i, Size = UDim2.fromOffset(16, 20),
                 BackgroundTransparency = 1, BorderSizePixel = 0, Text = "0",
@@ -5437,11 +5409,11 @@ local function createMenu(onUnloaded)
             BorderSizePixel = 0, ZIndex = 1, Active = false, ClipsDescendants = true,
         })
         local wavePool = {}
-        for i = 1, FX.MaxWaves do
+        for i = 1, FX_MAX_WAVES do
             local wv = new("Frame", waves, {
                 Name = "fxWave" .. i, Size = UDim2.fromScale(1.3, 1.1),
                 Position = UDim2.fromScale(0.5, 0.5), AnchorPoint = Vector2.new(0.5, 0.5),
-                BackgroundColor3 = white, BackgroundTransparency = 0.85,
+                BackgroundColor3 = theme.accent, BackgroundTransparency = 0.85,
                 BorderSizePixel = 0, Visible = false, ZIndex = 3, Rotation = 0,
             })
             local g = new("UIGradient", wv, {
@@ -5457,23 +5429,23 @@ local function createMenu(onUnloaded)
         }
     end
 
-    function FX.hide(f)
-        for i = 1, FX.MaxDots do local d = f.dotsPool[i]; d.Visible = false end
-        for i = 1, FX.MaxTexts do local t = f.textPool[i]; t.Visible = false end
-        for i = 1, FX.MaxWaves do local w = f.wavePool[i]; w.frame.Visible = false end
+    local function hideFxPools(f)
+        for i = 1, FX_MAX_DOTS do local d = f.dotsPool[i]; d.Visible = false end
+        for i = 1, FX_MAX_TEXTS do local t = f.textPool[i]; t.Visible = false end
+        for i = 1, FX_MAX_WAVES do local w = f.wavePool[i]; w.frame.Visible = false end
     end
 
-    function FX.rebuild(f, name)
+    local function fxRebuild(f, name)
         f.active = name
         f.t = 0
         f.parts = {}
-        FX.hide(f)
+        hideFxPools(f)
         local t = theme
         if name == "None" then return end
         local parts = f.parts
         if name == "Snow" then
             local col = t.pale:Lerp(white, 0.35)
-            for i = 1, FX.MaxDots do
+            for i = 1, FX_MAX_DOTS do
                 parts[i] = {
                     x = math.random(), y = math.random(),
                     depth = 0.45 + math.random() * 0.95,
@@ -5486,7 +5458,7 @@ local function createMenu(onUnloaded)
             end
         elseif name == "Rain" then
             local col = t.pale:Lerp(t.accent, 0.25)
-            for i = 1, FX.MaxDots do
+            for i = 1, FX_MAX_DOTS do
                 parts[i] = {
                     x = math.random(), y = math.random(),
                     vy = 0.9 + math.random() * 0.7, w = 1 + math.random() * 0.8,
@@ -5496,7 +5468,7 @@ local function createMenu(onUnloaded)
                 d.BackgroundColor3 = col
             end
         elseif name == "Sakura" then
-            for i = 1, FX.MaxDots do
+            for i = 1, FX_MAX_DOTS do
                 parts[i] = {
                     x = math.random(), y = math.random(),
                     depth = 0.5 + math.random() * 0.9,
@@ -5509,7 +5481,7 @@ local function createMenu(onUnloaded)
                 d.BackgroundColor3 = t.accent:Lerp(t.secondary, math.random())
             end
         elseif name == "Stars" then
-            for i = 1, FX.MaxDots do
+            for i = 1, FX_MAX_DOTS do
                 parts[i] = {
                     x = math.random(), y = math.random(),
                     size = 1.5 + math.random() * 2.6,
@@ -5519,7 +5491,7 @@ local function createMenu(onUnloaded)
                 d.BackgroundColor3 = t.pale:Lerp(white, math.random())
             end
         elseif name == "Fireflies" then
-            for i = 1, FX.MaxDots do
+            for i = 1, FX_MAX_DOTS do
                 parts[i] = {
                     ax = math.random(), ay = math.random(),
                     phase = math.random() * 6.283, depth = 0.5 + math.random() * 0.8,
@@ -5529,7 +5501,7 @@ local function createMenu(onUnloaded)
                 d.BackgroundColor3 = t.warm:Lerp(t.accent, math.random() * 0.3)
             end
         elseif name == "Embers" then
-            for i = 1, FX.MaxDots do
+            for i = 1, FX_MAX_DOTS do
                 parts[i] = {
                     x = math.random(), y = math.random(),
                     vy = 0.05 + math.random() * 0.085,
@@ -5540,12 +5512,12 @@ local function createMenu(onUnloaded)
                 d.BackgroundColor3 = t.warm:Lerp(t.accent, math.random() * 0.45)
             end
         elseif name == "Matrix" then
-            for i = 1, FX.MaxTexts do
+            for i = 1, FX_MAX_TEXTS do
                 parts[i] = {
-                    x = ((i - 0.5) / FX.MaxTexts) + (math.random() - 0.5) * 0.008,
+                    x = ((i - 0.5) / FX_MAX_TEXTS) + (math.random() - 0.5) * 0.008,
                     y = math.random() * 1.2 - 0.1,
                     vy = 0.22 + math.random() * 0.5,
-                    char = FX.Chars[math.random(1, #FX.Chars)],
+                    char = FX_CHARS[math.random(1, #FX_CHARS)],
                     nextAt = math.random() * 0.1,
                     mix = math.random() * 0.45,
                 }
@@ -5554,7 +5526,7 @@ local function createMenu(onUnloaded)
             end
         elseif name == "Nebula" or name == "Aurora" then
             local isAurora = name == "Aurora"
-            for i = 1, FX.MaxWaves do
+            for i = 1, FX_MAX_WAVES do
                 local pair = (i % 2 == 0)
                 parts[i] = {
                     phase = (i - 1) * 1.9 + math.random() * 0.6,
@@ -5590,28 +5562,28 @@ local function createMenu(onUnloaded)
         end
     end
 
-    function FX.colors(f)
+    local function applyScreenFxColors(f)
         local t = theme
         local name = f.active
         if name == "Snow" then
             local col = t.pale:Lerp(white, 0.35)
-            for i = 1, FX.MaxDots do f.dotsPool[i].BackgroundColor3 = col end
+            for i = 1, FX_MAX_DOTS do f.dotsPool[i].BackgroundColor3 = col end
         elseif name == "Rain" then
             local col = t.pale:Lerp(t.accent, 0.25)
-            for i = 1, FX.MaxDots do f.dotsPool[i].BackgroundColor3 = col end
+            for i = 1, FX_MAX_DOTS do f.dotsPool[i].BackgroundColor3 = col end
         elseif name == "Sakura" then
-            for i = 1, FX.MaxDots do f.dotsPool[i].BackgroundColor3 = t.accent:Lerp(t.secondary, (i * 0.37) % 1) end
+            for i = 1, FX_MAX_DOTS do f.dotsPool[i].BackgroundColor3 = t.accent:Lerp(t.secondary, (i * 0.37) % 1) end
         elseif name == "Stars" then
-            for i = 1, FX.MaxDots do f.dotsPool[i].BackgroundColor3 = t.pale:Lerp(white, (i * 0.29) % 1) end
+            for i = 1, FX_MAX_DOTS do f.dotsPool[i].BackgroundColor3 = t.pale:Lerp(white, (i * 0.29) % 1) end
         elseif name == "Fireflies" then
-            for i = 1, FX.MaxDots do f.dotsPool[i].BackgroundColor3 = t.warm:Lerp(t.accent, (i * 0.13) % 0.3) end
+            for i = 1, FX_MAX_DOTS do f.dotsPool[i].BackgroundColor3 = t.warm:Lerp(t.accent, (i * 0.13) % 0.3) end
         elseif name == "Embers" then
-            for i = 1, FX.MaxDots do f.dotsPool[i].BackgroundColor3 = t.warm:Lerp(t.accent, (i * 0.19) % 0.45) end
+            for i = 1, FX_MAX_DOTS do f.dotsPool[i].BackgroundColor3 = t.warm:Lerp(t.accent, (i * 0.19) % 0.45) end
         elseif name == "Matrix" then
-            for i = 1, FX.MaxTexts do f.textPool[i].TextColor3 = t.accent:Lerp(t.secondary, (i * 0.11) % 0.45) end
+            for i = 1, FX_MAX_TEXTS do f.textPool[i].TextColor3 = t.accent:Lerp(t.secondary, (i * 0.11) % 0.45) end
         elseif name == "Nebula" or name == "Aurora" then
             local isAurora = name == "Aurora"
-            for i = 1, FX.MaxWaves do
+            for i = 1, FX_MAX_WAVES do
                 local wv = f.wavePool[i]
                 local pair = (i % 2 == 0)
                 wv.grad.Color = ColorSequence.new(
@@ -5622,7 +5594,7 @@ local function createMenu(onUnloaded)
         end
     end
 
-    function FX.step(dt)
+    local function stepScreenFx(dt)
         local f = fx
         if not f then return end
         local wantOpen = (mode == "open") and 1 or 0
@@ -5638,7 +5610,7 @@ local function createMenu(onUnloaded)
             f.fade = math.max(0, f.fade - dt / 0.15)
             if f.fade <= 0.001 then
                 f.fade = 0
-                FX.rebuild(f, requested)
+                fxRebuild(f, requested)
             end
         elseif f.active ~= "None" then
             f.fade = math.min(1, f.fade + dt / 0.16)
@@ -5675,7 +5647,7 @@ local function createMenu(onUnloaded)
         local parts = f.parts
 
         if name == "Snow" then
-            local count = math.clamp(math.floor(120 * intensity + 0.5), 10, FX.MaxDots)
+            local count = math.clamp(math.floor(120 * intensity + 0.5), 10, FX_MAX_DOTS)
             for i = 1, count do
                 local p, d = parts[i], f.dotsPool[i]
                 if p and d then
@@ -5690,9 +5662,9 @@ local function createMenu(onUnloaded)
                     d.Visible = true
                 end
             end
-            for i = count + 1, FX.MaxDots do f.dotsPool[i].Visible = false end
+            for i = count + 1, FX_MAX_DOTS do f.dotsPool[i].Visible = false end
         elseif name == "Rain" then
-            local count = math.clamp(math.floor(140 * intensity + 0.5), 10, FX.MaxDots)
+            local count = math.clamp(math.floor(140 * intensity + 0.5), 10, FX_MAX_DOTS)
             local vx = wind * 0.55 + 0.12
             local rot = -math.deg(math.atan2(vx, 1.0))
             for i = 1, count do
@@ -5710,9 +5682,9 @@ local function createMenu(onUnloaded)
                     d.Visible = true
                 end
             end
-            for i = count + 1, FX.MaxDots do f.dotsPool[i].Visible = false end
+            for i = count + 1, FX_MAX_DOTS do f.dotsPool[i].Visible = false end
         elseif name == "Sakura" then
-            local count = math.clamp(math.floor(72 * intensity + 0.5), 8, FX.MaxDots)
+            local count = math.clamp(math.floor(72 * intensity + 0.5), 8, FX_MAX_DOTS)
             for i = 1, count do
                 local p, d = parts[i], f.dotsPool[i]
                 if p and d then
@@ -5729,9 +5701,9 @@ local function createMenu(onUnloaded)
                     d.Visible = true
                 end
             end
-            for i = count + 1, FX.MaxDots do f.dotsPool[i].Visible = false end
+            for i = count + 1, FX_MAX_DOTS do f.dotsPool[i].Visible = false end
         elseif name == "Stars" then
-            local count = math.clamp(math.floor(130 * intensity + 0.5), 10, FX.MaxDots)
+            local count = math.clamp(math.floor(130 * intensity + 0.5), 10, FX_MAX_DOTS)
             for i = 1, count do
                 local p, d = parts[i], f.dotsPool[i]
                 if p and d then
@@ -5742,9 +5714,9 @@ local function createMenu(onUnloaded)
                     d.Visible = true
                 end
             end
-            for i = count + 1, FX.MaxDots do f.dotsPool[i].Visible = false end
+            for i = count + 1, FX_MAX_DOTS do f.dotsPool[i].Visible = false end
         elseif name == "Fireflies" then
-            local count = math.clamp(math.floor(42 * intensity + 0.5), 5, FX.MaxDots)
+            local count = math.clamp(math.floor(42 * intensity + 0.5), 5, FX_MAX_DOTS)
             for i = 1, count do
                 local p, d = parts[i], f.dotsPool[i]
                 if p and d then
@@ -5759,9 +5731,9 @@ local function createMenu(onUnloaded)
                     d.Visible = true
                 end
             end
-            for i = count + 1, FX.MaxDots do f.dotsPool[i].Visible = false end
+            for i = count + 1, FX_MAX_DOTS do f.dotsPool[i].Visible = false end
         elseif name == "Embers" then
-            local count = math.clamp(math.floor(84 * intensity + 0.5), 8, FX.MaxDots)
+            local count = math.clamp(math.floor(84 * intensity + 0.5), 8, FX_MAX_DOTS)
             for i = 1, count do
                 local p, d = parts[i], f.dotsPool[i]
                 if p and d then
@@ -5776,18 +5748,18 @@ local function createMenu(onUnloaded)
                     d.Visible = true
                 end
             end
-            for i = count + 1, FX.MaxDots do f.dotsPool[i].Visible = false end
+            for i = count + 1, FX_MAX_DOTS do f.dotsPool[i].Visible = false end
         elseif name == "Matrix" then
-            local count = math.clamp(math.floor(56 * intensity + 0.5), 4, FX.MaxTexts)
+            local count = math.clamp(math.floor(56 * intensity + 0.5), 4, FX_MAX_TEXTS)
             for i = 1, count do
                 local p, tl = parts[i], f.textPool[i]
                 if p and tl then
                     p.y = p.y + p.vy * dt * speed
                     p.nextAt = p.nextAt - dt * speed
-                    if p.y > 1.06 then p.y = -0.06; p.x = ((i - 0.5) / FX.MaxTexts) + (math.random() - 0.5) * 0.008 end
+                    if p.y > 1.06 then p.y = -0.06; p.x = ((i - 0.5) / FX_MAX_TEXTS) + (math.random() - 0.5) * 0.008 end
                     if p.nextAt <= 0 then
                         p.nextAt = 0.06 + math.random() * 0.14
-                        p.char = FX.Chars[math.random(1, #FX.Chars)]
+                        p.char = FX_CHARS[math.random(1, #FX_CHARS)]
                         tl.Text = p.char
                     end
                     tl.TextSize = math.max(8, math.floor(14 * sizeMul + 0.5))
@@ -5797,10 +5769,10 @@ local function createMenu(onUnloaded)
                     tl.Visible = true
                 end
             end
-            for i = count + 1, FX.MaxTexts do f.textPool[i].Visible = false end
+            for i = count + 1, FX_MAX_TEXTS do f.textPool[i].Visible = false end
         elseif name == "Nebula" or name == "Aurora" then
             local isAurora = name == "Aurora"
-            local count = math.clamp(math.floor((isAurora and 3 or 4) * intensity + 0.5), 1, FX.MaxWaves)
+            local count = math.clamp(math.floor((isAurora and 3 or 4) * intensity + 0.5), 1, FX_MAX_WAVES)
             for i = 1, count do
                 local p, wv = parts[i], f.wavePool[i]
                 if p and wv then
@@ -5824,71 +5796,25 @@ local function createMenu(onUnloaded)
             end
             -- always hide the unused wave slots (count is based on the effect)
             local wantedWaves = (isAurora and 3 or 4)
-            for i = 1, FX.MaxWaves do
+            for i = 1, FX_MAX_WAVES do
                 if i > wantedWaves then f.wavePool[i].frame.Visible = false end
             end
         end
     end
 
+    return { build = buildScreenFx, colors = applyScreenFxColors, step = stepScreenFx }
+    end)()
+
     --========================================================
     -- window shell + background effect
     --========================================================
-    local BG = { state = nil }
-    function BG.build()
+    local BgFx = (function()
+    local function buildBgFx()
         bgFx = new("Frame", windowBg, {
             Name = "BackgroundFx", Size = UDim2.fromScale(1, 1),
             BackgroundTransparency = 1, BorderSizePixel = 0, ClipsDescendants = true,
         })
         bgFx.ZIndex = 1
-
-        -- always-on ambient depth: soft vertical tint + drifting accent light blobs
-        local ambient = new("Frame", bgFx, {
-            Name = "AmbientLayer", Size = UDim2.fromScale(1, 1),
-            BackgroundTransparency = 1, BorderSizePixel = 0,
-        })
-        ambient.ZIndex = 0
-        local ambientGrad = new("Frame", ambient, {
-            Name = "AmbientGradient", Size = UDim2.fromScale(1, 1),
-            BackgroundColor3 = white, BackgroundTransparency = 0, BorderSizePixel = 0,
-            ZIndex = 0,
-        })
-        local ambientG = new("UIGradient", ambientGrad, {
-            Rotation = 90,
-            Color = ColorSequence.new({
-                ColorSequenceKeypoint.new(0, theme.base:Lerp(theme.accent, 0.13)),
-                ColorSequenceKeypoint.new(0.42, theme.base:Lerp(theme.panel, 0.35)),
-                ColorSequenceKeypoint.new(1, theme.base:Lerp(black, 0.22)),
-            }),
-        })
-
-        local function makeBlob(x, y, tintKey, sizeScale)
-            local root = new("Frame", ambient, {
-                Name = "AmbientBlob", AnchorPoint = Vector2.new(0.5, 0.5),
-                Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(0, 0),
-                BackgroundTransparency = 1, BorderSizePixel = 0, ZIndex = 1,
-            })
-            local sc = new("UIScale", root, { Scale = 1 })
-            local layers = {}
-            local specs = { { 1.0, 0.055 }, { 0.72, 0.075 }, { 0.46, 0.09 } }
-            for i, spec in ipairs(specs) do
-                local d = 520 * sizeScale * spec[1]
-                local c = new("Frame", root, {
-                    AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
-                    Size = UDim2.fromOffset(d, d), BackgroundColor3 = theme[tintKey],
-                    BackgroundTransparency = 1 - spec[2], BorderSizePixel = 0, ZIndex = 1,
-                })
-                round(c, d / 2)
-                layers[i] = { frame = c, alpha = spec[2] }
-            end
-            return { frame = root, scale = sc, layers = layers, x = x, y = y, tintKey = tintKey,
-                phase = math.random() * 6.283, speed = 0.22 + math.random() * 0.16, drift = 16 + math.random() * 14 }
-        end
-        local blobs = {
-            makeBlob(SIDEBAR + MAIN_W * 0.28, -10, "accent", 1.0),
-            makeBlob(W - 96, H + 30, "secondary", 0.92),
-            makeBlob(SIDEBAR + MAIN_W * 0.78, H * 0.42, "accent", 0.62),
-        }
-
         local grad = new("Frame", bgFx, {
             Name = "GradientLayer", Size = UDim2.fromScale(1, 1),
             BackgroundTransparency = 1, BorderSizePixel = 0,
@@ -5937,33 +5863,19 @@ local function createMenu(onUnloaded)
         return {
             grad = grad, gradGradient = g, stars = stars, starList = starList,
             particles = particles, partList = partList, elapsed = 0,
-            ambientGrad = ambientGrad, ambientG = ambientG, blobs = blobs,
         }
     end
 
-    function BG.apply()
-        if not BG.state then return end
-        local fx = BG.state
+    local bgState = nil
+    local function applyBgEffectFx()
+        if not bgState then return end
+        local fx = bgState
         local effect = state.bgEffect or "Gradient"
         fx.grad.Visible = effect == "Gradient"
         fx.stars.Visible = effect == "Stars"
         fx.particles.Visible = effect == "Particles"
         local glow = math.clamp(tonumber(state.glow) or 0.6, 0, 1)
         local op = math.clamp(tonumber(state.opacity) or 1, 0.3, 1)
-        fx.ambientGrad.BackgroundTransparency = 1 - math.clamp(0.55 + 0.45 * op, 0, 1)
-        fx.ambientG.Color = ColorSequence.new({
-            ColorSequenceKeypoint.new(0, theme.base:Lerp(theme.accent, 0.11 + 0.10 * glow)),
-            ColorSequenceKeypoint.new(0.42, theme.base:Lerp(theme.panel, 0.30)),
-            ColorSequenceKeypoint.new(1, theme.base:Lerp(black, 0.20 + 0.10 * glow)),
-        })
-        local blobMul = 0.55 + 0.8 * glow
-        for _, blob in ipairs(fx.blobs or {}) do
-            local col = theme[blob.tintKey] or theme.accent
-            for _, layer in ipairs(blob.layers) do
-                layer.frame.BackgroundColor3 = col
-                layer.frame.BackgroundTransparency = 1 - layer.alpha * blobMul * op
-            end
-        end
         fx.grad.BackgroundTransparency = 1 - (0.14 + glow * 0.18) * op
         fx.gradGradient.Color = ColorSequence.new(
             theme.base:Lerp(theme.accent, 0.18),
@@ -5977,35 +5889,24 @@ local function createMenu(onUnloaded)
         end
     end
 
-    function BG.step(dt)
-        if not BG.state then return end
-        if mode ~= "open" then return end
-        BG.state.elapsed += dt
-        local t = BG.state.elapsed
-        if tabGlow then
-            tabGlow.BackgroundTransparency = 0.84 + 0.06 * math.sin(t * 2.1)
-        end
-        for _, blob in ipairs(BG.state.blobs or {}) do
-            local wave = math.sin(t * blob.speed + blob.phase)
-            blob.scale.Scale = 1 + 0.07 * wave
-            blob.frame.Position = UDim2.fromOffset(
-                math.round(blob.x + wave * blob.drift),
-                math.round(blob.y + math.cos(t * blob.speed * 0.7 + blob.phase) * blob.drift * 0.7))
-        end
-        if not state.sparks then return end
+    local function stepBgFx(dt)
+        if not bgState then return end
+        if not (state.sparks and mode == "open") then return end
+        bgState.elapsed += dt
+        local t = bgState.elapsed
         local effect = state.bgEffect or "Gradient"
         if effect == "Gradient" then
-            BG.state.gradGradient.Rotation = (35 + t * 12) % 360
-            BG.state.gradGradient.Color = ColorSequence.new(
+            bgState.gradGradient.Rotation = (35 + t * 12) % 360
+            bgState.gradGradient.Color = ColorSequence.new(
                 theme.base:Lerp(theme.accent, 0.18),
                 theme.base:Lerp(theme.secondary, 0.10)
             )
         elseif effect == "Stars" then
-            for _, s in ipairs(BG.state.starList) do
+            for _, s in ipairs(bgState.starList) do
                 s.obj.BackgroundTransparency = 0.35 + 0.45 * (0.5 + 0.5 * math.sin(t * s.speed + s.phase))
             end
         elseif effect == "Particles" then
-            for _, p in ipairs(BG.state.partList) do
+            for _, p in ipairs(bgState.partList) do
                 p.y -= p.speed * dt
                 if p.y < -0.05 then p.y = 1.05 end
                 local x = p.x + math.sin(t * 0.6 + p.phase) * 0.02
@@ -6014,120 +5915,56 @@ local function createMenu(onUnloaded)
         end
     end
 
+    return { build = function() bgState = buildBgFx(); return bgState end, apply = applyBgEffectFx, step = stepBgFx }
+    end)()
+
     local function updateWindowScale()
         local openE = channels.open and channels.open.cur or 1
-        local s = fitScale * (0.95 + 0.05 * clamp01(openE))
-        if windowScale then windowScale.Scale = s end
-        if shadowScale then shadowScale.Scale = s end
+        if windowScale then
+            windowScale.Scale = fitScale * (0.95 + 0.05 * clamp01(openE))
+        end
     end
 
     local function buildWindow()
-        local parent = menuParent()
-        if not parent then return false end
-        local old = parent:FindFirstChild("BysterSCP")
-        if old then pcall(function() old:Destroy() end) end
-
-        menuGui = new("ScreenGui", parent, {
-            Name = "BysterSCP", ResetOnSpawn = false, IgnoreGuiInset = true,
-            DisplayOrder = 150, ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
-        })
-        protectGui(menuGui)
-        fx = FX.build(menuGui)
+        menuGui = createMenuGui()
+        if not menuGui then return false end
+        fx = ScreenFx.build(menuGui)
         viewport = new("Frame", menuGui, {
             Name = "Viewport", Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1,
             BorderSizePixel = 0, ZIndex = 2,
         })
 
-        -- soft outer drop shadow, kept in sync with the window in place()/applyOpen()
-        -- white base so the accent gradient renders at its true color
-        shadow = rect(viewport, 0, 0, W, H, white, 20)
-        shadow.Name = "WindowShadow"
-        shadow.ZIndex = 1
-        shadow.BackgroundTransparency = 1
-        shadow.Visible = false
-        shadowScale = new("UIScale", shadow, { Scale = 1 })
-        local shadowGrad = new("UIGradient", shadow, {
-            Rotation = 90,
-            Transparency = NumberSequence.new({
-                NumberSequenceKeypoint.new(0, 0.25),
-                NumberSequenceKeypoint.new(0.55, 0.55),
-                NumberSequenceKeypoint.new(1, 0.9),
-            }),
-        })
-        themeGrad(shadowGrad, "accent", "secondary")
-
         window = group(viewport, 0, 0, W, H)
         window.Name = "Window"
-        window.ZIndex = 50
         windowScale = new("UIScale", window, { Scale = 1 })
         windowBg = rect(window, 0, 0, W, H, "base", 16)
         windowBg.Name = "Background"
         windowBg.ClipsDescendants = true
         opacityTargets[#opacityTargets + 1] = windowBg
-        windowBgStroke = stroke(windowBg, "line", 1, 0.12)
-        BG.state = BG.build()
-        topLine = rect(windowBg, 30, 0, W - 60, 2, white, 1)
-        topLine.Name = "TopGlow"
-        topLine.ZIndex = 5
-        local topLineGrad = new("UIGradient", topLine, {
-            Rotation = 0,
-            Color = ColorSequence.new(theme.accent, theme.secondary),
-            Transparency = NumberSequence.new({
-                NumberSequenceKeypoint.new(0, 1), NumberSequenceKeypoint.new(0.3, 0.45),
-                NumberSequenceKeypoint.new(0.7, 0.45), NumberSequenceKeypoint.new(1, 1),
-            }),
-        })
-        themeGrad(topLineGrad, "accent", "secondary")
+        windowBgStroke = stroke(windowBg, "line", 1, 0.1)
+        BgFx.build()
 
-        -- sidebar is transparent: windowBg already paints this area, so no seam or double-alpha appears
-        local sidebar = rect(window, 0, 0, SIDEBAR, H, nil, nil)
+        -- sidebar
+        local sidebar = rect(window, 0, 0, SIDEBAR, H, "base", 16)
         sidebar.Name = "Sidebar"
         sidebar.ZIndex = 2
-        sidebar.ClipsDescendants = true
-        -- soft accent wash inside the sidebar, kept clear of the rounded corners
-        local sideWash = rect(sidebar, 10, 88, SIDEBAR - 20, H - 158, white, 16)
-        sideWash.Name = "SideWash"
-        sideWash.ZIndex = 0
-        sideWash.BackgroundTransparency = 0
-        sidebarGrad = new("UIGradient", sideWash, {
-            Rotation = 90,
-            Color = ColorSequence.new(theme.accent, theme.secondary),
-            Transparency = NumberSequence.new({
-                NumberSequenceKeypoint.new(0, 1), NumberSequenceKeypoint.new(0.16, 0.915),
-                NumberSequenceKeypoint.new(0.55, 0.94), NumberSequenceKeypoint.new(0.86, 0.92),
-                NumberSequenceKeypoint.new(1, 1),
-            }),
-        })
-        themeGrad(sidebarGrad, "accent", "secondary")
-        sideLine = rect(sidebar, SIDEBAR - 1, 6, 1, H - 12, "accent")
-        sideLine.ZIndex = 2
-        local sideLineGrad = new("UIGradient", sideLine, {
-            Rotation = 90,
-            Transparency = NumberSequence.new({
-                NumberSequenceKeypoint.new(0, 1), NumberSequenceKeypoint.new(0.12, 0.62),
-                NumberSequenceKeypoint.new(0.88, 0.62), NumberSequenceKeypoint.new(1, 1),
-            }),
-        })
-        themeGrad(sideLineGrad, "accent", "accent")
+        opacityTargets[#opacityTargets + 1] = sidebar
+        rect(sidebar, SIDEBAR - 1, 0, 1, H, "line").BackgroundTransparency = 0.4
 
-        local brand = rect(sidebar, 0, 0, SIDEBAR, 88, nil, nil)
+        local brand = rect(sidebar, 0, 0, SIDEBAR, 86, nil, nil)
         brand.Name = "Brand"
         brand.ZIndex = 3
-        local avatarGlow = rect(brand, 12, 12, 64, 64, "accent", 18)
-        avatarGlow.BackgroundTransparency = 0.86
-        avatarGlow.ZIndex = 1
-        local avatarFrame = rect(brand, 16, 16, 56, 56, "raised", 16)
-        avatarFrame.ZIndex = 2
-        local avatarFallback = label(avatarFrame, string.upper(string.sub(LP.Name, 1, 1)), 0, 0, 56, 56, 22, "pale", true, center)
-        avatarFallback.Font = FONT_D
+        local avatarFrame = rect(brand, 14, 13, 60, 60, "raised", 12)
+        avatarFrame.ZIndex = 3
+        local avatarFallback = label(avatarFrame, string.upper(string.sub(LP.Name, 1, 1)), 0, 0, 60, 60, S_BRAND, "pale", true, center)
         avatarFallback.ZIndex = 4
         local avatarPhoto = new("ImageLabel", avatarFrame, {
             Name = "Avatar", Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1,
             BorderSizePixel = 0, Image = "", ScaleType = Enum.ScaleType.Crop, ZIndex = 5,
         })
-        round(avatarPhoto, 16)
+        round(avatarPhoto, 12)
         local avatarStroke = new("UIStroke", avatarFrame, {
-            Thickness = 2, ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+            Thickness = 1.5, ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
         })
         gradient(avatarStroke, theme.accent, theme.secondary, 45)
         task.spawn(function()
@@ -6146,42 +5983,25 @@ local function createMenu(onUnloaded)
                 avatarPhoto.Image = string.format("rbxthumb://type=AvatarThumbnail&id=%d&w=150&h=150", LP.UserId)
             end)
         end
-        local brandTitle = label(brand, "BysterHub", 84, 18, SIDEBAR - 90, 26, 21, "ink", true)
-        brandTitle.Font = FONT_D
-        brandTitle.ZIndex = 4
-        local brandVer = label(brand, "v" .. VERSION, 85, 46, 82, 16, 11, "dim", false)
-        brandVer.ZIndex = 4
-        local brandChip = rect(brand, 85 + 54, 46, 50, 17, "accent", 8)
-        brandChip.BackgroundTransparency = 0.84
-        brandChip.ZIndex = 4
-        local brandChipTxt = label(brand, "READY", 0, 0, 50, 17, 10, "accent", true, center)
-        brandChipTxt.ZIndex = 5
+        label(brand, "BysterHub", 84, 20, SIDEBAR - 92, 26, S_BRAND, "ink", true)
+        label(brand, "v" .. VERSION, 85, 47, SIDEBAR - 92, 16, S_CAP, "dim")
 
         -- categories
         local ROW_STEP = 46
         local ROW_HH = 42
-        local rowTop = 108
+        local rowTop = 100
         local function rowY(index)
             if index <= 6 then return rowTop + (index - 1) * ROW_STEP end
             return rowTop + 6 * ROW_STEP + 26 + (index - 7) * ROW_STEP
         end
 
-        local mainLabel = label(sidebar, "MAIN", 22, rowTop - 17, 120, 14, S_CAP - 1, "dim", true)
-        mainLabel.ZIndex = 3
-        local otherLabel = label(sidebar, "OTHER", 22, rowTop + 6 * ROW_STEP + 7, 120, 14, S_CAP - 1, "dim", true)
-        otherLabel.ZIndex = 3
+        label(sidebar, "MAIN", 20, 86, 120, 14, S_CAP, "dim", true)
+        label(sidebar, "OTHER", 20, rowTop + 6 * ROW_STEP + 8, 120, 14, S_CAP, "dim", true)
 
-        tabGlow = rect(sidebar, 9, rowY(1) - 3, SIDEBAR - 18, ROW_HH + 6, "accent", 14)
-        tabGlow.Name = "TabGlow"
-        tabGlow.BackgroundTransparency = 0.86
-        tabGlow.ZIndex = 1
-
-        tabPill = rect(sidebar, 12, rowY(1), SIDEBAR - 24, ROW_HH, white, 11)
+        tabPill = rect(sidebar, 12, rowY(1), SIDEBAR - 24, ROW_HH, "accent", 10)
         tabPill.Name = "TabIndicator"
         tabPill.ZIndex = 2
         tabGrad = new("UIGradient", tabPill, { Rotation = 0 })
-        tabStroke = stroke(tabPill, "white", 1, 0.78)
-        tabStroke.ZIndex = 3
 
         for i, cat in ipairs(cats) do
             local row = new("TextButton", sidebar, {
@@ -6189,17 +6009,17 @@ local function createMenu(onUnloaded)
                 BackgroundTransparency = 1, BorderSizePixel = 0, AutoButtonColor = false,
                 Text = "", ZIndex = 4,
             })
-            local hover = rect(row, 0, 0, SIDEBAR - 24, ROW_HH, "accent", 10)
+            local hover = rect(row, 0, 0, SIDEBAR - 24, ROW_HH, "ink", 10)
             hover.BackgroundTransparency = 1
             hover.ZIndex = 3
-            local icon = makeIcon(row, cat.icon, 21)
+            local icon = makeIcon(row, cat.icon, 22)
             icon.holder.AnchorPoint = Vector2.new(0.5, 0.5)
             icon.holder.Position = UDim2.fromOffset(22, ROW_HH / 2)
             icon.holder.ZIndex = 5
             icon.img.ZIndex = 5
             icon.fallback.ZIndex = 5
             icon.setColor(theme.dim)
-            local title = label(row, cat.name, 46, 0, SIDEBAR - 24 - 52, ROW_HH, S_TITLE - 1, "ink", false)
+            local title = label(row, cat.name, 46, 0, SIDEBAR - 24 - 52, ROW_HH, S_TITLE, "ink", false)
             title.ZIndex = 5
             local function activeValue()
                 local c = channels["catActive" .. i]
@@ -6207,16 +6027,16 @@ local function createMenu(onUnloaded)
             end
             local function applyRow(v)
                 local hv = channels["catHover" .. i] and channels["catHover" .. i].cur or 0
-                title.TextColor3 = theme.ink:Lerp(theme.ink, hv):Lerp(theme.onAccent, v)
-                icon.setColor(theme.dim:Lerp(theme.ink, hv):Lerp(theme.onAccent, v))
-                title.Font = (v > 0.45) and FONT_B or FONT
+                title.TextColor3 = theme.ink:Lerp(theme.accent, hv):Lerp(theme.onAccent, v)
+                icon.setColor(theme.dim:Lerp(theme.accent, hv):Lerp(theme.onAccent, v))
+                title.Font = (v > 0.45 or (hv > 0.55 and v < 0.1)) and FONT_B or FONT
                 hover.Visible = v < 0.5
             end
             local function bindRow()
                 applyRow(activeValue())
             end
             local function hoverRow(v)
-                hover.BackgroundTransparency = 1 - 0.09 * v
+                hover.BackgroundTransparency = 1 - 0.08 * v
                 applyRow(activeValue())
             end
             row.MouseEnter:Connect(function()
@@ -6238,44 +6058,31 @@ local function createMenu(onUnloaded)
             end)
         end
 
-        local footLine = rect(sidebar, 16, H - 70, SIDEBAR - 32, 1, "line")
-        footLine.BackgroundTransparency = 0.45
-        footLine.ZIndex = 3
-        local footHint = label(sidebar, "R-Ctrl · menu    K · hide", 20, H - 64, SIDEBAR - 32, 16, S_CAP - 1, "dim", false)
-        footHint.ZIndex = 3
+        rect(sidebar, 14, H - 70, SIDEBAR - 28, 1, "line").BackgroundTransparency = 0.5
+        label(sidebar, "R-Ctrl · menu    K · hide", 20, H - 64, SIDEBAR - 32, 16, S_CAP, "dim")
         local exitRow = new("TextButton", sidebar, {
             Position = UDim2.fromOffset(12, H - 44), Size = UDim2.fromOffset(SIDEBAR - 24, 34),
             BackgroundTransparency = 1, BorderSizePixel = 0, AutoButtonColor = false,
             Text = "", ZIndex = 4,
         })
-        local exitHover = rect(exitRow, 0, 0, SIDEBAR - 24, 34, "accent", 10)
+        local exitHover = rect(exitRow, 0, 0, SIDEBAR - 24, 34, "ink", 10)
         exitHover.BackgroundTransparency = 1
         exitHover.ZIndex = 3
-        -- hand-drawn power glyph (no missing-font tofu)
-        local pwrRing = rect(exitRow, 10, 11, 13, 13, nil, 6)
-        pwrRing.ZIndex = 5
-        local pwrRingStroke = new("UIStroke", pwrRing, {
-            Thickness = 1.7, Color = theme.dim, ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
-        })
-        local pwrBar = rect(exitRow, 15.5, 8, 2, 7, "dim", 1)
-        pwrBar.ZIndex = 6
+        local exitIcon = label(exitRow, "⏻", 8, 0, 28, 34, S_TITLE, "dim", true, center)
+        exitIcon.ZIndex = 5
         local exitText = label(exitRow, "Hide menu", 46, 0, 140, 34, S_TITLE, "ink", false)
         exitText.ZIndex = 5
         local exitSc = new("UIScale", exitRow, { Scale = 1 })
         exitRow.MouseEnter:Connect(function()
             anim("exitHover", 1, 0.12, "outQuart", function(v)
-                exitHover.BackgroundTransparency = 1 - 0.09 * v
+                exitHover.BackgroundTransparency = 1 - 0.08 * v
                 exitSc.Scale = 1 + 0.02 * v
-                pwrRingStroke.Color = theme.dim:Lerp(theme.ink, clamp01(v))
-                pwrBar.BackgroundColor3 = theme.dim:Lerp(theme.ink, clamp01(v))
             end)
         end)
         exitRow.MouseLeave:Connect(function()
             anim("exitHover", 0, 0.14, "outQuart", function(v)
-                exitHover.BackgroundTransparency = 1 - 0.09 * v
+                exitHover.BackgroundTransparency = 1 - 0.08 * v
                 exitSc.Scale = 1 + 0.02 * v
-                pwrRingStroke.Color = theme.dim:Lerp(theme.ink, clamp01(v))
-                pwrBar.BackgroundColor3 = theme.dim:Lerp(theme.ink, clamp01(v))
             end)
         end)
         exitRow.Activated:Connect(function() setMode("hidden") end)
@@ -6289,8 +6096,7 @@ local function createMenu(onUnloaded)
         local searchFrame = rect(window, SIDEBAR + PAD, 18, searchW, 36, "field", 10)
         searchFrame.Name = "Search"
         searchFrame.ZIndex = 5
-        searchStroke = stroke(searchFrame, "line", 1, 0.25)
-        local searchStrokeRef = searchStroke
+        stroke(searchFrame, "line", 1, 0.25)
         local magCircle = new("Frame", searchFrame, {
             Position = UDim2.fromOffset(11, 11), Size = UDim2.fromOffset(11, 11),
             BackgroundTransparency = 1, BorderSizePixel = 0, ZIndex = 5,
@@ -6305,61 +6111,20 @@ local function createMenu(onUnloaded)
         })
         round(magHandle, 1)
         searchBox = new("TextBox", searchFrame, {
-            Position = UDim2.fromOffset(32, 0), Size = UDim2.fromOffset(searchW - 164, 36),
+            Position = UDim2.fromOffset(32, 0), Size = UDim2.fromOffset(searchW - 78, 36),
             BackgroundTransparency = 1, BorderSizePixel = 0, Text = "",
-            PlaceholderText = "Search modules...", PlaceholderColor3 = theme.dim,
+            PlaceholderText = "Search", PlaceholderColor3 = theme.dim,
             TextColor3 = theme.ink, TextSize = S_TITLE, Font = FONT,
             ClearTextOnFocus = false, TextXAlignment = Enum.TextXAlignment.Left,
             TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 6,
         })
-        searchCount = label(searchFrame, "", searchW - 132, 0, 96, 36, S_CAP, "dim", false, right)
+        searchCount = label(searchFrame, "", searchW - 96, 0, 86, 36, S_CAP, "dim", false, right)
         searchCount.ZIndex = 6
-        searchClear = new("TextButton", searchFrame, {
-            Position = UDim2.fromOffset(searchW - 28, 7), Size = UDim2.fromOffset(22, 22),
-            BackgroundTransparency = 1, BorderSizePixel = 0, Text = "×", TextSize = S_HEAD,
-            Font = FONT_B, TextColor3 = theme.dim, AutoButtonColor = false, ZIndex = 7, Visible = false,
-        })
-        local clearScale = new("UIScale", searchClear, { Scale = 1 })
-        local function refreshClear()
-            if searchClear then searchClear.Visible = searchBox ~= nil and (searchBox.Text or "") ~= "" end
-        end
-        searchClear.MouseEnter:Connect(function()
-            anim("searchClearHover", 1, 0.12, "outQuart", function(v)
-                if searchClear then
-                    searchClear.TextColor3 = theme.dim:Lerp(theme.ink, clamp01(v))
-                    clearScale.Scale = 1 + 0.1 * clamp01(v)
-                end
-            end)
-        end)
-        searchClear.MouseLeave:Connect(function()
-            anim("searchClearHover", 0, 0.14, "outQuart", function(v)
-                if searchClear then
-                    searchClear.TextColor3 = theme.dim:Lerp(theme.ink, clamp01(v))
-                    clearScale.Scale = 1 + 0.1 * clamp01(v)
-                end
-            end)
-        end)
-        searchClear.Activated:Connect(function()
-            if searchBox then searchBox.Text = "" end
-        end)
-        searchBox.Focused:Connect(function()
-            anim("searchFocus", 1, 0.16, "outQuart", function(v)
-                v = clamp01(v)
-                searchStrokeRef.Color = theme.line:Lerp(theme.accent, v)
-                searchStrokeRef.Transparency = 0.25 - 0.15 * v
-            end)
-        end)
-        searchBox.FocusLost:Connect(function()
-            anim("searchFocus", 0, 0.2, "outQuart", function(v)
-                v = clamp01(v)
-                searchStrokeRef.Color = theme.line:Lerp(theme.accent, v)
-                searchStrokeRef.Transparency = 0.25 - 0.15 * v
-            end)
-        end)
         searchBox:GetPropertyChangedSignal("Text"):Connect(function()
-            refreshClear()
-            if applyFilterInstant then applyFilterInstant(true) end
-            if TIP.hide then TIP.hide() end
+            if applyFilterInstant then
+                applyFilterInstant(true)
+                contentShow(8)
+            end
         end)
 
         local function topButton(x, iconName, onClick)
@@ -6429,75 +6194,15 @@ local function createMenu(onUnloaded)
         content = group(window, SIDEBAR, TOPBAR, MAIN_W, H - TOPBAR)
         content.Name = "ContentGroup"
         content.ZIndex = 3
-        local HEAD_H = 66
-        local catHead = group(content, 0, 0, MAIN_W, HEAD_H)
-        catHead.Name = "CategoryHeader"
-        catHead.ZIndex = 3
-        catHead.ClipsDescendants = false
-        local headWash = rect(catHead, PAD, 8, MAIN_W - PAD * 2, 46, white, 12)
-        headWash.ZIndex = 1
-        headWash.BackgroundTransparency = 0.93
-        local headWashGrad = new("UIGradient", headWash, {
-            Rotation = 90,
-            Transparency = NumberSequence.new({
-                NumberSequenceKeypoint.new(0, 0.55), NumberSequenceKeypoint.new(0.55, 0.82),
-                NumberSequenceKeypoint.new(1, 1),
-            }),
-        })
-        themeGrad(headWashGrad, "accent", "secondary")
-        local chipGlow = rect(catHead, PAD + 2, 14, 36, 36, "accent", 12)
-        chipGlow.ZIndex = 2
-        chipGlow.BackgroundTransparency = 0.82
-        local chip = rect(catHead, PAD + 6, 18, 28, 28, white, 9)
-        chip.ZIndex = 3
-        local chipGrad = new("UIGradient", chip, { Rotation = 35 })
-        themeGrad(chipGrad, "accent", "secondary")
-        CAT.icons = {}
-        for i, cat in ipairs(cats) do
-            local ic = makeIcon(chip, cat.icon, 16)
-            ic.holder.AnchorPoint = Vector2.new(0.5, 0.5)
-            ic.holder.Position = UDim2.fromScale(0.5, 0.5)
-            ic.holder.ZIndex = 5
-            ic.img.ZIndex = 5
-            ic.fallback.ZIndex = 5
-            ic.setColor(white)
-            ic.holder.Visible = (i == 1)
-            CAT.icons[i] = ic
-        end
-        CAT.title = label(catHead, cats[1].name, PAD + 44, 12, MAIN_W - PAD * 2 - 140, 24, S_HEAD, "ink", true)
-        CAT.title.ZIndex = 5
-        CAT.sub = label(catHead, "", PAD + 44, 34, MAIN_W - PAD * 2 - 140, 16, S_CAP, "dim")
-        CAT.sub.ZIndex = 5
-        local metaPill = rect(catHead, MAIN_W - PAD - 8 - 78, 19, 78, 22, "accent", 8)
-        metaPill.ZIndex = 3
-        metaPill.BackgroundTransparency = 0.86
-        CAT.meta = label(metaPill, "0 active", 0, 0, 78, 22, S_CAP - 1, "accent", true, center)
-        CAT.meta.ZIndex = 4
-        CAT.bar = rect(catHead, PAD + 4, HEAD_H - 8, MAIN_W - PAD * 2 - 8, 2, white, 1)
-        CAT.bar.ZIndex = 4
-        CAT.barGrad = new("UIGradient", CAT.bar, {
-            Rotation = 0,
-            Transparency = NumberSequence.new({
-                NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(0.55, 0.35),
-                NumberSequenceKeypoint.new(1, 1),
-            }),
-        })
-        themeGrad(CAT.barGrad, "accent", "secondary")
-
         scroll = new("ScrollingFrame", content, {
-            Name = "Content", Position = UDim2.fromOffset(PAD, HEAD_H),
-            Size = UDim2.fromOffset(MAIN_W - PAD * 2, H - TOPBAR - HEAD_H - PAD),
+            Name = "Content", Position = UDim2.fromOffset(PAD, PAD),
+            Size = UDim2.fromOffset(MAIN_W - PAD * 2, H - TOPBAR - PAD * 2),
             BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 4,
             ScrollBarImageColor3 = theme.accent, CanvasSize = UDim2.new(0, 0, 0, 0),
-            AutomaticCanvasSize = Enum.AutomaticSize.None,
+            AutomaticCanvasSize = Enum.AutomaticSize.Y,
             ScrollingDirection = Enum.ScrollingDirection.Y,
             ScrollingEnabled = false, ClipsDescendants = true, ZIndex = 3,
             VerticalScrollBarInset = Enum.ScrollBarInset.ScrollBar,
-        })
-        -- inner padding keeps outer stroke edges off the scroll clip rect
-        new("UIPadding", scroll, {
-            PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 4),
-            PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 4),
         })
         gridLayout = new("UIGridLayout", scroll, {
             CellSize = UDim2.fromOffset(DENSITY.Normal.w, DENSITY.Normal.h),
@@ -6506,41 +6211,19 @@ local function createMenu(onUnloaded)
             HorizontalAlignment = Enum.HorizontalAlignment.Left,
             VerticalAlignment = Enum.VerticalAlignment.Top,
         })
-        CAT.none = label(content, "No matching modules — try another keyword", PAD, HEAD_H + 96, MAIN_W - PAD * 2, 30, S_TITLE, "dim", false, center)
-        CAT.none.Name = "NoResults"
-        CAT.none.ZIndex = 8
-        CAT.none.Visible = false
 
         -- active panel
-        local activeWash = rect(windowBg, W - ACTIVE_W, 0, ACTIVE_W, TOPBAR, white, 0)
-        activeWash.ZIndex = 2
-        activeWash.BackgroundTransparency = 0.93
-        local activeWashGrad = new("UIGradient", activeWash, {
-            Rotation = 90,
-            Transparency = NumberSequence.new({
-                NumberSequenceKeypoint.new(0, 0.55), NumberSequenceKeypoint.new(0.6, 0.85),
-                NumberSequenceKeypoint.new(1, 1),
-            }),
-        })
-        themeGrad(activeWashGrad, "accent", "secondary")
         local activePanel = rect(window, W - ACTIVE_W, 0, ACTIVE_W, H, "base", 16)
         activePanel.Name = "ActivePanel"
         activePanel.BackgroundTransparency = 1
         activePanel.ZIndex = 2
-        local activeMark = rect(window, W - ACTIVE_W + PAD, 28, 3, 16, white, 2)
-        activeMark.ZIndex = 5
-        local activeMarkGrad = new("UIGradient", activeMark, { Rotation = 90 })
-        themeGrad(activeMarkGrad, "accent", "secondary")
-        local activeTitle = label(window, "Active", W - ACTIVE_W + PAD + 11, 22, 120, 28, S_HEAD, "ink", true)
+        local activeTitle = label(window, "Active", W - ACTIVE_W + 16, 22, 120, 28, S_HEAD, "ink", true)
         activeTitle.ZIndex = 5
-        countBadge = rect(window, W - 16 - 36, 25, 36, 22, white, 7)
-        countBadge.AnchorPoint = Vector2.new(0.5, 0.5)
-        countBadge.Position = UDim2.fromOffset(W - 16 - 18, 36)
+        countBadge = rect(window, W - 16 - 36, 25, 36, 22, "accent", 7)
         countBadge.ZIndex = 5
         countGrad = new("UIGradient", countBadge, { Rotation = 0 })
         countLabel = label(countBadge, "0", 0, 0, 36, 22, S_CAP, "onAccent", true, center)
         countLabel.ZIndex = 6
-        countScale = new("UIScale", countBadge, { Scale = 1 })
 
         activeScroll = new("ScrollingFrame", window, {
             Name = "ActiveList", Position = UDim2.fromOffset(W - ACTIVE_W + PAD, TOPBAR + PAD),
@@ -6550,33 +6233,18 @@ local function createMenu(onUnloaded)
             ScrollingEnabled = false, ClipsDescendants = true, ZIndex = 5,
         })
         activeRowW = ACTIVE_W - PAD * 2
-        emptyLabel = label(window, "Nothing active yet\ntoggle a card to list it here", W - ACTIVE_W + PAD, TOPBAR + 54, ACTIVE_W - PAD * 2, 54, S_CAP, "dim", false, center)
+        emptyLabel = label(window, "No active functions", W - ACTIVE_W, TOPBAR + 64, ACTIVE_W, 40, S_CAP, "dim", false, center)
         emptyLabel.TextWrapped = true
         emptyLabel.TextTruncate = Enum.TextTruncate.None
         emptyLabel.ZIndex = 5
 
-        -- toast (floating pill, bottom center of the content pane)
-        TOAST.pill = rect(window, SIDEBAR + MAIN_W / 2, H - 12, 120, 26, "raised", 13)
-        TOAST.pill.Name = "Toast"
-        TOAST.pill.AnchorPoint = Vector2.new(0.5, 1)
-        TOAST.pill.ZIndex = 29
-        TOAST.pill.BackgroundTransparency = 1
-        TOAST.pill.Visible = false
-        TOAST.stroke = stroke(TOAST.pill, "accent", 1, 1)
-        TOAST.stroke.ZIndex = 30
-        TOAST.label = label(TOAST.pill, "", 8, 0, 104, 26, S_CAP, "pale", true, center)
-        TOAST.label.ZIndex = 31
-        TOAST.label.TextTransparency = 1
-        TOAST.label.Visible = false
-
-        -- title tooltip for truncated card names
-        TIP.frame = rect(window, 0, 0, 60, 22, "raised", 6)
-        TIP.frame.Name = "TitleTip"
-        TIP.frame.ZIndex = 70
-        TIP.frame.Visible = false
-        TIP.stroke = stroke(TIP.frame, "line", 1, 0.3)
-        TIP.label = label(TIP.frame, "", 0, 0, 60, 22, S_CAP, "ink", true, center)
-        TIP.label.ZIndex = 72
+        -- toast (bottom center)
+        toastLabel = label(window, "", SIDEBAR + PAD, H - 30, MAIN_W - PAD * 2, 20, S_CAP, "pale", true, center)
+        toastLabel.ZIndex = 30
+        toastLabel.TextTransparency = 1
+        toastLabel.Visible = false
+        toastLabel.AnchorPoint = Vector2.new(0, 1)
+        toastLabel.Position = UDim2.fromOffset(SIDEBAR + PAD, H - 10)
 
         -- smooth scroll registry
         mainScroll = addScroll(scroll, "main")
@@ -6600,69 +6268,63 @@ local function createMenu(onUnloaded)
         y = math.clamp(y, 0, math.max(0, size.Y - h))
         origin = Vector2.new(x, y)
         window.Position = UDim2.fromOffset(math.round(x), math.round(y))
-        if shadow then
-            shadow.Position = UDim2.fromOffset(math.round(x) + 6, math.round(y) + 12)
-        end
         updatePanelPos()
-        if CFG.frame and CFG.frame.Visible then updateConfigsPos() end
+        if configsFrame and configsFrame.Visible then updateConfigsPos() end
     end
 
     updatePanelPos = function()
-        if not panelFrame then return end
+        if not P.frame then return end
         local size = viewSize()
         local ox = origin and origin.X or 0
         local oy = origin and origin.Y or 0
         local pw = PANEL_W * fitScale
-        local ph = (panelFrame:GetAttribute("PanelHeight") or 300) * fitScale
-        local sx = W * fitScale
-        local px1 = ox - pw + 2
+        local ph = (P.frame:GetAttribute("PanelHeight") or 300) * fitScale
+        local px1 = ox - pw - 12
         local side = -1
         if px1 < 8 then
-            px1 = ox + sx - 2
+            px1 = ox + W * fitScale + 12
             side = 1
-            if px1 + pw > size.X - 8 then
-                px1 = ox - pw + 2
-                side = -1
-            end
         end
-        px1 = math.clamp(px1, 8, math.max(8, size.X - pw - 8))
-        local py1 = math.clamp(oy + 14, 8, math.max(8, size.Y - ph - 8))
-        panelFrame:SetAttribute("PanelX", px1)
-        panelFrame:SetAttribute("PanelY", py1)
-        panelFrame:SetAttribute("PanelSide", side)
-        local openE = clamp01(channels.panelOpen and channels.panelOpen.cur or 0)
-        if panelScale then panelScale.Scale = fitScale * (0.96 + 0.04 * openE) end
+        local naturalX, naturalY = px1, oy + 16
+        local tx, ty = naturalX, naturalY
+        if P.manual then
+            tx += P.manual.dx or 0
+            ty += P.manual.dy or 0
+        end
+        tx = math.clamp(tx, 8, math.max(8, size.X - pw - 8))
+        ty = math.clamp(ty, 8, math.max(8, size.Y - ph - 8))
+        P.frame:SetAttribute("PanelX", tx)
+        P.frame:SetAttribute("PanelY", ty)
+        P.frame:SetAttribute("PanelSide", side)
+        local openC = channels.panelOpen
+        local openE = clamp01(openC and openC.cur or 0)
+        if P.scale and not (openC and openC.active) then P.scale.Scale = fitScale end
         local slide = (1 - easeFns.outQuart(openE)) * 16 * side
-        panelFrame.Position = UDim2.fromOffset(math.round(px1 + slide), math.round(py1))
+        P.frame.Position = UDim2.fromOffset(math.round(tx + slide), math.round(ty))
     end
 
     updateConfigsPos = function()
-        if not CFG.frame then return end
+        if not configsFrame then return end
         local size = viewSize()
         local ox = origin and origin.X or 0
         local oy = origin and origin.Y or 0
         local pw = PANEL_W * fitScale
-        local ph = (CFG.frame:GetAttribute("PanelHeight") or 474) * fitScale
-        local sx = W * fitScale
-        local px1 = ox - pw + 2
+        local ph = (configsFrame:GetAttribute("PanelHeight") or 360) * fitScale
+        local px1 = ox - pw - 12
         local side = -1
         if px1 < 8 then
-            px1 = ox + sx - 2
+            px1 = ox + W * fitScale + 12
             side = 1
-            if px1 + pw > size.X - 8 then
-                px1 = ox - pw + 2
-                side = -1
-            end
         end
         px1 = math.clamp(px1, 8, math.max(8, size.X - pw - 8))
-        local py1 = math.clamp(oy + 14, 8, math.max(8, size.Y - ph - 8))
-        CFG.frame:SetAttribute("PanelX", px1)
-        CFG.frame:SetAttribute("PanelY", py1)
-        CFG.frame:SetAttribute("PanelSide", side)
+        local py1 = math.clamp(oy + 16, 8, math.max(8, size.Y - ph - 8))
+        configsFrame:SetAttribute("PanelX", px1)
+        configsFrame:SetAttribute("PanelY", py1)
+        configsFrame:SetAttribute("PanelSide", side)
         local openE = clamp01(channels.configsOpen and channels.configsOpen.cur or 0)
-        if CFG.scale then CFG.scale.Scale = fitScale * (0.96 + 0.04 * openE) end
+        if configsScale then configsScale.Scale = fitScale * (0.96 + 0.04 * openE) end
         local slide = (1 - easeFns.outQuart(openE)) * 16 * side
-        CFG.frame.Position = UDim2.fromOffset(math.round(px1 + slide), math.round(py1))
+        configsFrame.Position = UDim2.fromOffset(math.round(px1 + slide), math.round(py1))
     end
 
     fit = function(recenter)
@@ -6686,68 +6348,9 @@ local function createMenu(onUnloaded)
         else
             place(origin.X + (last - s) * W / 2, origin.Y + (last - s) * H / 2)
         end
-        if panelFrame and panelFrame.Visible then updatePanelPos() end
-        if CFG.frame and CFG.frame.Visible then updateConfigsPos() end
+        if P.frame and P.frame.Visible then updatePanelPos() end
+        if configsFrame and configsFrame.Visible then updateConfigsPos() end
         if relayoutTiles then relayoutTiles() end
-    end
-
-    --========================================================
-    -- title tooltip (truncated card names)
-    --========================================================
-    TIP.show = function(text, anchor)
-        if not TIP.frame or not TIP.label or not anchor or not window then return end
-        if TIP.target == anchor and TIP.frame.Visible then return end
-        local abs = anchor.AbsolutePosition
-        local wabs = window.AbsolutePosition
-        local s = math.max(0.3, fitScale)
-        local tw = TextService:GetTextSize(tostring(text or ""), S_CAP, FONT_B, Vector2.new(2000, 100)).X
-        local bw = math.ceil(tw + 18)
-        local ax = (abs.X - wabs.X) / s
-        local ay = (abs.Y - wabs.Y) / s
-        local x = math.clamp(ax, 6, math.max(6, W - bw - 6))
-        local y = ay - 28
-        if y < 6 then y = ay + anchor.AbsoluteSize.Y / s + 8 end
-        TIP.target = anchor
-        TIP.frame.Size = UDim2.fromOffset(bw, 22)
-        TIP.label.Size = UDim2.fromOffset(bw, 22)
-        TIP.label.Text = tostring(text or "")
-        TIP.frame.Position = UDim2.fromOffset(math.round(x), math.round(y))
-        TIP.frame.Visible = true
-        anim("tipShow", 1, 0.14, "outQuart", function(v)
-            if not TIP.frame then return end
-            local e = clamp01(v)
-            TIP.frame.BackgroundTransparency = 1 - 0.96 * e
-            TIP.stroke.Transparency = 1 - 0.7 * e
-            TIP.label.TextTransparency = 1 - e
-            TIP.frame.Position = UDim2.fromOffset(math.round(x), math.round(y + (1 - e) * 4))
-        end)
-    end
-
-    TIP.hide = function(anchor)
-        if anchor ~= nil and TIP.target ~= anchor then return end
-        if not TIP.frame then return end
-        TIP.target = nil
-        if not TIP.frame.Visible then return end
-        anim("tipShow", 0, 0.12, "outQuart", function(v)
-            if not TIP.frame then return end
-            local e = clamp01(v)
-            TIP.frame.BackgroundTransparency = 1 - 0.96 * e
-            TIP.stroke.Transparency = 1 - 0.7 * e
-            TIP.label.TextTransparency = 1 - e
-        end, 0, function()
-            if TIP.frame and not TIP.target then TIP.frame.Visible = false end
-        end)
-    end
-
-    local function titleTruncated(lbl)
-        if not lbl then return false end
-        local w = (lbl.Size and lbl.Size.X and lbl.Size.X.Offset) or 0
-        if w <= 0 then w = lbl.AbsoluteSize.X / math.max(0.3, fitScale or 1) end
-        if w <= 1 then return false end
-        local text = tostring(lbl.Text or "")
-        if text == "" then return false end
-        local tw = TextService:GetTextSize(text, lbl.TextSize, lbl.Font, Vector2.new(2000, 100)).X
-        return tw > w + 0.5
     end
 
     local function moveToSavedPosition(animate)
@@ -6804,9 +6407,12 @@ local function createMenu(onUnloaded)
             -- scrollbar fade on hover
             local isHover = hoveredScroll == s
             local target = isHover and 1 or 0
-            s.hover += (target - s.hover) * math.min(1, dt * 10)
-            if math.abs(target - s.hover) < 0.01 then s.hover = target end
-            s.frame.ScrollBarImageTransparency = 1 - 0.85 * s.hover
+            if s.hover ~= target then
+                s.hover += (target - s.hover) * math.min(1, dt * 10)
+                if math.abs(target - s.hover) < 0.01 then s.hover = target end
+                s.frame.ScrollBarThickness = 3 + math.floor(s.hover * 3 + 0.5)
+                s.frame.ScrollBarImageTransparency = 1 - 0.85 * s.hover
+            end
         end
     end
 
@@ -6814,7 +6420,16 @@ local function createMenu(onUnloaded)
     -- active functions panel rows
     --========================================================
     local function styleActiveRow(row)
-        if row and row.paint then row.paint() end
+        local t = theme
+        row.title.TextColor3 = t.ink
+        row.sub.TextColor3 = t.dim
+        row.bar.BackgroundColor3 = t.accent
+        row.card.BackgroundColor3 = t.activeCard
+        row.cardGrad.Color = ColorSequence.new(t.cardTop, t.activeCard)
+        row.stroke.Color = t.line
+        row.stroke.Transparency = 0.3
+        row.offBg.BackgroundColor3 = t.raised
+        row.offGlyph.TextColor3 = t.dim
     end
 
     local function removeRow(row)
@@ -6822,118 +6437,67 @@ local function createMenu(onUnloaded)
         if activeMap[row.key] == row then activeMap[row.key] = nil end
     end
 
-    local activeRowSeq = 0
     local function makeActiveRow(def, animateIn)
         local key = def.key
-        activeRowSeq += 1
-        local rid = activeRowSeq
-        local row = { def = def, key = key, p = 0, y = nil, closing = false, dead = false, hover = 0 }
+        local row = { def = def, key = key, p = 0, y = nil, closing = false, dead = false }
         local frame = rect(activeScroll, 0, 0, activeRowW, 0, nil, nil)
-        frame.ClipsDescendants = false
+        frame.ClipsDescendants = true
         frame.ZIndex = 5
-        local card = new("TextButton", frame, {
-            Position = UDim2.fromOffset(2, 0), Size = UDim2.fromOffset(activeRowW - 4, ROW_H),
-            BackgroundColor3 = theme.activeCard, BorderSizePixel = 0, AutoButtonColor = false,
-            Text = "", ZIndex = 5,
-        })
-        local rowScale = new("UIScale", card, { Scale = 1 })
-        round(card, 10)
-        local cardGrad = new("UIGradient", card, { Rotation = 90, Color = ColorSequence.new(theme.cardTop, theme.activeCard) })
+        local card = rect(frame, 0, 0, activeRowW, ROW_H, "card", 10)
+        card.ZIndex = 5
+        local cardGrad = new("UIGradient", card, { Rotation = 90, Color = ColorSequence.new(theme.cardTop, theme.card) })
         local st = new("UIStroke", card, {
-            Thickness = 1, Transparency = 0.3, Color = theme.accent,
+            Thickness = 1, Transparency = 0.3, Color = theme.line,
             ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
         })
-        pcall(function() st.LineJoinMode = Enum.LineJoinMode.Round end)
-        st.ZIndex = 6
-        -- complete state marker (dot + soft halo) instead of the old cut-off left bar
-        local dotHalo = rect(card, 10, ROW_H / 2 - 8, 16, 16, "accent", 8)
-        dotHalo.BackgroundTransparency = 0.82
-        dotHalo.ZIndex = 6
-        local dot = rect(dotHalo, 4, 4, 8, 8, "accent", 4)
-        dot.ZIndex = 7
-        local title = label(card, def.title, 32, 6, activeRowW - 32 - 44, 20, S_TITLE, "ink", true)
+        local bar = rect(card, 0, 9, 3, ROW_H - 18, "accent", 2)
+        bar.ZIndex = 6
+        local title = label(card, def.title, 12, 6, activeRowW - 46, 20, S_TITLE, "ink", true)
         title.ZIndex = 6
         local catName = cats[def.cat] and cats[def.cat].name or "Function"
-        local sub = label(card, catName, 32, 27, activeRowW - 32 - 44, 16, S_CAP, "dim")
+        local sub = label(card, catName, 12, 27, activeRowW - 46, 16, S_CAP, "dim")
         sub.ZIndex = 6
         local off = new("TextButton", card, {
             Position = UDim2.fromOffset(activeRowW - 30, 15), Size = UDim2.fromOffset(22, 22),
             BackgroundTransparency = 1, BorderSizePixel = 0, Text = "",
-            AutoButtonColor = false, ZIndex = 8,
+            AutoButtonColor = false, ZIndex = 7,
         })
         local offBg = rect(off, 0, 0, 22, 22, "raised", 6)
-        offBg.ZIndex = 7
+        offBg.ZIndex = 6
         local offGlyph = label(off, "×", 0, 0, 22, 22, S_TITLE + 2, "dim", true, center)
-        offGlyph.ZIndex = 8
-        row.frame, row.card, row.cardGrad, row.stroke, row.dotHalo, row.dot = frame, card, cardGrad, st, dotHalo, dot
+        offGlyph.ZIndex = 7
+        row.frame, row.card, row.cardGrad, row.stroke, row.bar = frame, card, cardGrad, st, bar
         row.title, row.sub, row.off, row.offBg, row.offGlyph = title, sub, off, offBg, offGlyph
-
-        row.paint = function()
-            local t = theme
-            local v = clamp01(row.p or 0)
-            local a = 1 - v
-            local hv = clamp01(row.hover or 0)
-            frame.Visible = v > 0.001
-            title.TextColor3 = t.ink
-            sub.TextColor3 = t.dim
-            title.TextTransparency = a
-            sub.TextTransparency = a
-            -- white base so the gradient supplies the exact card colors, not a squared tint
-            card.BackgroundColor3 = white
-            card.BackgroundTransparency = a
-            cardGrad.Color = ColorSequence.new(t.cardTop:Lerp(t.activeCard, 0.5 - 0.35 * hv), t.activeCard)
-            st.Color = t.accent:Lerp(t.line, 0.32 - 0.27 * hv)
-            st.Transparency = a + (1 - a) * (0.2 - 0.16 * hv)
-            dotHalo.BackgroundColor3 = t.accent
-            dotHalo.BackgroundTransparency = a + (1 - a) * (0.84 - 0.16 * hv)
-            dot.BackgroundColor3 = t.accent
-            dot.BackgroundTransparency = a
-            offBg.BackgroundColor3 = t.raised
-            offBg.BackgroundTransparency = a
-            off.BackgroundTransparency = 1
-            offGlyph.TextColor3 = t.dim
-            offGlyph.TextTransparency = a
-        end
+        styleActiveRow(row)
 
         local function apply(v)
             v = clamp01(v)
             row.p = v
-            local a = 1 - v
-            frame.Visible = v > 0.001
+            local vis = v > 0.001
+            frame.Visible = vis
             frame.Size = UDim2.fromOffset(activeRowW, math.max(0.5, ROW_H * v))
-            rowScale.Scale = math.max(0.01, v)
-            card.Position = UDim2.fromOffset(2 - 12 * a, 0)
-            row.paint()
+            local alpha = 1 - v
+            card.Position = UDim2.fromOffset(-14 * alpha, 0)
+            card.BackgroundTransparency = alpha
+            bar.BackgroundTransparency = alpha
+            title.TextTransparency = alpha
+            sub.TextTransparency = alpha
+            off.BackgroundTransparency = 1
+            offBg.BackgroundTransparency = alpha
+            offGlyph.TextTransparency = alpha
+            st.Transparency = alpha + (1 - alpha) * 0.3
             row.dead = row.closing and v <= 0.001
         end
         row.apply = apply
-        row.paint()
-
-        card.MouseEnter:Connect(function()
-            anim("arowHover_" .. rid, 1, 0.12, "outQuart", function(v)
-                row.hover = v
-                row.paint()
-            end)
-        end)
-        card.MouseLeave:Connect(function()
-            anim("arowHover_" .. rid, 0, 0.14, "outQuart", function(v)
-                row.hover = v
-                row.paint()
-            end)
-        end)
-        card.Activated:Connect(function()
-            if row.dead or row.closing then return end
-            if jumpToTile then jumpToTile(def) end
-        end)
 
         off.MouseEnter:Connect(function()
-            anim("aoffHover_" .. rid, 1, 0.12, "outQuart", function(v)
+            anim("aoffHover_" .. key, 1, 0.12, "outQuart", function(v)
                 offBg.BackgroundColor3 = theme.raised:Lerp(theme.muted, v)
                 offGlyph.TextColor3 = theme.dim:Lerp(theme.ink, v)
             end)
         end)
         off.MouseLeave:Connect(function()
-            anim("aoffHover_" .. rid, 0, 0.14, "outQuart", function(v)
+            anim("aoffHover_" .. key, 0, 0.14, "outQuart", function(v)
                 offBg.BackgroundColor3 = theme.raised:Lerp(theme.muted, v)
                 offGlyph.TextColor3 = theme.dim:Lerp(theme.ink, v)
             end)
@@ -6951,7 +6515,7 @@ local function createMenu(onUnloaded)
         else
             table.insert(activeRows, 1, row)
         end
-        anim("arow_" .. key, 1, 0.28, "outQuart", apply)
+        anim("arow_" .. key, 1, 0.26, "outQuart", apply)
         if not state.motion then apply(1) end
         return row
     end
@@ -6972,7 +6536,7 @@ local function createMenu(onUnloaded)
                 removed = true
             end
         end
-        local cursor = 3
+        local cursor = 0
         for _, row in ipairs(activeRows) do
             local targetY = cursor
             if row.y == nil then row.y = targetY end
@@ -6981,7 +6545,7 @@ local function createMenu(onUnloaded)
             row.frame.Position = UDim2.fromOffset(0, math.floor(row.y + 0.5))
             cursor += (ROW_H + ROW_GAP) * row.p
         end
-        local total = cursor + 3
+        local total = cursor
         if #activeRows > 0 then
             total -= ROW_GAP * activeRows[#activeRows].p
         end
@@ -6997,32 +6561,15 @@ local function createMenu(onUnloaded)
     --========================================================
     -- toast
     --========================================================
-    TOAST.timer = 0
-    function TOAST.apply(v)
-        v = clamp01(v)
-        if TOAST.pill then
-            TOAST.pill.Position = UDim2.fromOffset(SIDEBAR + MAIN_W / 2, H - 12 + (1 - v) * 10)
-            TOAST.pill.BackgroundTransparency = 1 - 0.07 * v
-            TOAST.pill.Visible = v > 0.001
-        end
-        if TOAST.stroke then TOAST.stroke.Transparency = 1 - 0.55 * v end
-        if TOAST.label then
-            TOAST.label.TextTransparency = 1 - v
-            TOAST.label.Visible = v > 0.001
-        end
-    end
+    local toastTimer = 0
     local function showToast(msg)
-        if not TOAST.pill or not TOAST.label then return end
-        local text = tostring(msg or "")
-        local tw = TextService:GetTextSize(text, S_CAP, FONT_B, Vector2.new(MAIN_W - 48, 40)).X
-        local w = math.clamp(math.ceil(tw) + 30, 90, MAIN_W - 40)
-        TOAST.pill.Size = UDim2.fromOffset(w, 26)
-        TOAST.label.Text = text
-        TOAST.label.Size = UDim2.fromOffset(w - 16, 26)
-        TOAST.label.TextTruncate = Enum.TextTruncate.AtEnd
-        TOAST.timer = 1.7
-        anim("toastIn", 1, 0.16, "outQuart", TOAST.apply)
+        if not toastLabel then return end
+        toastLabel.Text = tostring(msg)
+        toastLabel.Visible = true
+        anim("toastIn", 1, 0.16, "outQuart", function(v) toastLabel.TextTransparency = 1 - v end)
+        toastTimer = 1.7
     end
+    notifySink = function(msg) showToast(msg) end
 
     --========================================================
     -- settings panel (floating, animated) + controls
@@ -7031,40 +6578,42 @@ local function createMenu(onUnloaded)
     local function panelButton(parent, text, x, y, w, h, filled, click)
         local btn = new("TextButton", parent, {
             Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(w, h),
-            BackgroundColor3 = white,
+            BackgroundColor3 = filled and theme.accent or theme.raised,
             BorderSizePixel = 0, AutoButtonColor = false, Text = "", ZIndex = 66,
         })
         round(btn, 8)
-        local btnGrad = nil
+        local btnGrad, btnStroke = nil, nil
         if filled then
-            -- white base + gradient gives the true accent-to-secondary fill
-            btnGrad = themeGrad(new("UIGradient", btn, { Rotation = 0 }), "accent", "secondary")
+            btnGrad = gradient(btn, theme.accent, theme.secondary, 0)
         else
-            paint(btn, "BackgroundColor3", "raised")
-            stroke(btn, "line", 1, 0.3)
+            btnStroke = stroke(btn, "line", 1, 0.3)
         end
-        local btnStroke = btn:FindFirstChildOfClass("UIStroke")
         local txt = label(btn, text, 0, 0, w, h, S_CAP + 1, filled and "onAccent" or "ink", true, center)
         txt.ZIndex = 67
         local sc = new("UIScale", btn, { Scale = 1 })
         pbtnSeq += 1
         local key = "pbtn_" .. pbtnSeq
-        local function hoverFill(v)
-            if filled then
-                if btnGrad then
-                    btnGrad.Color = ColorSequence.new(theme.accent:Lerp(white, 0.16 * v), theme.secondary:Lerp(white, 0.16 * v))
-                end
-            else
-                btn.BackgroundColor3 = theme.raised:Lerp(theme.muted, 0.55 * v)
-                if btnStroke then btnStroke.Color = theme.line:Lerp(theme.accent, v) end
-            end
-        end
+        P.btnRegistry[#P.btnRegistry + 1] = { btn = btn, filled = filled, grad = btnGrad, stroke = btnStroke, txt = txt, key = key }
         btn.MouseEnter:Connect(function()
-            anim(key .. "h", 1, 0.12, "outQuart", hoverFill)
+            anim(key .. "h", 1, 0.12, "outQuart", function(v)
+                if filled then
+                    btn.BackgroundColor3 = theme.accent:Lerp(white, 0.12 * v)
+                    if btnGrad then btnGrad.Color = ColorSequence.new(theme.accent:Lerp(white, 0.12 * v), theme.secondary:Lerp(white, 0.12 * v)) end
+                else
+                    btn.BackgroundColor3 = theme.raised:Lerp(theme.muted, 0.55 * v)
+                    if btnStroke then btnStroke.Color = theme.line:Lerp(theme.accent, v) end
+                end
+            end)
         end)
         btn.MouseLeave:Connect(function()
             anim(key .. "h", 0, 0.14, "outQuart", function(v)
-                hoverFill(v)
+                if filled then
+                    btn.BackgroundColor3 = theme.accent:Lerp(white, 0.12 * v)
+                    if btnGrad then btnGrad.Color = ColorSequence.new(theme.accent:Lerp(white, 0.12 * v), theme.secondary:Lerp(white, 0.12 * v)) end
+                else
+                    btn.BackgroundColor3 = theme.raised:Lerp(theme.muted, 0.55 * v)
+                    if btnStroke then btnStroke.Color = theme.line:Lerp(theme.accent, v) end
+                end
                 anim(key .. "p", 1, 0.14, "outBack", function(pv) sc.Scale = 0.95 + 0.05 * pv end)
             end)
         end)
@@ -7080,64 +6629,257 @@ local function createMenu(onUnloaded)
         return btn
     end
 
+    P.layout = function(h)
+        P.curH = math.max(90, h)
+        if not P.frame then return end
+        local hh = P.curH
+        P.frame:SetAttribute("PanelHeight", hh)
+        P.frame.Size = UDim2.fromOffset(PANEL_W, hh)
+        if P.card then P.card.Size = UDim2.fromOffset(PANEL_W, hh) end
+        if P.shadow then P.shadow.Size = UDim2.fromOffset(PANEL_W, hh) end
+        local bodyH = math.max(44, hh - P.headH)
+        if P.body then P.body.Size = UDim2.fromOffset(PANEL_W, bodyH) end
+        if P.scroll then
+            P.scroll.Size = UDim2.fromOffset(PANEL_W - 24, math.max(16, bodyH - 20))
+        end
+    end
+
+    P.applyOpen = function(v)
+        if not P.frame then return end
+        local e = clamp01(v)
+        if P.card then fadeGroup(P.card, 1 - e) end
+        if P.shadow then P.shadow.BackgroundTransparency = 0.45 + (1 - e) * 0.55 end
+        if P.scale then P.scale.Scale = fitScale * (0.94 + 0.06 * v) end
+        local bx = P.frame:GetAttribute("PanelX") or 0
+        local by = P.frame:GetAttribute("PanelY") or 0
+        local side = P.frame:GetAttribute("PanelSide") or -1
+        local slide = (1 - easeFns.outQuart(e)) * 16 * side
+        P.frame.Position = UDim2.fromOffset(math.round(bx + slide), math.round(by))
+        if v <= 0.002 and (channels.panelOpen.target or 0) == 0 then
+            P.frame.Visible = false
+            P.manual = nil
+            P.drag = nil
+        end
+    end
+
     ensurePanel = function()
-        if panelFrame then return end
-        panelFrame = group(viewport, 0, 0, PANEL_W, 100)
-        panelFrame.Name = "SettingsPanel"
-        panelFrame.ZIndex = 46
-        panelFrame.Visible = false
-        panelScale = new("UIScale", panelFrame, { Scale = 1 })
-        panelFrame:SetAttribute("PanelHeight", 100)
-        anim("panelOpen", 0, 0, nil, function(v)
-            local e = easeFns.outQuart(clamp01(v))
-            if panelFrame then
-                fadeGroup(panelFrame, 1 - e)
-                panelScale.Scale = fitScale * (0.96 + 0.04 * e)
-                local bx = panelFrame:GetAttribute("PanelX") or 0
-                local by = panelFrame:GetAttribute("PanelY") or 0
-                local side = panelFrame:GetAttribute("PanelSide") or -1
-                panelFrame.Position = UDim2.fromOffset(
-                    math.round(bx + (1 - e) * 16 * side), math.round(by))
-                if v <= 0.002 and (channels.panelOpen.target or 0) == 0 then
-                    panelFrame.Visible = false
+        if P.frame then return end
+        P.frame = group(viewport, 0, 0, PANEL_W, 100)
+        P.frame.Name = "SettingsPanel"
+        P.frame.ZIndex = 60
+        P.frame.Visible = false
+        P.frame.Active = true
+        P.frame.ClipsDescendants = false
+        P.frame.BackgroundTransparency = 1
+        P.frame.GroupTransparency = 0
+        P.scale = new("UIScale", P.frame, { Scale = 1 })
+        P.frame:SetAttribute("PanelHeight", 100)
+        P.frame:SetAttribute("PanelX", 0)
+        P.frame:SetAttribute("PanelY", 0)
+        P.frame:SetAttribute("PanelSide", -1)
+
+        P.shadow = new("Frame", P.frame, {
+            Name = "PanelShadow", Position = UDim2.fromOffset(0, 6),
+            Size = UDim2.fromOffset(PANEL_W, 100), BackgroundColor3 = theme.shade, BackgroundTransparency = 0.45,
+            BorderSizePixel = 0, ZIndex = 1, Active = false,
+        })
+        round(P.shadow, 12)
+
+        P.card = group(P.frame, 0, 0, PANEL_W, 100)
+        P.card.Name = "PanelCard"
+        P.card.ZIndex = 2
+        P.card.Active = true
+        P.card.ClipsDescendants = true
+        P.card.BackgroundTransparency = 0
+        P.card.BackgroundColor3 = theme.base
+        round(P.card, 12)
+        P.glow = new("UIStroke", P.card, {
+            Thickness = 3, Transparency = 0.86, Color = theme.accent, ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+        })
+        P.stroke = new("UIStroke", P.card, {
+            Thickness = 1, Transparency = 0.3, Color = theme.line, ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+        })
+
+        -- header: gradient accent -> secondary, top corners come from the outer card clip
+        P.header = new("Frame", P.card, {
+            Name = "PanelHeader", Position = UDim2.fromOffset(0, 0),
+            Size = UDim2.fromOffset(PANEL_W, P.headH), BackgroundColor3 = theme.accent,
+            BorderSizePixel = 0, ZIndex = 62, Active = true,
+        })
+        P.headerGrad = new("UIGradient", P.header, {
+            Rotation = 0, Color = ColorSequence.new(theme.accent, theme.secondary),
+        })
+
+        P.badge = new("Frame", P.header, {
+            Name = "HeaderBadge", Position = UDim2.fromOffset(10, (P.headH - 28) / 2), Size = UDim2.fromOffset(28, 28),
+            BackgroundColor3 = white, BackgroundTransparency = 0.82, BorderSizePixel = 0,
+            ZIndex = 63, Active = false,
+        })
+        round(P.badge, 9)
+        P.badgeGlow = new("UIStroke", P.badge, {
+            Thickness = 2, Transparency = 1, Color = white, ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+        })
+        P.badgeSc = new("UIScale", P.badge, { Scale = 1 })
+        P.headIcon = makeIcon(P.badge, "settings", 20)
+        P.headIcon.holder.AnchorPoint = Vector2.new(0.5, 0.5)
+        P.headIcon.holder.Position = UDim2.fromScale(0.5, 0.5)
+        P.headIcon.holder.Size = UDim2.fromOffset(20, 20)
+        P.headIcon.holder.ZIndex = 64
+        P.headIcon.img.ZIndex = 64
+        P.headIcon.fallback.ZIndex = 64
+        P.headIcon.setColor(theme.onAccent)
+        P.badge.MouseEnter:Connect(function()
+            anim("pHeadBadge", 1, 0.14, "outQuart", function(v)
+                if P.badge then
+                    P.badge.BackgroundTransparency = 0.82 - 0.18 * v
+                    P.badgeSc.Scale = 1 + 0.07 * v
+                    P.badgeGlow.Transparency = 1 - 0.5 * v
                 end
-            end
+            end)
         end)
+        P.badge.MouseLeave:Connect(function()
+            anim("pHeadBadge", 0, 0.16, "outQuart", function(v)
+                if P.badge then
+                    P.badge.BackgroundTransparency = 0.82 - 0.18 * v
+                    P.badgeSc.Scale = 1 + 0.07 * v
+                    P.badgeGlow.Transparency = 1 - 0.5 * v
+                end
+            end)
+        end)
+
+        P.titlePrev = label(P.header, "", 46, 0, PANEL_W - 94, P.headH, S_TITLE + 1, "onAccent", true, center)
+        P.titlePrev.ZIndex = 64
+        P.titlePrev.TextTransparency = 1
+        P.title = label(P.header, "", 46, 0, PANEL_W - 94, P.headH, S_TITLE + 1, "onAccent", true, center)
+        P.title.ZIndex = 65
+        P.title.TextTransparency = 0
+
+        P.closeBtn = new("TextButton", P.header, {
+            Name = "PanelClose", Position = UDim2.fromOffset(PANEL_W - 39, (P.headH - 30) / 2), Size = UDim2.fromOffset(30, 30),
+            BackgroundColor3 = white, BackgroundTransparency = 1, BorderSizePixel = 0, Text = "×",
+            TextSize = S_HEAD, Font = FONT_B, TextColor3 = theme.onAccent, AutoButtonColor = false, ZIndex = 66,
+        })
+        round(P.closeBtn, 9)
+        local closeSc = new("UIScale", P.closeBtn, { Scale = 1 })
+        local function closeHoverCur()
+            local hc = channels.pHeadClose
+            return hc and hc.cur or 0
+        end
+        local function closePressCur()
+            local pc = channels.pHeadCloseP
+            return pc and pc.cur or 1
+        end
+        local function applyCloseScale()
+            if closeSc then closeSc.Scale = (1 + 0.1 * closeHoverCur()) * (0.94 + 0.06 * closePressCur()) end
+        end
+        P.closeBtn.MouseEnter:Connect(function()
+            anim("pHeadClose", 1, 0.12, "outQuart", function(v)
+                if P.closeBtn then
+                    P.closeBtn.BackgroundTransparency = 1 - 0.16 * v
+                    applyCloseScale()
+                end
+            end)
+        end)
+        P.closeBtn.MouseLeave:Connect(function()
+            anim("pHeadClose", 0, 0.16, "outQuart", function(v)
+                if P.closeBtn then
+                    P.closeBtn.BackgroundTransparency = 1 - 0.16 * v
+                    applyCloseScale()
+                end
+            end)
+        end)
+        P.closeBtn.MouseButton1Down:Connect(function()
+            anim("pHeadCloseP", 0, 0.07, "outQuart", function(v)
+                applyCloseScale()
+            end)
+        end)
+        P.closeBtn.MouseButton1Up:Connect(function()
+            anim("pHeadCloseP", 1, 0.14, "outBack", function(v)
+                applyCloseScale()
+            end)
+        end)
+        P.closeBtn.Activated:Connect(function() closeSettings() end)
+
+        P.divider = new("Frame", P.card, {
+            Name = "PanelDivider", Position = UDim2.fromOffset(0, P.headH - 1), Size = UDim2.fromOffset(PANEL_W, 1),
+            BackgroundColor3 = theme.accent, BackgroundTransparency = 0.68, BorderSizePixel = 0,
+            ZIndex = 63, Active = false,
+        })
+
+        P.body = new("Frame", P.card, {
+            Name = "PanelBody", Position = UDim2.fromOffset(0, P.headH), Size = UDim2.fromOffset(PANEL_W, 54),
+            BackgroundColor3 = theme.surface, BackgroundTransparency = 0,
+            BorderSizePixel = 0, ZIndex = 61, Active = false,
+        })
+
+        P.scroll = new("ScrollingFrame", P.body, {
+            Name = "PanelScroll", Position = UDim2.fromOffset(12, 10),
+            Size = UDim2.fromOffset(PANEL_W - 24, 34), BackgroundTransparency = 1, BorderSizePixel = 0,
+            ScrollBarThickness = 3, ScrollBarImageColor3 = theme.accent,
+            CanvasSize = UDim2.fromOffset(0, 0), ScrollingEnabled = false, ClipsDescendants = true, ZIndex = 64,
+            ScrollingDirection = Enum.ScrollingDirection.Y,
+        })
+        P.scrollState = addScroll(P.scroll, "panel")
+
+        -- drag the panel by its header with the same pointer matching as the window
+        P.header.InputBegan:Connect(function(input)
+            if not pointer(input) or P.drag or drag or sliderDrag then return end
+            local pos = Vector2.new(input.Position.X, input.Position.Y)
+            if P.closeBtn and insideGui(P.closeBtn, pos) then return end
+            stopChannel("winSnapX")
+            stopChannel("winSnapY")
+            P.drag = {
+                itype = input.UserInputType, start = pos,
+                origin = Vector2.new(P.frame:GetAttribute("PanelX") or 0, P.frame:GetAttribute("PanelY") or 0),
+                moved = false,
+            }
+        end)
+
+        P.layout(100)
+        channels.panelOpen = { cur = 0, target = 0, from = 0, t = 0, dur = 0, active = false, delay = 0, set = P.applyOpen }
+        channels.panelHeight = { cur = 100, target = 100, from = 100, t = 0, dur = 0, active = false, delay = 0,
+            set = function(h)
+                P.layout(h)
+                updatePanelPos()
+            end }
     end
 
     closeSettingsNow = function()
-        if panelFrame then
-            local c = channels.panelOpen
-            if c then
-                c.cur, c.from, c.target = 0, 0, 0
-                c.active = false
-                c.done = nil
-                for i = #activeKeys, 1, -1 do
-                    if activeKeys[i] == "panelOpen" then table.remove(activeKeys, i); break end
+        P.gen += 1
+        if P.frame then
+            for _, k in ipairs({ "panelOpen", "panelHeight", "panelMorphOut", "panelMorphIn", "panelTitleFade" }) do
+                local c = channels[k]
+                if c then
+                    c.cur, c.from, c.target = 0, 0, 0
+                    c.active = false
+                    c.done = nil
+                    for i = #activeKeys, 1, -1 do
+                        if activeKeys[i] == k then table.remove(activeKeys, i); break end
+                    end
                 end
             end
-            panelFrame.Visible = false
-            fadeGroup(panelFrame, 1)
+            P.frame.Visible = false
+            if P.card then fadeGroup(P.card, 1) end
+            if P.shadow then P.shadow.BackgroundTransparency = 1 end
         end
+        if P.contentGroup and P.contentGroup.Parent then P.contentGroup:Destroy() end
+        P.contentGroup = nil
+        P.binds = {}
+        P.sliderFx = {}
+        if P.scroll then resetScroll(P.scrollState) end
+        if P.titlePrev then P.titlePrev.Text = ""; P.titlePrev.TextTransparency = 1 end
+        if P.title then P.title.Text = "" end
         sliderDrag = nil
+        P.drag = nil
+        P.manual = nil
     end
 
     closeSettings = function()
-        if not panelFrame or not panelFrame.Visible then return end
-        anim("panelOpen", 0, 0.16, "inCubic", function(v)
-            local e = easeFns.outQuart(clamp01(v))
-            fadeGroup(panelFrame, 1 - e)
-            panelScale.Scale = fitScale * (0.96 + 0.04 * e)
-            local bx = panelFrame:GetAttribute("PanelX") or 0
-            local by = panelFrame:GetAttribute("PanelY") or 0
-            local side = panelFrame:GetAttribute("PanelSide") or -1
-            panelFrame.Position = UDim2.fromOffset(
-                math.round(bx + (1 - e) * 16 * side), math.round(by))
-            if v <= 0.002 and (channels.panelOpen.target or 0) == 0 then
-                panelFrame.Visible = false
-            end
-        end)
+        if not P.frame or not P.frame.Visible then return end
+        if channels.panelOpen and channels.panelOpen.target == 0 then return end
         sliderDrag = nil
+        P.drag = nil
+        anim("panelOpen", 0, 0.18, "inCubic", P.applyOpen)
     end
 
     local function cycleKey(key, opts, delta)
@@ -7150,17 +6892,495 @@ local function createMenu(onUnloaded)
         state[key] = opts[idx]
     end
 
-    local function finishSlider()
+    P.finishSlider = function()
         local activeDrag = sliderDrag
         sliderDrag = nil
-        if activeDrag and activeDrag.value ~= state[activeDrag.key] then
-            state[activeDrag.key] = activeDrag.value
-            markDirty()
-            refresh()
+        if activeDrag then
+            local fxItem = activeDrag.fx
+            if fxItem and fxItem.applyHover then
+                local hc = channels[fxItem.uid .. "h"]
+                fxItem.applyHover(hc and hc.cur or (fxItem.hovered and 1 or 0))
+            end
+            if activeDrag.value ~= nil and activeDrag.value ~= state[activeDrag.key] then
+                state[activeDrag.key] = activeDrag.value
+                markDirty()
+                refresh()
+            end
         end
     end
 
-    panelContent = nil
+    P.updateDrag = function(input)
+        local pd = P.drag
+        if not pd or not P.frame then return end
+        local pos = Vector2.new(input.Position.X, input.Position.Y)
+        local dx, dy = pos.X - pd.start.X, pos.Y - pd.start.Y
+        if not pd.moved then
+            if math.abs(dx) < 3.5 and math.abs(dy) < 3.5 then return end
+            pd.moved = true
+        end
+        local size = viewSize()
+        local pw, ph = PANEL_W * fitScale, P.curH * fitScale
+        local nx = math.clamp(pd.origin.X + dx, 8, math.max(8, size.X - pw - 8))
+        local ny = math.clamp(pd.origin.Y + dy, 8, math.max(8, size.Y - ph - 8))
+        local ox = origin and origin.X or 0
+        local oy = origin and origin.Y or 0
+        local natX = ox - pw - 12
+        local side = -1
+        if natX < 8 then
+            natX = ox + W * fitScale + 12
+            side = 1
+        end
+        P.manual = { dx = nx - natX, dy = ny - (oy + 16) }
+        P.frame:SetAttribute("PanelX", nx)
+        P.frame:SetAttribute("PanelY", ny)
+        P.frame:SetAttribute("PanelSide", side)
+        P.frame.Position = UDim2.fromOffset(math.round(nx), math.round(ny))
+    end
+
+    P.finishDrag = function()
+        P.drag = nil
+        sliderDrag = nil
+    end
+
+    P.applyTheme = function()
+        if P.frame then
+            local t = theme
+            local op = math.max(0.85, clamp01(tonumber(state.opacity) or 1))
+            local bgT = 1 - op
+            if P.card then
+                P.card.BackgroundColor3 = t.base
+                P.card.BackgroundTransparency = bgT
+            end
+            if P.body then
+                P.body.BackgroundColor3 = t.surface:Lerp(t.accent, 0.06)
+                P.body.BackgroundTransparency = bgT
+            end
+            if P.header then P.header.BackgroundColor3 = t.accent end
+            if P.headerGrad then P.headerGrad.Color = ColorSequence.new(t.accent, t.secondary) end
+            if P.headIcon then P.headIcon.setColor(t.onAccent) end
+            if P.title then P.title.TextColor3 = t.onAccent end
+            if P.titlePrev then P.titlePrev.TextColor3 = t.onAccent end
+            if P.closeBtn then P.closeBtn.TextColor3 = t.onAccent end
+            if P.badgeGlow then P.badgeGlow.Color = white end
+            if P.divider then
+                P.divider.BackgroundColor3 = t.accent
+                P.divider.BackgroundTransparency = 0.68
+            end
+            if P.glow then P.glow.Color = t.accent end
+            if P.stroke then P.stroke.Color = t.line end
+            if P.shadow and not (channels.panelOpen and channels.panelOpen.active) then
+                P.shadow.BackgroundColor3 = t.shade
+                P.shadow.BackgroundTransparency = 0.45
+            elseif P.shadow then
+                P.shadow.BackgroundColor3 = t.shade
+            end
+            if P.scroll then P.scroll.ScrollBarImageColor3 = t.accent end
+        end
+        for i = #P.btnRegistry, 1, -1 do
+            local e = P.btnRegistry[i]
+            if e.btn and e.btn.Parent then
+                local hv = channels[e.key .. "h"] and channels[e.key .. "h"].cur or 0
+                if e.filled then
+                    local a = theme.accent:Lerp(white, 0.12 * hv)
+                    local b = theme.secondary:Lerp(white, 0.12 * hv)
+                    e.btn.BackgroundColor3 = a
+                    if e.grad then e.grad.Color = ColorSequence.new(a, b) end
+                    if e.txt then e.txt.TextColor3 = theme.onAccent end
+                else
+                    e.btn.BackgroundColor3 = theme.raised:Lerp(theme.muted, 0.55 * hv)
+                    if e.stroke then e.stroke.Color = theme.line:Lerp(theme.accent, hv) end
+                    if e.txt then e.txt.TextColor3 = theme.ink end
+                end
+            else
+                table.remove(P.btnRegistry, i)
+            end
+        end
+        for i = 1, #P.binds do pcall(P.binds[i]) end
+    end
+
+    P.stepFx = function(dt)
+        P.fxClock += dt
+        if not P.frame or not P.frame.Visible then return end
+        if P.card and P.card:IsA("CanvasGroup") and P.card.GroupTransparency >= 0.999 then return end
+        for _, item in ipairs(P.sliderFx) do
+            if item.grad and item.grad.Parent then
+                item.grad.Offset = Vector2.new(math.sin(P.fxClock * 1.6 + item.phase) * 0.35, 0)
+            end
+            if sliderDrag and sliderDrag.key == item.key and item.knobGlow and item.knobGlow.Parent then
+                item.knobGlow.Transparency = 0.18 + 0.14 * (0.5 + 0.5 * math.sin(P.fxClock * 7 + item.phase))
+                if item.rail then item.rail.BackgroundColor3 = theme.muted:Lerp(theme.accent, 0.45) end
+                if item.knob then item.knob.BackgroundColor3 = white end
+            end
+        end
+    end
+
+    P.build = function(def, controls, infoH, gen, stagger)
+        P.binds = {}
+        P.sliderFx = {}
+        -- drop registry entries whose content group was destroyed by a morph
+        for i = #P.btnRegistry, 1, -1 do
+            local e = P.btnRegistry[i]
+            if not (e.btn and e.btn.Parent) then table.remove(P.btnRegistry, i) end
+        end
+        local contentGroup = group(P.scroll, 0, 0, P.innerW, 10)
+        contentGroup.Name = "PanelContent"
+        contentGroup.BackgroundTransparency = 1
+        contentGroup.ClipsDescendants = false
+        contentGroup.ZIndex = 63
+        local innerW = P.innerW
+        local rowYPos = 0
+        local rowAnim = {}
+        local bindId = 0
+        local function addBind(fn)
+            P.binds[#P.binds + 1] = fn
+            pcall(fn)
+        end
+        local function nextRow(h)
+            local index = #rowAnim + 1
+            local y = rowYPos
+            local r = group(contentGroup, 0, y, innerW, h)
+            r.Name = "PRow" .. index
+            r.ZIndex = 64
+            r.ClipsDescendants = false
+            r.BackgroundTransparency = 1
+            r.GroupTransparency = 0
+            rowYPos += h + 8
+            rowAnim[#rowAnim + 1] = { row = r, y = y }
+            return r
+        end
+
+        if def.info then
+            local row = nextRow(infoH)
+            local note = label(row, def.info, 0, 0, innerW, infoH, S_CAP, "dim")
+            note.TextWrapped = true
+            note.TextTruncate = Enum.TextTruncate.None
+            note.ZIndex = 65
+        end
+
+        for _, c in ipairs(controls) do
+            bindId += 1
+            local uid = "p" .. gen .. "_" .. bindId
+            if c.type == "info" then
+                local row = nextRow(24)
+                local txt = label(row, c.label or "", 0, 0, innerW, 24, S_CAP, "dim")
+                txt.ZIndex = 65
+            elseif c.type == "toggle" then
+                local row = nextRow(32)
+                local txt = label(row, c.label or c.key, 0, 0, innerW - 56, 32, S_TITLE, "ink")
+                txt.ZIndex = 65
+                local track = rect(row, innerW - 44, 6, 40, 20, "muted", 10)
+                track.ZIndex = 65
+                local handle = rect(track, 3, 3, 14, 14, "ink", 7)
+                handle.ZIndex = 66
+                local hit = new("TextButton", row, {
+                    Position = UDim2.fromOffset(innerW - 50, 0), Size = UDim2.fromOffset(52, 32),
+                    BackgroundTransparency = 1, BorderSizePixel = 0, Text = "",
+                    AutoButtonColor = false, ZIndex = 67,
+                })
+                local hitSc = new("UIScale", hit, { Scale = 1 })
+                local function apply(v)
+                    local e = clamp01(v)
+                    track.BackgroundColor3 = theme.muted:Lerp(theme.accent, e)
+                    handle.Position = UDim2.fromOffset(3 + 20 * e, 3)
+                    handle.BackgroundColor3 = theme.ink:Lerp(theme.onAccent, e)
+                end
+                addBind(function()
+                    local on = state[c.key] and true or false
+                    anim(uid, on and 1 or 0, 0.18, "outQuart", apply)
+                end)
+                hit.MouseEnter:Connect(function()
+                    anim(uid .. "h", 1, 0.12, "outQuart", function(v)
+                        track.BackgroundColor3 = theme.muted:Lerp(theme.accent, (state[c.key] and 1 or 0)):Lerp(white, 0.08 * v)
+                    end)
+                end)
+                hit.MouseLeave:Connect(function()
+                    anim(uid .. "h", 0, 0.14, "outQuart", function(v)
+                        track.BackgroundColor3 = theme.muted:Lerp(theme.accent, (state[c.key] and 1 or 0)):Lerp(white, 0.08 * v)
+                    end)
+                end)
+                hit.MouseButton1Down:Connect(function()
+                    anim(uid .. "p", 0, 0.07, "outQuart", function(v) hitSc.Scale = 0.94 + 0.06 * v end)
+                end)
+                hit.MouseButton1Up:Connect(function()
+                    anim(uid .. "p", 1, 0.14, "outBack", function(v) hitSc.Scale = 0.94 + 0.06 * v end)
+                end)
+                hit.Activated:Connect(function()
+                    state[c.key] = not state[c.key]
+                    markDirty()
+                    refresh()
+                end)
+            elseif c.type == "slider" then
+                local row = nextRow(46)
+                local txt = label(row, c.label or c.key, 0, 0, innerW - 70, 20, S_TITLE, "ink")
+                txt.ZIndex = 65
+                local valueLabel = label(row, "", innerW - 68, 0, 68, 20, S_CAP, "accent", true, right)
+                valueLabel.ZIndex = 65
+                local hit = new("TextButton", row, {
+                    Position = UDim2.fromOffset(0, 20), Size = UDim2.fromOffset(innerW, 26),
+                    BackgroundTransparency = 1, BorderSizePixel = 0, Text = "",
+                    AutoButtonColor = false, ZIndex = 67,
+                })
+                local railX, railW = 7, innerW - 14
+                local rail = rect(hit, railX, 11, railW, 4, "muted", 2)
+                rail.ZIndex = 65
+                local fill = rect(rail, 0, 0, 0, 4, "accent", 2)
+                fill.ZIndex = 66
+                local fillGrad = new("UIGradient", fill, { Rotation = 0, Color = ColorSequence.new(theme.accent, theme.secondary) })
+                local knob = rect(rail, 0, 2, 14, 14, "ink", 7)
+                knob.ZIndex = 68
+                local knobSc = new("UIScale", knob, { Scale = 1 })
+                local knobGlow = new("UIStroke", knob, {
+                    Thickness = 3, Transparency = 0.85, Color = theme.accent, ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+                })
+                local item = {
+                    grad = fillGrad, rail = rail, knob = knob, knobSc = knobSc, knobGlow = knobGlow,
+                    key = c.key, uid = uid, phase = math.random() * 6.283, hovered = false, applyHover = nil,
+                }
+                local function applyHover(v)
+                    local e = clamp01(v or 0)
+                    rail.BackgroundColor3 = theme.muted:Lerp(theme.accent, 0.35 * e)
+                    knobGlow.Color = theme.accent
+                    knobGlow.Transparency = 0.85 - 0.55 * e
+                    knob.BackgroundColor3 = theme.ink:Lerp(white, 0.25 * e)
+                end
+                item.applyHover = applyHover
+                P.sliderFx[#P.sliderFx + 1] = item
+                local function show(n)
+                    local low, high = tonumber(c.low) or 0, tonumber(c.high) or 100
+                    n = tonumber(n) or low
+                    local tt = math.clamp((n - low) / math.max(0.0001, high - low), 0, 1)
+                    local offset = railW * tt
+                    fill.Size = UDim2.fromOffset(math.max(0, offset), 4)
+                    knob.Position = UDim2.fromOffset(offset - 7, -5)
+                    valueLabel.TextColor3 = theme.accent
+                    valueLabel.Text = tostring(n) .. (c.unit or "")
+                end
+                local function move(posX)
+                    local low, high, step = tonumber(c.low) or 0, tonumber(c.high) or 100, tonumber(c.step) or 1
+                    local tt = math.clamp((posX - rail.AbsolutePosition.X) / math.max(1, rail.AbsoluteSize.X), 0, 1)
+                    local steps = math.floor((high - low) / step + 0.5)
+                    local snapped = low + math.floor(tt * steps + 0.5) * step
+                    if step >= 1 then snapped = math.floor(snapped + 0.5)
+                    else snapped = math.floor(snapped * 100 + 0.5) / 100 end
+                    snapped = math.clamp(snapped, low, high)
+                    if sliderDrag then sliderDrag.value = snapped end
+                    show(snapped)
+                end
+                hit.MouseEnter:Connect(function()
+                    item.hovered = true
+                    anim(uid .. "h", 1, 0.14, "outQuart", applyHover)
+                end)
+                hit.MouseLeave:Connect(function()
+                    item.hovered = false
+                    anim(uid .. "h", 0, 0.18, "outQuart", applyHover)
+                end)
+                hit.InputBegan:Connect(function(input)
+                    if not pointer(input) or drag or P.drag or sliderDrag then return end
+                    sliderDrag = { itype = input.UserInputType, key = c.key, move = move, value = state[c.key], fx = item }
+                    move(input.Position.X)
+                    anim(uid .. "kp", 0, 0.07, "outQuart", function(v) knobSc.Scale = 0.88 + 0.12 * v end)
+                end)
+                hit.MouseButton1Up:Connect(function()
+                    anim(uid .. "kp", 1, 0.14, "outBack", function(v) knobSc.Scale = 0.88 + 0.12 * v end)
+                end)
+                addBind(function()
+                    fillGrad.Color = ColorSequence.new(theme.accent, theme.secondary)
+                    local hc = channels[uid .. "h"]
+                    local hv = hc and hc.cur or (item.hovered and 1 or 0)
+                    applyHover(hv)
+                    local v = (sliderDrag and sliderDrag.key == c.key) and sliderDrag.value or state[c.key]
+                    show(v)
+                end)
+            elseif c.type == "cycle" then
+                local row = nextRow(32)
+                local opts = c.opts
+                if type(opts) == "function" then opts = opts() end
+                local txt = label(row, c.label or c.key, 0, 0, innerW - 128, 32, S_TITLE, "ink")
+                txt.ZIndex = 65
+                local drop = new("TextButton", row, {
+                    Position = UDim2.fromOffset(innerW - 122, 2), Size = UDim2.fromOffset(122, 28),
+                    BackgroundColor3 = theme.field, BorderSizePixel = 0, AutoButtonColor = false,
+                    Text = "", ZIndex = 67,
+                })
+                round(drop, 8)
+                local dropSt = stroke(drop, "line", 1, 0.25)
+                local dropSc = new("UIScale", drop, { Scale = 1 })
+                local dropText = label(drop, "", 8, 0, 94, 28, S_CAP, "pale", true)
+                dropText.ZIndex = 68
+                local dropArrow = label(drop, "▾", 96, 0, 20, 28, S_CAP, "dim", true, center)
+                dropArrow.ZIndex = 68
+                local function dropLook()
+                    local hv = channels[uid .. "h"] and channels[uid .. "h"].cur or 0
+                    drop.BackgroundColor3 = theme.field:Lerp(theme.raised, hv)
+                    dropSt.Color = theme.line:Lerp(theme.accent, hv)
+                    dropSt.Transparency = 0.25 * (1 - hv)
+                    dropText.TextColor3 = theme.pale
+                    dropArrow.TextColor3 = theme.dim
+                end
+                local function applyText()
+                    local v = tostring(state[c.key] or "Default")
+                    if #v > 14 then v = string.sub(v, 1, 13) .. "…" end
+                    dropText.Text = v
+                end
+                addBind(function()
+                    applyText()
+                    dropLook()
+                end)
+                drop.MouseEnter:Connect(function()
+                    anim(uid .. "h", 1, 0.12, "outQuart", function(v)
+                        dropLook()
+                    end)
+                end)
+                drop.MouseLeave:Connect(function()
+                    anim(uid .. "h", 0, 0.16, "outQuart", function(v)
+                        dropLook()
+                    end)
+                end)
+                drop.MouseButton1Down:Connect(function()
+                    anim(uid .. "p", 0, 0.075, "outQuart", function(v) dropSc.Scale = 0.96 + 0.04 * v end)
+                end)
+                drop.MouseButton1Up:Connect(function()
+                    anim(uid .. "p", 1, 0.14, "outBack", function(v) dropSc.Scale = 0.96 + 0.04 * v end)
+                end)
+                local function step(delta)
+                    local list = type(opts) == "table" and opts or {}
+                    cycleKey(c.key, list, delta)
+                    markDirty()
+                    refresh()
+                end
+                drop.Activated:Connect(function() step(1) end)
+                drop.MouseButton2Click:Connect(function() step(-1) end)
+            elseif c.type == "swatches" then
+                local row = nextRow(56)
+                local colors = c.colors or {}
+                local sw, sh, gap, perRow = 26, 22, 6, 8
+                local buttons = {}
+                local function applySwatches()
+                    local curHex = string.upper(tostring(state[c.key or "accentHex"] or ""))
+                    local enabled = state.customAccent and true or false
+                    for _, switem in ipairs(buttons) do
+                        local selected = enabled and curHex == switem.hex
+                        switem.stroke.Color = selected and theme.accent or theme.line
+                        switem.stroke.Transparency = selected and 0 or 0.35
+                        switem.stroke.Thickness = selected and 2 or 1
+                        switem.scale.Scale = selected and 1.06 or 1
+                    end
+                end
+                for idx, colHex in ipairs(colors) do
+                    local colRow = math.floor((idx - 1) / perRow)
+                    local colIdx = (idx - 1) % perRow
+                    local swatch = new("TextButton", row, {
+                        Position = UDim2.fromOffset(colIdx * (sw + gap), colRow * (sh + gap + 2)),
+                        Size = UDim2.fromOffset(sw, sh), BackgroundColor3 = hex(colHex),
+                        BorderSizePixel = 0, AutoButtonColor = false, Text = "", ZIndex = 67,
+                    })
+                    round(swatch, 7)
+                    local st = new("UIStroke", swatch, {
+                        Thickness = 1, Color = theme.line, Transparency = 0.35,
+                        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+                    })
+                    local sc = new("UIScale", swatch, { Scale = 1 })
+                    buttons[#buttons + 1] = { stroke = st, scale = sc, hex = string.upper(colHex) }
+                    swatch.MouseEnter:Connect(function()
+                        anim(uid .. "s" .. idx, 1, 0.12, "outQuart", function(v) sc.Scale = 1 + 0.08 * v end)
+                    end)
+                    swatch.MouseLeave:Connect(function()
+                        anim(uid .. "s" .. idx, 0, 0.14, "outQuart", function(v) sc.Scale = 1 + 0.08 * v end)
+                    end)
+                    swatch.MouseButton1Down:Connect(function()
+                        anim(uid .. "p" .. idx, 0, 0.07, "outQuart", function(v) sc.Scale = 0.9 + 0.1 * v end)
+                    end)
+                    swatch.MouseButton1Up:Connect(function()
+                        anim(uid .. "p" .. idx, 1, 0.13, "outBack", function(v) sc.Scale = 0.9 + 0.1 * v end)
+                    end)
+                    swatch.Activated:Connect(function()
+                        local skey = c.key or "accentHex"
+                        state[skey] = string.upper(colHex)
+                        if skey == "accentHex" then state.customAccent = true end
+                        markDirty()
+                        refresh()
+                        showToast((c.label or "Color") .. " " .. string.upper(colHex))
+                    end)
+                end
+                addBind(applySwatches)
+            elseif c.type == "button" then
+                local row = nextRow(32)
+                local btn = panelButton(row, c.label or "Apply", 0, 0, innerW, 30, true, function()
+                    if c.action then
+                        local ok, err = pcall(c.action)
+                        if not ok then showToast("Action failed: " .. tostring(err)) end
+                    end
+                    markDirty()
+                    refresh()
+                end)
+                btn.ZIndex = 67
+            elseif c.type == "textbox" then
+                local row = nextRow(62)
+                local txt = label(row, c.label or "Value", 0, 0, innerW, 18, S_CAP, "dim")
+                txt.ZIndex = 65
+                local box = new("TextBox", row, {
+                    Position = UDim2.fromOffset(0, 20), Size = UDim2.fromOffset(innerW - 74, 28),
+                    BackgroundColor3 = theme.field, BorderSizePixel = 0, Text = "",
+                    PlaceholderText = c.placeholder or "", PlaceholderColor3 = theme.dim,
+                    TextColor3 = theme.ink, TextSize = S_CAP + 1, Font = FONT,
+                    ClearTextOnFocus = false, ZIndex = 67, TextTruncate = Enum.TextTruncate.AtEnd,
+                })
+                round(box, 8)
+                local boxSt = stroke(box, "line", 1, 0.25)
+                local function applyFocus(v)
+                    local e = clamp01(v or 0)
+                    boxSt.Color = theme.line:Lerp(theme.accent, e)
+                    boxSt.Transparency = 0.25 * (1 - e)
+                    box.BackgroundColor3 = theme.field
+                    box.TextColor3 = theme.ink
+                    box.PlaceholderColor3 = theme.dim
+                end
+                box.Focused:Connect(function()
+                    anim(uid .. "f", 1, 0.14, "outQuart", applyFocus)
+                end)
+                box.FocusLost:Connect(function()
+                    anim(uid .. "f", 0, 0.18, "outQuart", applyFocus)
+                end)
+                addBind(function()
+                    local fv = channels[uid .. "f"] and channels[uid .. "f"].cur or 0
+                    applyFocus(fv)
+                end)
+                local applyBtn = panelButton(row, c.buttonLabel or "Apply", innerW - 68, 20, 68, 28, true, function()
+                    if c.onApply then
+                        local ok, err = pcall(c.onApply, box.Text)
+                        showToast(ok and tostring(err or "Applied") or ("Error: " .. tostring(err)))
+                    end
+                    markDirty()
+                    refresh()
+                end)
+                applyBtn.ZIndex = 67
+            end
+        end
+
+        contentGroup.Size = UDim2.fromOffset(innerW, math.max(1, rowYPos))
+        P.scroll.CanvasSize = UDim2.fromOffset(0, math.max(0, rowYPos))
+        contentGroup.Position = UDim2.fromOffset(0, 0)
+        contentGroup.GroupTransparency = 0
+
+        for i, item in ipairs(rowAnim) do
+            local r = item.row
+            if stagger and state.motion then
+                r.GroupTransparency = 1
+                r.Position = UDim2.fromOffset(6, item.y)
+                anim("pRow_" .. gen .. "_" .. i, 1, 0.22, "outQuart", function(v)
+                    local e = clamp01(v)
+                    if r and r.Parent then
+                        r.GroupTransparency = 1 - e
+                        r.Position = UDim2.fromOffset(math.round(6 * (1 - e)), item.y)
+                    end
+                end, math.min(0.2, (i - 1) * 0.018))
+            else
+                r.GroupTransparency = 0
+                r.Position = UDim2.fromOffset(0, item.y)
+            end
+        end
+        return contentGroup, rowYPos
+    end
 
     openSettings = function(def)
         if not def then return end
@@ -7201,355 +7421,100 @@ local function createMenu(onUnloaded)
             infoH = math.max(40, lines * 17 + 12)
             need += infoH + 8
         end
-        local size = viewSize()
-        local maxBody = math.max(120, math.min(470, size.Y / math.max(0.3, fitScale) - 96))
-        local bodyH = math.min(maxBody, math.max(44, need + 10))
-        local HEADER_H = 50
-        local panelH = HEADER_H + bodyH + 16
-
-        for _, child in ipairs(panelFrame:GetChildren()) do
-            if child:IsA("GuiObject") then child:Destroy() end
+        local function maxBodyHeight()
+            local size = viewSize()
+            return math.max(120, math.min(470, size.Y / math.max(0.3, fitScale) - P.headH - 96))
         end
-        panelFrame:SetAttribute("PanelHeight", panelH)
-        panelFrame.Size = UDim2.fromOffset(PANEL_W, panelH)
 
-        -- unified card: single rounded shell so header and body never show a corner seam
-        local card = rect(panelFrame, 0, 0, PANEL_W, panelH, "body", 14)
-        card.Name = "PanelCard"
-        card.ZIndex = 60
-        local cardStroke = stroke(card, "line", 1, 0.22)
-        cardStroke.ZIndex = 61
-        local topLine = rect(panelFrame, 18, 0, PANEL_W - 36, 2, white, 1)
-        topLine.ZIndex = 62
-        local topLineGrad = new("UIGradient", topLine, {
-            Rotation = 0,
-            Transparency = NumberSequence.new({
-                NumberSequenceKeypoint.new(0, 1), NumberSequenceKeypoint.new(0.5, 0.15),
-                NumberSequenceKeypoint.new(1, 1),
-            }),
-        })
-        themeGrad(topLineGrad, "accent", "secondary")
-        local headWash = rect(panelFrame, 1, 1, PANEL_W - 2, 76, white, 13)
-        headWash.ZIndex = 61
-        headWash.BackgroundTransparency = 0.9
-        local headWashGrad = new("UIGradient", headWash, {
-            Rotation = 90,
-            Transparency = NumberSequence.new({
-                NumberSequenceKeypoint.new(0, 0.35), NumberSequenceKeypoint.new(0.6, 0.82),
-                NumberSequenceKeypoint.new(1, 1),
-            }),
-        })
-        themeGrad(headWashGrad, "accent", "secondary")
-        local chipGlow = rect(panelFrame, 10, 7, 36, 36, "accent", 12)
-        chipGlow.ZIndex = 62
-        chipGlow.BackgroundTransparency = 0.82
-        local chip = rect(panelFrame, 14, 11, 28, 28, white, 9)
-        chip.ZIndex = 63
-        local chipGrad = new("UIGradient", chip, { Rotation = 35 })
-        themeGrad(chipGrad, "accent", "secondary")
-        local headIcon = makeIcon(chip, "settings", 16)
-        headIcon.holder.AnchorPoint = Vector2.new(0.5, 0.5)
-        headIcon.holder.Position = UDim2.fromScale(0.5, 0.5)
-        headIcon.holder.ZIndex = 65
-        headIcon.img.ZIndex = 65
-        headIcon.fallback.ZIndex = 65
-        headIcon.setColor(white)
-        local headTitle = label(panelFrame, def.title, 52, 11, PANEL_W - 52 - 46, 28, S_HEAD - 1, "ink", true)
-        headTitle.ZIndex = 65
-        local headCloseBg = rect(panelFrame, PANEL_W - 38, 13, 24, 24, "raised", 8)
-        headCloseBg.ZIndex = 63
-        headCloseBg.BackgroundTransparency = 1
-        local headClose = new("TextButton", panelFrame, {
-            Position = UDim2.fromOffset(PANEL_W - 38, 13), Size = UDim2.fromOffset(24, 24),
-            BackgroundTransparency = 1, BorderSizePixel = 0, Text = "×", TextSize = S_TITLE + 2,
-            Font = FONT_B, TextColor3 = theme.dim, AutoButtonColor = false, ZIndex = 65,
-        })
-        headClose.Activated:Connect(function() closeSettings() end)
-        local headCloseSc = new("UIScale", headClose, { Scale = 1 })
-        headClose.MouseEnter:Connect(function()
-            anim("pHeadClose", 1, 0.12, "outQuart", function(v)
-                headCloseSc.Scale = 1 + 0.1 * v
-                headCloseBg.BackgroundTransparency = 1 - 0.9 * v
-                headClose.TextColor3 = theme.dim:Lerp(theme.ink, v)
-            end)
+        local wasOpen = P.frame.Visible and channels.panelOpen and (channels.panelOpen.target or 0) > 0.5
+        P.gen += 1
+        local gen = P.gen
+        P.curDef = def
+
+        if not wasOpen then
+            sliderDrag = nil
+            P.drag = nil
+            if P.contentGroup and P.contentGroup.Parent then P.contentGroup:Destroy() end
+            local contentGroup, rowY = P.build(def, controls, infoH, gen, true)
+            P.contentGroup = contentGroup
+            local bodyH = math.clamp(rowY + 20, 48, maxBodyHeight())
+            local targetH = P.headH + bodyH
+            P.layout(targetH)
+            channels.panelHeight.cur, channels.panelHeight.from, channels.panelHeight.target = targetH, targetH, targetH
+            channels.panelHeight.active = false
+            resetScroll(P.scrollState)
+            P.title.Text = def.title
+            P.title.TextTransparency = 0
+            P.titlePrev.Text = ""
+            P.titlePrev.TextTransparency = 1
+            P.manual = nil
+            P.applyTheme()
+            updatePanelPos()
+            P.frame.Visible = true
+            resetAnimCur("panelOpen", 0)
+            anim("panelOpen", 1, 0.26, "outBack", P.applyOpen)
+            return
+        end
+
+        -- already open: morph title + body + height in place
+        sliderDrag = nil
+        P.drag = nil
+        local oldTitle = P.title.Text
+        P.titlePrev.Text = oldTitle ~= "" and oldTitle or def.title
+        P.titlePrev.TextTransparency = 0
+        P.title.Text = def.title
+        P.title.TextTransparency = 1
+        resetAnimCur("panelTitleFade", 0)
+        anim("panelTitleFade", 1, 0.2, "outQuart", function(v)
+            if P.title and P.titlePrev then
+                local e = clamp01(v)
+                P.title.TextTransparency = 1 - e
+                P.titlePrev.TextTransparency = e
+            end
         end)
-        headClose.MouseLeave:Connect(function()
-            anim("pHeadClose", 0, 0.14, "outQuart", function(v)
-                headCloseSc.Scale = 1 + 0.1 * v
-                headCloseBg.BackgroundTransparency = 1 - 0.9 * v
-                headClose.TextColor3 = theme.dim:Lerp(theme.ink, v)
-            end)
-        end)
-        local headLine = rect(panelFrame, 14, HEADER_H - 3, PANEL_W - 28, 1, white)
-        headLine.ZIndex = 63
-        headLine.BackgroundTransparency = 0.45
-        local headLineGrad = new("UIGradient", headLine, {
-            Rotation = 0,
-            Transparency = NumberSequence.new({
-                NumberSequenceKeypoint.new(0, 1), NumberSequenceKeypoint.new(0.5, 0.45),
-                NumberSequenceKeypoint.new(1, 1),
-            }),
-        })
-        themeGrad(headLineGrad, "accent", "secondary")
 
-        local panelScroll = new("ScrollingFrame", panelFrame, {
-            Position = UDim2.fromOffset(12, HEADER_H + 2), Size = UDim2.fromOffset(PANEL_W - 24, panelH - HEADER_H - 14),
-            BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3,
-            ScrollBarImageColor3 = theme.accent, CanvasSize = UDim2.fromOffset(0, math.max(0, need + 10)),
-            ScrollingEnabled = false, ClipsDescendants = true, ZIndex = 63,
-        })
-        addScroll(panelScroll, "panel")
-        panelContent = panelScroll
-
-        local innerW = PANEL_W - 24 - 6
-        local rowYPos = 0
-        panelBinds = {}
-        local bindId = 0
-        local function addBind(fn)
-            panelBinds[#panelBinds + 1] = fn
-            pcall(fn)
-        end
-        local function nextRow(h)
-            local r = new("Frame", panelScroll, {
-                Position = UDim2.fromOffset(0, rowYPos), Size = UDim2.fromOffset(innerW, h),
-                BackgroundTransparency = 1, ZIndex = 64,
-            })
-            rowYPos += h + 8
-            return r
-        end
-
-        if def.info then
-            local row = nextRow(infoH)
-            local note = label(row, def.info, 0, 0, innerW, infoH, S_CAP, "dim")
-            note.TextWrapped = true
-            note.TextTruncate = Enum.TextTruncate.None
-            note.ZIndex = 64
-        end
-
-        for _, c in ipairs(controls) do
-            local c = c
-            bindId += 1
-            local uid = "p" .. bindId
-            if c.type == "info" then
-                local row = nextRow(24)
-                local txt = label(row, c.label or "", 0, 0, innerW, 24, S_CAP, "dim")
-                txt.ZIndex = 64
-            elseif c.type == "toggle" then
-                local row = nextRow(32)
-                local txt = label(row, c.label or c.key, 0, 0, innerW - 56, 32, S_TITLE, "ink")
-                txt.ZIndex = 64
-                local track = rect(row, innerW - 42, 6, 40, 20, "muted", 10)
-                track.ZIndex = 64
-                local handle = rect(track, 3, 3, 14, 14, "ink", 7)
-                handle.ZIndex = 65
-                local hit = new("TextButton", row, {
-                    Position = UDim2.fromOffset(innerW - 48, 0), Size = UDim2.fromOffset(50, 32),
-                    BackgroundTransparency = 1, BorderSizePixel = 0, Text = "",
-                    AutoButtonColor = false, ZIndex = 66,
-                })
-                local function apply(v)
-                    track.BackgroundColor3 = theme.muted:Lerp(theme.accent, v)
-                    handle.Position = UDim2.fromOffset(3 + 20 * v, 3)
-                    handle.BackgroundColor3 = theme.ink:Lerp(theme.onAccent, v)
-                end
-                addBind(function()
-                    local on = state[c.key] and true or false
-                    anim(uid, on and 1 or 0, 0.18, "outQuart", apply)
+        local oldGroup = P.contentGroup
+        local function swap()
+            if P.gen ~= gen or not P.frame then
+                if oldGroup and oldGroup.Parent then oldGroup:Destroy() end
+                return
+            end
+            if oldGroup and oldGroup.Parent then oldGroup:Destroy() end
+            local contentGroup, rowY = P.build(def, controls, infoH, gen, false)
+            P.contentGroup = contentGroup
+            resetScroll(P.scrollState)
+            local bodyH = math.clamp(rowY + 20, 48, maxBodyHeight())
+            local targetH = P.headH + bodyH
+            if state.motion then
+                resetAnimCur("panelHeight", P.curH)
+                anim("panelHeight", targetH, 0.24, "outQuart", function(h)
+                    P.layout(h)
+                    updatePanelPos()
                 end)
-                hit.Activated:Connect(function()
-                    state[c.key] = not state[c.key]
-                    markDirty()
-                    refresh()
-                end)
-            elseif c.type == "slider" then
-                local row = nextRow(46)
-                local txt = label(row, c.label or c.key, 0, 0, innerW - 70, 20, S_TITLE, "ink")
-                txt.ZIndex = 64
-                local valueLabel = label(row, "", innerW - 68, 0, 68, 20, S_CAP, "accent", true, right)
-                valueLabel.ZIndex = 64
-                local hit = new("TextButton", row, {
-                    Position = UDim2.fromOffset(0, 20), Size = UDim2.fromOffset(innerW, 26),
-                    BackgroundTransparency = 1, BorderSizePixel = 0, Text = "",
-                    AutoButtonColor = false, ZIndex = 66,
-                })
-                local railX, railW = 7, innerW - 14
-                local rail = rect(hit, railX, 11, railW, 4, "muted", 2)
-                rail.ZIndex = 65
-                local fill = rect(rail, 0, 0, 0, 4, white, 2)
-                fill.ZIndex = 66
-                local fillGrad = themeGrad(new("UIGradient", fill, { Rotation = 0 }), "accent", "secondary")
-                local knob = rect(rail, 0, 2, 14, 14, "ink", 7)
-                knob.ZIndex = 67
-                local function show(n, snap)
-                    local low, high = tonumber(c.low) or 0, tonumber(c.high) or 100
-                    n = tonumber(n) or low
-                    local t = math.clamp((n - low) / math.max(0.0001, high - low), 0, 1)
-                    local offset = railW * t
-                    fill.Size = UDim2.fromOffset(offset, 4)
-                    knob.Position = UDim2.fromOffset(offset - 7, -5)
-                    valueLabel.Text = tostring(n) .. (c.unit or "")
-                end
-                local function move(posX)
-                    local low, high, step = tonumber(c.low) or 0, tonumber(c.high) or 100, tonumber(c.step) or 1
-                    local t = math.clamp((posX - rail.AbsolutePosition.X) / math.max(1, rail.AbsoluteSize.X), 0, 1)
-                    local steps = math.floor((high - low) / step + 0.5)
-                    local snapped = low + math.floor(t * steps + 0.5) * step
-                    if step >= 1 then snapped = math.floor(snapped + 0.5)
-                    else snapped = math.floor(snapped * 100 + 0.5) / 100 end
-                    snapped = math.clamp(snapped, low, high)
-                    sliderDrag.value = snapped
-                    show(snapped)
-                end
-                hit.InputBegan:Connect(function(input)
-                    if not pointer(input) or drag or sliderDrag then return end
-                    sliderDrag = { itype = input.UserInputType, key = c.key, move = move, value = state[c.key] }
-                    move(input.Position.X)
-                end)
-                addBind(function()
-                    local v = (sliderDrag and sliderDrag.key == c.key) and sliderDrag.value or state[c.key]
-                    show(v)
-                end)
-            elseif c.type == "cycle" then
-                local row = nextRow(32)
-                local opts = c.opts
-                if type(opts) == "function" then opts = opts() end
-                local txt = label(row, c.label or c.key, 0, 0, innerW - 128, 32, S_TITLE, "ink")
-                txt.ZIndex = 64
-                local drop = new("TextButton", row, {
-                    Position = UDim2.fromOffset(innerW - 122, 2), Size = UDim2.fromOffset(122, 28),
-                    BackgroundColor3 = theme.field, BorderSizePixel = 0, AutoButtonColor = false,
-                    Text = "", ZIndex = 66,
-                })
-                round(drop, 8)
-                stroke(drop, "line", 1, 0.25)
-                local dropText = label(drop, "", 8, 0, 94, 28, S_CAP, "pale", true)
-                dropText.ZIndex = 67
-                local dropArrow = label(drop, "▾", 96, 0, 20, 28, S_CAP, "dim", true, center)
-                dropArrow.ZIndex = 67
-                local function apply()
-                    local v = tostring(state[c.key] or "Default")
-                    if #v > 14 then v = string.sub(v, 1, 13) .. "…" end
-                    dropText.Text = v
-                end
-                addBind(apply)
-                local function step(delta)
-                    local list = type(opts) == "table" and opts or {}
-                    cycleKey(c.key, list, delta)
-                    markDirty()
-                    refresh()
-                end
-                drop.Activated:Connect(function() step(1) end)
-                drop.MouseButton2Click:Connect(function() step(-1) end)
-            elseif c.type == "swatches" then
-                local row = nextRow(56)
-                local colors = c.colors or {}
-                local sw, sh, gap, perRow = 26, 22, 6, 8
-                local buttons = {}
-                local function applySwatches()
-                    local curHex = string.upper(tostring(state[c.key or "accentHex"] or ""))
-                    local enabled = state.customAccent and true or false
-                    for _, item in ipairs(buttons) do
-                        local selected = enabled and curHex == item.hex
-                        item.stroke.Color = selected and theme.accent or theme.line
-                        item.stroke.Transparency = selected and 0 or 0.35
-                        item.stroke.Thickness = selected and 2 or 1
-                        item.scale.Scale = selected and 1.06 or 1
+                resetAnimCur("panelMorphIn", 0)
+                anim("panelMorphIn", 1, 0.22, "outQuart", function(v)
+                    if contentGroup and contentGroup.Parent then
+                        local e = clamp01(v)
+                        fadeGroup(contentGroup, 1 - e)
+                        contentGroup.Position = UDim2.fromOffset(math.round(8 * (1 - e)), 0)
                     end
-                end
-                for idx, colHex in ipairs(colors) do
-                    local colRow = math.floor((idx - 1) / perRow)
-                    local colIdx = (idx - 1) % perRow
-                    local swatch = new("TextButton", row, {
-                        Position = UDim2.fromOffset(colIdx * (sw + gap), colRow * (sh + gap + 2)),
-                        Size = UDim2.fromOffset(sw, sh), BackgroundColor3 = hex(colHex),
-                        BorderSizePixel = 0, AutoButtonColor = false, Text = "", ZIndex = 66,
-                    })
-                    round(swatch, 7)
-                    local st = new("UIStroke", swatch, {
-                        Thickness = 1, Color = theme.line, Transparency = 0.35,
-                        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
-                    })
-                    local sc = new("UIScale", swatch, { Scale = 1 })
-                    buttons[#buttons + 1] = { stroke = st, scale = sc, hex = string.upper(colHex) }
-                    swatch.MouseEnter:Connect(function()
-                        anim(uid .. "s" .. idx, 1, 0.12, "outQuart", function(v) sc.Scale = 1 + 0.08 * v end)
-                    end)
-                    swatch.MouseLeave:Connect(function()
-                        anim(uid .. "s" .. idx, 0, 0.14, "outQuart", function(v) sc.Scale = 1 + 0.08 * v end)
-                    end)
-                    swatch.MouseButton1Down:Connect(function()
-                        anim(uid .. "p" .. idx, 0, 0.07, "outQuart", function(v) sc.Scale = 0.9 + 0.1 * v end)
-                    end)
-                    swatch.MouseButton1Up:Connect(function()
-                        anim(uid .. "p" .. idx, 1, 0.13, "outBack", function(v) sc.Scale = 0.9 + 0.1 * v end)
-                    end)
-                    swatch.Activated:Connect(function()
-                        state[c.key or "accentHex"] = string.upper(colHex)
-                        state.customAccent = true
-                        markDirty()
-                        refresh()
-                        showToast("Accent " .. string.upper(colHex))
-                    end)
-                end
-                addBind(applySwatches)
-            elseif c.type == "button" then
-                local row = nextRow(32)
-                local btn = panelButton(row, c.label or "Apply", 0, 1, innerW, 30, true, function()
-                    if c.action then pcall(c.action) end
-                    markDirty()
-                    refresh()
                 end)
-                btn.ZIndex = 66
-            elseif c.type == "textbox" then
-                local row = nextRow(62)
-                local txt = label(row, c.label or "Value", 0, 0, innerW, 18, S_CAP, "dim")
-                txt.ZIndex = 64
-                local box = new("TextBox", row, {
-                    Position = UDim2.fromOffset(0, 20), Size = UDim2.fromOffset(innerW - 74, 28),
-                    BackgroundColor3 = theme.field, BorderSizePixel = 0, Text = "",
-                    PlaceholderText = c.placeholder or "", PlaceholderColor3 = theme.dim,
-                    TextColor3 = theme.ink, TextSize = S_CAP + 1, Font = FONT,
-                    ClearTextOnFocus = false, ZIndex = 66, TextTruncate = Enum.TextTruncate.AtEnd,
-                })
-                round(box, 8)
-                local boxStroke = stroke(box, "line", 1, 0.25)
-                box.Focused:Connect(function()
-                    anim(uid .. "focus", 1, 0.14, "outQuart", function(v)
-                        boxStroke.Color = theme.line:Lerp(theme.accent, v)
-                        boxStroke.Transparency = 0.25 - 0.15 * v
-                    end)
-                end)
-                box.FocusLost:Connect(function()
-                    anim(uid .. "focus", 0, 0.18, "outQuart", function(v)
-                        boxStroke.Color = theme.line:Lerp(theme.accent, v)
-                        boxStroke.Transparency = 0.25 - 0.15 * v
-                    end)
-                end)
-                local applyBtn = panelButton(row, c.buttonLabel or "Apply", innerW - 68, 20, 68, 28, true, function()
-                    if c.onApply then
-                        local ok, err = pcall(c.onApply, box.Text)
-                        showToast(ok and (err or "Applied") or ("Error: " .. tostring(err)))
-                    end
-                    markDirty()
-                    refresh()
-                end)
-                applyBtn.ZIndex = 66
+            else
+                P.layout(targetH)
+                updatePanelPos()
+                fadeGroup(contentGroup, 0)
+                contentGroup.Position = UDim2.fromOffset(0, 0)
             end
         end
-        panelScroll.CanvasSize = UDim2.fromOffset(0, math.max(0, rowYPos))
-        updatePanelPos()
-        panelFrame.Visible = true
-        panelFrame:SetAttribute("PanelX", panelFrame:GetAttribute("PanelX") or 0)
-        anim("panelOpen", 1, 0.24, "outQuart", function(v)
-            local e = easeFns.outQuart(clamp01(v))
-            fadeGroup(panelFrame, 1 - e)
-            panelScale.Scale = fitScale * (0.96 + 0.04 * e)
-            local bx = panelFrame:GetAttribute("PanelX") or 0
-            local by = panelFrame:GetAttribute("PanelY") or 0
-            local side = panelFrame:GetAttribute("PanelSide") or -1
-            panelFrame.Position = UDim2.fromOffset(
-                math.round(bx + (1 - e) * 16 * side), math.round(by))
-        end)
+
+        if oldGroup and oldGroup.Parent then
+            resetAnimCur("panelMorphOut", 0)
+            anim("panelMorphOut", 1, 0.12, "inCubic", function(v)
+                if oldGroup and oldGroup.Parent then fadeGroup(oldGroup, clamp01(v)) end
+            end, 0, swap)
+        else
+            swap()
+        end
     end
 
     openConfigsPanelHide = function()
@@ -7559,8 +7524,11 @@ local function createMenu(onUnloaded)
     --========================================================
     -- configs panel
     --========================================================
+    local configsArmed, configsOverwrite = {}, nil
+    local configsRefresh
+
     closeConfigsNow = function()
-        if CFG.frame then
+        if configsFrame then
             local c = channels.configsOpen
             if c then
                 c.cur, c.from, c.target = 0, 0, 0
@@ -7570,33 +7538,33 @@ local function createMenu(onUnloaded)
                     if activeKeys[i] == "configsOpen" then table.remove(activeKeys, i); break end
                 end
             end
-            CFG.frame.Visible = false
-            fadeGroup(CFG.frame, 1)
+            configsFrame.Visible = false
+            fadeGroup(configsFrame, 1)
         end
     end
 
     local function closeConfigs()
-        if not CFG.frame or not CFG.frame.Visible then return end
+        if not configsFrame or not configsFrame.Visible then return end
         anim("configsOpen", 0, 0.16, "inCubic", function(v)
             local e = easeFns.outQuart(clamp01(v))
-            fadeGroup(CFG.frame, 1 - e)
-            CFG.scale.Scale = fitScale * (0.96 + 0.04 * e)
-            local bx = CFG.frame:GetAttribute("PanelX") or 0
-            local by = CFG.frame:GetAttribute("PanelY") or 0
-            local side = CFG.frame:GetAttribute("PanelSide") or -1
-            CFG.frame.Position = UDim2.fromOffset(
+            fadeGroup(configsFrame, 1 - e)
+            configsScale.Scale = fitScale * (0.96 + 0.04 * e)
+            local bx = configsFrame:GetAttribute("PanelX") or 0
+            local by = configsFrame:GetAttribute("PanelY") or 0
+            local side = configsFrame:GetAttribute("PanelSide") or -1
+            configsFrame.Position = UDim2.fromOffset(
                 math.round(bx + (1 - e) * 16 * side), math.round(by))
             if v <= 0.002 and (channels.configsOpen.target or 0) == 0 then
-                CFG.frame.Visible = false
+                configsFrame.Visible = false
             end
         end)
     end
 
     local function configsSetStatus(msg, colorKey)
-        CFG.statusKey = colorKey or "dim"
-        if not CFG.status then return end
-        CFG.status.Text = tostring(msg or "")
-        CFG.status.TextColor3 = theme[CFG.statusKey] or theme.dim
+        configsStatusKey = colorKey or "dim"
+        if not configsStatus then return end
+        configsStatus.Text = tostring(msg or "")
+        configsStatus.TextColor3 = theme[configsStatusKey] or theme.dim
     end
 
     local function applyConfigToUI(name)
@@ -7619,26 +7587,26 @@ local function createMenu(onUnloaded)
     end
 
     local function createConfigFromInput()
-        local name = trimName(CFG.input and CFG.input.Text or "")
+        local name = trimName(configsInput and configsInput.Text or "")
         if not validConfigName(name) then
             configsSetStatus("Name: 1-24 chars: letters, digits, _ - space", "warm")
-            CFG.overwrite = nil
+            configsOverwrite = nil
             return
         end
-        if readConfig(name) ~= nil and CFG.overwrite ~= name then
-            CFG.overwrite = name
+        if readConfig(name) ~= nil and configsOverwrite ~= name then
+            configsOverwrite = name
             configsSetStatus("'" .. name .. "' exists — press Create again to overwrite", "warm")
             return
         end
-        CFG.overwrite = nil
+        configsOverwrite = nil
         local ok = saveConfig(name)
         if ok then
             activeConfigName = name
             state.activeConfig = name
-            if CFG.input then CFG.input.Text = "" end
+            if configsInput then configsInput.Text = "" end
             configsSetStatus("Created: " .. name, "accent")
             showToast("Config created: " .. name)
-            CFG.refresh()
+            configsRefresh()
             markDirty()
             refresh()
         else
@@ -7658,12 +7626,12 @@ local function createMenu(onUnloaded)
     end
 
     local function removeConfig(name, row)
-        if CFG.removing[name] then return end
-        if CFG.armed[name] then
-            CFG.armed[name] = nil
-            CFG.removing[name] = true
+        if configsRemoving[name] then return end
+        if configsArmed[name] then
+            configsArmed[name] = nil
+            configsRemoving[name] = true
             local function finishRemove()
-                CFG.removing[name] = nil
+                configsRemoving[name] = nil
                 deleteConfig(name)
                 if activeConfigName == name then
                     activeConfigName = ""
@@ -7671,13 +7639,13 @@ local function createMenu(onUnloaded)
                 end
                 if state.autoLoadName == name then state.autoLoadName = "" end
                 configsSetStatus("Removed: " .. name, "warm")
-                CFG.refresh()
+                configsRefresh()
                 markDirty()
                 refresh()
             end
             if row and row.Parent and state.motion then
                 local w = row.Size.X.Offset
-                if not w or w <= 0 then w = PANEL_W - 24 end
+                if not w or w <= 0 then w = PANEL_W - 24 - 12 end
                 anim("cfgRemove_" .. name, 1, 0.16, "inCubic", function(v)
                     if row and row.Parent then
                         fadeGroup(row, clamp01(v))
@@ -7688,54 +7656,44 @@ local function createMenu(onUnloaded)
                 finishRemove()
             end
         else
-            CFG.armed[name] = true
+            configsArmed[name] = true
             configsSetStatus("Press × again to remove '" .. name .. "'", "warm")
-            CFG.refresh()
+            configsRefresh()
         end
     end
 
-    CFG.refresh = function()
-        if not CFG.list then return end
-        if CFG.autoTarget then
-            CFG.autoTarget.Text = "Auto target: " .. (state.autoLoadName ~= "" and state.autoLoadName or "none")
+    configsRefresh = function()
+        if not configsListFrame then return end
+        if configsAutoTarget then
+            configsAutoTarget.Text = "Auto target: " .. (state.autoLoadName ~= "" and state.autoLoadName or "none")
         end
-        for _, child in ipairs(CFG.list:GetChildren()) do
+        for _, child in ipairs(configsListFrame:GetChildren()) do
             if not child:IsA("UIListLayout") then child:Destroy() end
         end
         local names = configsList()
         if #names == 0 then
-            local empty = label(CFG.list, "No configs yet", 0, 0, PANEL_W - 24, 160, S_CAP + 1, "dim", false, center)
+            local empty = label(configsListFrame, "No configs yet", 0, 4, PANEL_W - 60, 24, S_CAP, "dim", false, center)
             empty.LayoutOrder = 1
-            CFG.list.CanvasSize = UDim2.fromOffset(0, 160)
+            configsListFrame.CanvasSize = UDim2.fromOffset(0, 30)
             return
         end
-        local listW = PANEL_W - 24
+        local listW = PANEL_W - 24 - 12
         for i, name in ipairs(names) do
-            local armed = CFG.armed[name] and true or false
+            local armed = configsArmed[name] and true or false
             local isActive = (name == activeConfigName)
             local isAuto = (state.autoLoad and state.autoLoadName == name)
-            local row = group(CFG.list, 0, 0, listW, 32)
+            local row = group(configsListFrame, 0, 0, listW, 32)
             row.Name = "ConfigRow_" .. name
             row.BackgroundTransparency = 1
             row.LayoutOrder = i
             row.ZIndex = 64
-            local nameLabel = label(row, name, 10, 0, listW - 152, 32, S_CAP + 1, isActive and "accent" or "ink", isActive)
-            nameLabel.ZIndex = 65
+            local nameLabel = label(row, name, 4, 0, listW - 146, 32, S_CAP + 1, isActive and "accent" or "ink", isActive)
             nameLabel.TextTruncate = Enum.TextTruncate.AtEnd
-            local rowBg = rect(row, 0, 0, listW, 32, "raised", 8)
-            rowBg.ZIndex = 1
-            rowBg.BackgroundTransparency = isActive and 0.35 or 0.65
-            local rowStroke = stroke(rowBg, isActive and "accent" or "line", 1, isActive and 0.55 or 0.75)
-            rowStroke.ZIndex = 2
-            if isActive then
-                local rowBar = rect(rowBg, 0, 7, 2, 18, "accent", 1)
-                rowBar.ZIndex = 3
-            end
             local loadX = listW - 140
             panelButton(row, "Load", loadX, 3, 46, 26, isActive, function()
-                CFG.overwrite = nil
+                configsOverwrite = nil
                 applyConfigToUI(name)
-                CFG.refresh()
+                configsRefresh()
             end)
             panelButton(row, isAuto and "Auto*" or "Auto", loadX + 50, 3, 46, 26, isAuto, function()
                 if state.autoLoadName == name and state.autoLoad then
@@ -7746,179 +7704,112 @@ local function createMenu(onUnloaded)
                 end
                 markDirty()
                 configsSetStatus(state.autoLoad and ("Auto load: " .. name) or "Auto load off", "accent")
-                CFG.refresh()
+                configsRefresh()
                 refresh()
             end)
             panelButton(row, armed and "!" or "×", loadX + 100, 3, 26, 26, armed, function()
                 removeConfig(name)
             end)
         end
-        CFG.list.CanvasSize = UDim2.fromOffset(0, #names * 38)
+        configsListFrame.CanvasSize = UDim2.fromOffset(0, #names * 38)
     end
 
     openConfigs = function()
-        if panelFrame and panelFrame.Visible then closeSettingsNow() end
-        if not CFG.frame then
-            CFG.frame = group(viewport, 0, 0, PANEL_W, 474)
-            CFG.frame.Name = "ConfigsPanel"
-            CFG.frame.ZIndex = 45
-            CFG.frame.Visible = false
-            CFG.scale = new("UIScale", CFG.frame, { Scale = 1 })
-            CFG.frame:SetAttribute("PanelHeight", 474)
+        if P.frame and P.frame.Visible then closeSettingsNow() end
+        if not configsFrame then
+            configsFrame = group(viewport, 0, 0, PANEL_W, 402)
+            configsFrame.Name = "ConfigsPanel"
+            configsFrame.ZIndex = 61
+            configsFrame.Visible = false
+            configsScale = new("UIScale", configsFrame, { Scale = 1 })
+            configsFrame:SetAttribute("PanelHeight", 402)
             anim("configsOpen", 0, 0, nil, function(v)
                 local e = easeFns.outQuart(clamp01(v))
-                if CFG.frame then
-                    fadeGroup(CFG.frame, 1 - e)
-                    CFG.scale.Scale = fitScale * (0.96 + 0.04 * e)
-                    local bx = CFG.frame:GetAttribute("PanelX") or 0
-                    local by = CFG.frame:GetAttribute("PanelY") or 0
-                    local side = CFG.frame:GetAttribute("PanelSide") or -1
-                    CFG.frame.Position = UDim2.fromOffset(
+                if configsFrame then
+                    fadeGroup(configsFrame, 1 - e)
+                    configsScale.Scale = fitScale * (0.96 + 0.04 * e)
+                    local bx = configsFrame:GetAttribute("PanelX") or 0
+                    local by = configsFrame:GetAttribute("PanelY") or 0
+                    local side = configsFrame:GetAttribute("PanelSide") or -1
+                    configsFrame.Position = UDim2.fromOffset(
                         math.round(bx + (1 - e) * 16 * side), math.round(by))
                     if v <= 0.002 and (channels.configsOpen.target or 0) == 0 then
-                        CFG.frame.Visible = false
+                        configsFrame.Visible = false
                     end
                 end
             end)
         end
-        for _, child in ipairs(CFG.frame:GetChildren()) do
+        for _, child in ipairs(configsFrame:GetChildren()) do
             if child:IsA("GuiObject") then child:Destroy() end
         end
-        local panelH = 474
-        CFG.frame.Size = UDim2.fromOffset(PANEL_W, panelH)
+        local panelH = 402
+        configsFrame.Size = UDim2.fromOffset(PANEL_W, panelH)
 
-        local HEADER_H = 50
-        local card = rect(CFG.frame, 0, 0, PANEL_W, panelH, "body", 14)
-        card.Name = "PanelCard"
-        card.ZIndex = 60
-        local cardStroke = stroke(card, "line", 1, 0.22)
-        cardStroke.ZIndex = 61
-        local topLine = rect(CFG.frame, 18, 0, PANEL_W - 36, 2, white, 1)
-        topLine.ZIndex = 62
-        local topLineGrad = new("UIGradient", topLine, {
-            Rotation = 0,
-            Transparency = NumberSequence.new({
-                NumberSequenceKeypoint.new(0, 1), NumberSequenceKeypoint.new(0.5, 0.15),
-                NumberSequenceKeypoint.new(1, 1),
-            }),
-        })
-        themeGrad(topLineGrad, "accent", "secondary")
-        local headWash = rect(CFG.frame, 1, 1, PANEL_W - 2, 76, white, 13)
-        headWash.ZIndex = 61
-        headWash.BackgroundTransparency = 0.9
-        local headWashGrad = new("UIGradient", headWash, {
-            Rotation = 90,
-            Transparency = NumberSequence.new({
-                NumberSequenceKeypoint.new(0, 0.35), NumberSequenceKeypoint.new(0.6, 0.82),
-                NumberSequenceKeypoint.new(1, 1),
-            }),
-        })
-        themeGrad(headWashGrad, "accent", "secondary")
-        local chipGlow = rect(CFG.frame, 10, 7, 36, 36, "accent", 12)
-        chipGlow.ZIndex = 62
-        chipGlow.BackgroundTransparency = 0.82
-        local chip = rect(CFG.frame, 14, 11, 28, 28, white, 9)
-        chip.ZIndex = 63
-        local chipGrad = new("UIGradient", chip, { Rotation = 35 })
-        themeGrad(chipGrad, "accent", "secondary")
-        local headIcon = makeIcon(chip, "configs", 16)
-        headIcon.holder.AnchorPoint = Vector2.new(0.5, 0.5)
-        headIcon.holder.Position = UDim2.fromScale(0.5, 0.5)
-        headIcon.holder.ZIndex = 65
-        headIcon.img.ZIndex = 65
-        headIcon.fallback.ZIndex = 65
-        headIcon.setColor(white)
-        local headTitle = label(CFG.frame, "Configs", 52, 11, PANEL_W - 52 - 46, 28, S_HEAD - 1, "ink", true)
-        headTitle.ZIndex = 65
-        local headCloseBg = rect(CFG.frame, PANEL_W - 38, 13, 24, 24, "raised", 8)
-        headCloseBg.ZIndex = 63
-        headCloseBg.BackgroundTransparency = 1
-        local headClose = new("TextButton", CFG.frame, {
-            Position = UDim2.fromOffset(PANEL_W - 38, 13), Size = UDim2.fromOffset(24, 24),
-            BackgroundTransparency = 1, BorderSizePixel = 0, Text = "×", TextSize = S_TITLE + 2,
-            Font = FONT_B, TextColor3 = theme.dim, AutoButtonColor = false, ZIndex = 65,
+        local header = rect(configsFrame, 0, 0, PANEL_W, 38, "accent", 12)
+        header.ZIndex = 62
+        gradient(header, theme.accent, theme.secondary, 0)
+        local headIcon = makeIcon(header, "configs", 18)
+        headIcon.holder.Position = UDim2.fromOffset(12, 10)
+        headIcon.holder.ZIndex = 64
+        headIcon.img.ZIndex = 64
+        headIcon.fallback.ZIndex = 64
+        headIcon.setColor(theme.onAccent)
+        local headTitle = label(header, "Configs", 38, 0, PANEL_W - 78, 38, S_TITLE, "onAccent", true, center)
+        headTitle.ZIndex = 64
+        local headClose = new("TextButton", header, {
+            Position = UDim2.fromOffset(PANEL_W - 36, 5), Size = UDim2.fromOffset(28, 28),
+            BackgroundTransparency = 1, BorderSizePixel = 0, Text = "×", TextSize = S_HEAD,
+            Font = FONT_B, TextColor3 = theme.onAccent, AutoButtonColor = false, ZIndex = 65,
         })
         headClose.Activated:Connect(function() closeConfigs() end)
         local headCloseSc = new("UIScale", headClose, { Scale = 1 })
         headClose.MouseEnter:Connect(function()
-            anim("cHeadClose", 1, 0.12, "outQuart", function(v)
-                headCloseSc.Scale = 1 + 0.1 * v
-                headCloseBg.BackgroundTransparency = 1 - 0.9 * v
-                headClose.TextColor3 = theme.dim:Lerp(theme.ink, v)
-            end)
+            anim("cHeadClose", 1, 0.12, "outQuart", function(v) headCloseSc.Scale = 1 + 0.15 * v end)
         end)
         headClose.MouseLeave:Connect(function()
-            anim("cHeadClose", 0, 0.14, "outQuart", function(v)
-                headCloseSc.Scale = 1 + 0.1 * v
-                headCloseBg.BackgroundTransparency = 1 - 0.9 * v
-                headClose.TextColor3 = theme.dim:Lerp(theme.ink, v)
-            end)
+            anim("cHeadClose", 0, 0.14, "outQuart", function(v) headCloseSc.Scale = 1 + 0.15 * v end)
         end)
-        local headLine = rect(CFG.frame, 14, HEADER_H - 3, PANEL_W - 28, 1, white)
-        headLine.ZIndex = 63
-        headLine.BackgroundTransparency = 0.45
-        local headLineGrad = new("UIGradient", headLine, {
-            Rotation = 0,
-            Transparency = NumberSequence.new({
-                NumberSequenceKeypoint.new(0, 1), NumberSequenceKeypoint.new(0.5, 0.45),
-                NumberSequenceKeypoint.new(1, 1),
-            }),
-        })
-        themeGrad(headLineGrad, "accent", "secondary")
 
-        local body = new("Frame", CFG.frame, {
-            Position = UDim2.fromOffset(0, HEADER_H), Size = UDim2.fromOffset(PANEL_W, panelH - HEADER_H),
-            BackgroundTransparency = 1, BorderSizePixel = 0, ZIndex = 62,
-        })
+        local body = rect(configsFrame, 0, 32, PANEL_W, panelH - 32, "body", 12)
+        body.ZIndex = 62
+        stroke(body, "line", 1, 0.25)
         local innerW = PANEL_W - 24
 
-        CFG.status = label(body, "", 14, 9, innerW, 16, S_CAP, "dim", false)
-        CFG.status.ZIndex = 64
+        configsStatus = label(body, "", 14, 8, innerW, 16, S_CAP, "dim", false)
+        configsStatus.ZIndex = 64
 
-        CFG.input = new("TextBox", body, {
-            Position = UDim2.fromOffset(12, 33), Size = UDim2.fromOffset(innerW - 84, 32),
+        configsInput = new("TextBox", body, {
+            Position = UDim2.fromOffset(12, 30), Size = UDim2.fromOffset(innerW - 84, 30),
             BackgroundColor3 = theme.field, BorderSizePixel = 0, Text = "",
             PlaceholderText = "New config name", PlaceholderColor3 = theme.dim,
             TextColor3 = theme.ink, TextSize = S_CAP + 1, Font = FONT,
             ClearTextOnFocus = false, ZIndex = 66, TextTruncate = Enum.TextTruncate.AtEnd,
         })
-        round(CFG.input, 8)
-        local inputStroke = stroke(CFG.input, "line", 1, 0.25)
-        CFG.input:GetPropertyChangedSignal("Text"):Connect(function() CFG.overwrite = nil end)
-        CFG.input.Focused:Connect(function()
-            anim("cfgInputFocus", 1, 0.14, "outQuart", function(v)
-                inputStroke.Color = theme.line:Lerp(theme.accent, v)
-                inputStroke.Transparency = 0.25 - 0.15 * v
-            end)
-        end)
-        CFG.input.FocusLost:Connect(function()
-            anim("cfgInputFocus", 0, 0.18, "outQuart", function(v)
-                inputStroke.Color = theme.line:Lerp(theme.accent, v)
-                inputStroke.Transparency = 0.25 - 0.15 * v
-            end)
-        end)
-        panelButton(body, "Create", 12 + innerW - 78, 33, 78, 32, true, createConfigFromInput)
+        round(configsInput, 8)
+        stroke(configsInput, "line", 1, 0.25)
+        configsInput:GetPropertyChangedSignal("Text"):Connect(function() configsOverwrite = nil end)
+        panelButton(body, "Create", 12 + innerW - 78, 30, 78, 30, true, createConfigFromInput)
 
-        local cap = label(body, "SAVED CONFIGS", 14, 78, innerW, 14, S_CAP, "dim", true)
+        local cap = label(body, "SAVED CONFIGS", 14, 68, innerW, 14, S_CAP, "dim", true)
         cap.ZIndex = 64
 
-        CFG.list = new("ScrollingFrame", body, {
-            Position = UDim2.fromOffset(12, 96), Size = UDim2.fromOffset(innerW, 160),
+        configsListFrame = new("ScrollingFrame", body, {
+            Position = UDim2.fromOffset(12, 86), Size = UDim2.fromOffset(innerW, 152),
             BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3,
             ScrollBarImageColor3 = theme.accent, CanvasSize = UDim2.fromOffset(0, 0),
             ScrollingEnabled = false, ClipsDescendants = true, ZIndex = 64,
         })
-        new("UIListLayout", CFG.list, {
+        new("UIListLayout", configsListFrame, {
             SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 6),
         })
-        addScroll(CFG.list, "configs")
+        addScroll(configsListFrame, "configs")
 
-        local saveBtn = panelButton(body, "Save current config", 12, 270, innerW, 32, true, saveCurrentConfig)
+        local saveBtn = panelButton(body, "Save current config", 12, 246, innerW, 30, true, saveCurrentConfig)
         saveBtn.ZIndex = 66
 
         -- auto load toggle row
         local autoRow = new("Frame", body, {
-            Position = UDim2.fromOffset(12, 314), Size = UDim2.fromOffset(innerW, 30),
+            Position = UDim2.fromOffset(12, 284), Size = UDim2.fromOffset(innerW, 30),
             BackgroundTransparency = 1, ZIndex = 64,
         })
         local autoTxt = label(autoRow, "Auto Load on startup", 0, 0, innerW - 54, 30, S_TITLE, "ink")
@@ -7945,35 +7836,35 @@ local function createMenu(onUnloaded)
             anim("autoLoadToggle", state.autoLoad and 1 or 0, 0.18, "outQuart", applyAuto)
             configsSetStatus(state.autoLoad and ("Auto load: " .. (state.autoLoadName ~= "" and state.autoLoadName or "(pick a config)")) or "Auto load off", "accent")
             markDirty()
-            CFG.refresh()
+            configsRefresh()
         end)
 
-        CFG.autoTarget = label(body, "Auto target: " .. (state.autoLoadName ~= "" and state.autoLoadName or "none"), 14, 349, innerW, 16, S_CAP, "dim")
-        CFG.autoTarget.ZIndex = 64
+        configsAutoTarget = label(body, "Auto target: " .. (state.autoLoadName ~= "" and state.autoLoadName or "none"), 14, 316, innerW, 16, S_CAP, "dim")
+        configsAutoTarget.ZIndex = 64
 
-        local unloadBtn = panelButton(body, "Unload menu", 12, 374, innerW, 32, false, function()
+        local unloadBtn = panelButton(body, "Unload menu", 12, 336, innerW, 30, false, function()
             if unloadMenu then unloadMenu() end
         end)
         unloadBtn.ZIndex = 66
 
-        CFG.refresh()
+        configsRefresh()
         configsSetStatus(activeConfigName ~= "" and ("Active: " .. activeConfigName) or "No active config", "dim")
         updateConfigsPos()
-        CFG.frame.Visible = true
+        configsFrame.Visible = true
         anim("configsOpen", 1, 0.24, "outQuart", function(v)
             local e = easeFns.outQuart(clamp01(v))
-            fadeGroup(CFG.frame, 1 - e)
-            CFG.scale.Scale = fitScale * (0.96 + 0.04 * e)
-            local bx = CFG.frame:GetAttribute("PanelX") or 0
-            local by = CFG.frame:GetAttribute("PanelY") or 0
-            local side = CFG.frame:GetAttribute("PanelSide") or -1
-            CFG.frame.Position = UDim2.fromOffset(
+            fadeGroup(configsFrame, 1 - e)
+            configsScale.Scale = fitScale * (0.96 + 0.04 * e)
+            local bx = configsFrame:GetAttribute("PanelX") or 0
+            local by = configsFrame:GetAttribute("PanelY") or 0
+            local side = configsFrame:GetAttribute("PanelSide") or -1
+            configsFrame.Position = UDim2.fromOffset(
                 math.round(bx + (1 - e) * 16 * side), math.round(by))
         end)
     end
 
     --========================================================
-    -- feature definitions (working, restored from forsaek.txt)
+    -- feature definitions (ALL actions are non-working stubs)
     --========================================================
     local healthDefs = {}
     local function addDef(t)
@@ -7981,15 +7872,50 @@ local function createMenu(onUnloaded)
         return t
     end
 
-    local function niceWord(v)
-        local s = tostring(v or "")
-        if s == "" then return s end
-        return string.upper(string.sub(s, 1, 1)) .. string.sub(s, 2)
-    end
-
     local worldControls = {
         { type = "slider", key = "camFov", label = "Camera FOV", low = 40, high = 120, step = 1, unit = " deg" },
     }
+
+    --========================================================
+    -- Custom Back sync + Style (custom back / particle aura)
+    --========================================================
+    local BackSync = (function()
+        local lastItem, lastHair, lastClothes, lastCustom, lastAnim = nil, nil, nil, nil, nil
+        local function sync()
+            local item = tostring(state.backItem or "None")
+            if item ~= lastItem then
+                lastItem = item
+                pcall(function() Back.Select(item ~= "None" and { item } or {}) end)
+            end
+            local hh = state.backHideHair and true or false
+            if hh ~= lastHair then lastHair = hh; pcall(function() Back.SetHair(hh) end) end
+            local hc = state.backHideClothes and true or false
+            if hc ~= lastClothes then lastClothes = hc; pcall(function() Back.SetClothes(hc) end) end
+            local cid = tostring(state.customBackId or ""):match("%d+")
+            local anim = state.customBackAnim and true or false
+            if cid and cid ~= "" then
+                if cid ~= lastCustom or anim ~= lastAnim then
+                    lastCustom = cid; lastAnim = anim
+                    pcall(function() Back.WearCustom(cid, anim) end)
+                end
+            elseif lastCustom ~= nil then
+                lastCustom, lastAnim = nil, nil
+                pcall(function() Back.ClearCustom() end)
+            end
+        end
+        local function rotate() pcall(function() Back.Rotate() end) end
+        local function clear()
+            pcall(function() Back.Clear() end)
+            lastItem, lastHair, lastClothes, lastCustom, lastAnim = nil, nil, nil, nil, nil
+            state.backItem = "None"
+            state.backHideHair = false
+            state.backHideClothes = false
+            state.customBackId = ""
+            state.customBackUrl = ""
+        end
+        local function cleanup() pcall(function() Back.Cleanup() end) end
+        return { sync = sync, rotate = rotate, clear = clear, cleanup = cleanup }
+    end)()
 
     -- Style: Custom Back (6)
     addDef({ cat = 6, title = "Back Item", icon = "style", cycle = "backItem", opts = OPT.backList,
@@ -8273,81 +8199,53 @@ local function createMenu(onUnloaded)
     --========================================================
     -- tiles
     --========================================================
+    local Tile = (function()
     local palMap = {}
     for _, p in ipairs(palettes) do palMap[p.name] = p end
 
     local function tileVisual(entry)
         local t = theme
         local def = entry.def
-        local v = clamp01(entry.v or 0)
-        local hv = clamp01(entry.hoverV or 0)
+        local v = entry.v or 0
+        local hv = entry.hoverV or 0
         local glow = tonumber(state.glow) or 0.6
-        local flash = clamp01(entry.flash or 0)
-        local subBase, subCol
         if entry.palette then
-            local a = def.paletteColors.accent
-            entry.grad.Color = ColorSequence.new(a, def.paletteColors.secondary)
+            local a, b = def.paletteColors.accent, def.paletteColors.secondary
+            entry.grad.Color = ColorSequence.new(a, b)
             entry.title.TextColor3 = white
             entry.sub.TextColor3 = white
-            subBase, subCol = 0.12, white
+            entry.sub.TextTransparency = 0.12
             if entry.line2 then
                 entry.line2.TextColor3 = white
                 entry.line2.TextTransparency = 0.12
             end
-            entry.st.Color = a:Lerp(white, 0.35 * v + 0.45 * flash)
-            entry.st.Transparency = math.clamp(lerp(0.3, 0, v) - 0.24 * flash, 0, 1)
-            if entry.accentBar then
-                if entry.accentGrad then entry.accentGrad.Color = ColorSequence.new(white, white) end
-                entry.accentBar.BackgroundColor3 = white
-                entry.accentBar.BackgroundTransparency = math.clamp(lerp(0.55, 0.08, v) - 0.3 * hv - 0.2 * flash, 0, 1)
-            end
-            if entry.badgeGlyph then entry.badgeGlyph.TextColor3 = white end
+            entry.st.Color = a:Lerp(white, 0.35 * v)
+            entry.st.Transparency = lerp(0.3, 0, v)
+            entry.badgeGlyph.TextColor3 = white
         else
-            local idleA = t.base:Lerp(t.accent, 0.08)
-            local idleB = t.base:Lerp(t.accent, 0.14):Lerp(black, 0.12)
-            local onA = t.accent:Lerp(t.base, 0.06)
-            local onB = t.secondary:Lerp(t.base, 0.14)
+            local idleA = t.base:Lerp(t.accent, 0.05)
+            local idleB = t.base:Lerp(t.accent, 0.13)
+            local onA = t.accent:Lerp(t.base, 0.08)
+            local onB = t.secondary:Lerp(t.base, 0.16)
             entry.grad.Color = ColorSequence.new(idleA:Lerp(onA, v), idleB:Lerp(onB, v))
             entry.title.TextColor3 = t.ink:Lerp(white, v)
-            local subIdle = t.dim:Lerp(t.ink, 0.2)
-            entry.sub.TextColor3 = subIdle:Lerp(white, v)
-            subBase, subCol = 0, entry.sub.TextColor3
-            -- full-perimeter edge, never fades to zero on enabled cards
-            local edge = t.accent:Lerp(white, 0.22 + glow * 0.24)
-            entry.st.Color = t.line:Lerp(edge, math.max(v, hv * 0.7)):Lerp(white, 0.5 * flash)
-            entry.st.Transparency = math.max(0, lerp(0.42 - glow * 0.14, 0.04, v) - hv * 0.2 - 0.28 * flash)
-            if entry.strokeW then
-                entry.st.Thickness = entry.strokeW * (1 + 0.35 * hv + 0.15 * v + 0.3 * flash)
-            end
-            if entry.accentBar then
-                if entry.accentGrad then entry.accentGrad.Color = ColorSequence.new(t.accent, t.secondary) end
-                entry.accentBar.BackgroundColor3 = white
-                entry.accentBar.BackgroundTransparency = math.clamp(lerp(0.58, 0, v) - 0.32 * hv - 0.3 * flash, 0, 1)
-            end
+            entry.sub.TextColor3 = t.dim:Lerp(white, v)
+            entry.st.Color = t.line:Lerp(t.accent:Lerp(white, 0.2 + glow * 0.3), math.max(v, hv * 0.6))
+            entry.st.Transparency = math.max(0, lerp(0.45 - glow * 0.15, 0, v) - hv * 0.15)
             if entry.gear then
-                entry.gear.setColor(t.dim:Lerp(t.ink, hv):Lerp(white, v))
+                entry.gear.setColor(v > 0.5 and white or t.dim:Lerp(t.ink, hv))
             end
         end
-        if entry.sub2 then
-            local f = clamp01(entry.subFade or 0)
-            entry.sub.TextColor3 = subCol
-            entry.sub2.TextColor3 = subCol
-            entry.sub.TextTransparency = subBase + (1 - subBase) * f
-            entry.sub2.TextTransparency = 1 - (1 - subBase) * f
-        end
-        local lift = hv * 2.5
-        local inP = clamp01(entry.inP or 1)
+        local lift = hv * 2
+        local inP = entry.inP or 1
         entry.canvas.Position = UDim2.fromOffset(0, -lift + (1 - inP) * 10)
         entry.canvas.GroupTransparency = 1 - inP
-        entry.hover.BackgroundTransparency = 1 - 0.06 * hv
-        if entry.gearBg then
-            entry.gearBg.BackgroundTransparency = 1 - 0.75 * hv
-        end
+        entry.hover.BackgroundTransparency = 1 - 0.09 * hv
     end
 
     local function tileApply(entry, v)
         entry.v = v
-        tileVisual(entry)
+        Tile.visual(entry)
     end
 
     local function tileTarget(entry)
@@ -8361,90 +8259,14 @@ local function createMenu(onUnloaded)
         return 0
     end
 
-    -- short friendly descriptions shown under card titles while a module is idle
-    local CARD_DESC = {
-        ["No Recoil"] = "Steady your aim",
-        ["Auto Reload"] = "Reloads when empty",
-        ["Fling"] = "Push nearby players",
-        ["Fling V2"] = "Orbit nearby players",
-        ["Anti-Slowdown"] = "Bypass slowdowns",
-        ["Auto Hatch"] = "Opens vents for you",
-        ["Interact Hack"] = "Instant interactions",
-        ["Interact Prompts"] = "Auto-accept prompts",
-        ["Noclip"] = "Walk through walls",
-        ["Fly"] = "Free flight movement",
-        ["Anti AFK"] = "Stay active in game",
-        ["Humanoid Spoof"] = "Hide stat changes",
-        ["ESP Boxes"] = "Boxes on targets",
-        ["Tracers"] = "Lines to targets",
-        ["Team Labels"] = "Names above players",
-        ["Sakura Flower"] = "Petal target mark",
-        ["Chams"] = "Highlight models",
-        ["Chams Walls"] = "See through walls",
-        ["Fullbright"] = "Brighten the world",
-        ["No Fog"] = "Clear distance fog",
-        ["SCP ESP"] = "Highlight SCPs",
-        ["SCP Names"] = "Name tags on SCPs",
-        ["Reset Movement"] = "Reset your speed",
-        ["Unlock All Skins"] = "Unlock every skin",
-        ["Unlock All Weapons"] = "Unlock every weapon",
-        ["Anti NameTag"] = "Hide name tags",
-        ["Fall Reducer"] = "Soften fall damage",
-        ["Weapon Tint"] = "Color your weapon",
-        ["Rainbow Weapon"] = "Rainbow animation",
-        ["HUD Overlay"] = "Toggle HUD widgets",
-        ["Watermark"] = "Show watermark tag",
-        ["ArrayList"] = "List active modules",
-        ["Keybinds Card"] = "Show bound keys",
-        ["Kill Feed"] = "Recent kills feed",
-        ["Target HUD"] = "Target health panel",
-        ["Keystrokes"] = "Keyboard display",
-        ["Animate Gradients"] = "Moving HUD colors",
-        ["Reset Widgets"] = "Reset HUD layout",
-        ["Hide Hair"] = "Hide back hair",
-        ["Hide Clothes"] = "Hide back clothes",
-        ["Custom Back"] = "Wear catalog asset",
-        ["Kill Effects"] = "Master kill FX",
-        ["FX On Self"] = "Kill FX on yourself",
-        ["FX On Others"] = "Kill FX on victims",
-        ["C4 On Death"] = "C4 blast on death",
-        ["Custom Accent"] = "Use a custom accent",
-        ["Interface Motion"] = "Toggle UI motion",
-        ["Banner Sparks"] = "Ambient sparks",
-        ["Shortcuts"] = "Keys and controls",
-        ["Configs"] = "Save / load presets",
-        ["Reset Settings"] = "Restore all defaults",
-        ["@hudTheme"] = "palette",
-        ["@cageSkin"] = "skin",
-        ["@crateSkin"] = "skin",
-        ["@bagSkin"] = "skin",
-        ["@backItem"] = "back item",
-        ["@killEffect"] = "kill FX",
-        ["@c4Effect"] = "C4 FX",
-        ["@auraParticle"] = "particle",
-        ["@auraColor"] = "color",
-        ["@bgEffect"] = "effect",
-        ["@screenFx"] = "overlay",
-        ["@density"] = "layout",
-    }
-
     local function subTextFor(def)
         if def.subFn then return def.subFn() end
-        local desc = CARD_DESC[def.title] or def.sub
         if def.key and type(state[def.key]) == "boolean" then
-            if state[def.key] then return "Enabled" end
-            return desc or "Tap to enable"
+            return state[def.key] and "Enabled" or "Disabled"
         end
-        if def.cycle then
-            local key = def.key or def.cycle
-            local raw = state[key]
-            local val = raw ~= nil and niceWord(raw) or ""
-            local tag = CARD_DESC["@" .. key] or desc or "default"
-            if val == "" then return niceWord(tag) end
-            return val .. " · " .. tag
-        end
-        if def.action then return desc or "Click to run" end
-        return desc or "Preview"
+        if def.cycle then return tostring(state[def.key or def.cycle] or "Default") end
+        if def.action then return def.sub or "Click to run" end
+        return def.sub or "stub · preview only"
     end
 
     local function density()
@@ -8459,31 +8281,15 @@ local function createMenu(onUnloaded)
         entry.canvas.Size = UDim2.fromOffset(w, h)
         entry.bg.Size = UDim2.fromOffset(w, h)
         entry.hover.Size = UDim2.fromOffset(w, h)
-        -- keep title clear of the top-right gear without clipping long names
-        local titlePad = (entry.hasSettings and not entry.palette) and 24 or 12
+        -- keep title clear of the top-right gear / badge without clipping long names
+        local titlePad = (entry.hasSettings and not entry.palette) and 28 or 18
         entry.title.Position = UDim2.fromOffset(10, D.titleY)
-        entry.title.Size = UDim2.fromOffset(w - 10 - titlePad, 18)
+        entry.title.Size = UDim2.fromOffset(w - 10 - titlePad, 20)
         entry.sub.Position = UDim2.fromOffset(10, D.subY)
-        entry.sub.Size = UDim2.fromOffset(w - 20, 15)
-        if entry.sub2 then
-            entry.sub2.Position = UDim2.fromOffset(10, D.subY)
-            entry.sub2.Size = UDim2.fromOffset(w - 20, 15)
-        end
-        if entry.accentBar then
-            entry.accentBar.Position = UDim2.fromOffset(0, 13)
-            entry.accentBar.Size = UDim2.fromOffset(3, math.max(8, h - 26))
-        end
-        if entry.topSheen then
-            entry.topSheen.Position = UDim2.fromOffset(14, 1)
-            entry.topSheen.Size = UDim2.fromOffset(math.max(8, w - 28), 1)
-        end
+        entry.sub.Size = UDim2.fromOffset(w - 20, 16)
         if entry.palette then
             entry.sub.Position = UDim2.fromOffset(10, D.subY - 6)
             entry.sub.Size = UDim2.fromOffset(w - 20, 14)
-            if entry.sub2 then
-                entry.sub2.Position = UDim2.fromOffset(10, D.subY - 6)
-                entry.sub2.Size = UDim2.fromOffset(w - 20, 14)
-            end
             if entry.line2 then
                 entry.line2.Position = UDim2.fromOffset(10, D.subY + 8)
                 entry.line2.Size = UDim2.fromOffset(w - 40, 14)
@@ -8495,16 +8301,23 @@ local function createMenu(onUnloaded)
                 entry.badge.Position = UDim2.new(1, -6, 1, -6)
             else
                 entry.badge.AnchorPoint = Vector2.new(1, 0)
-                entry.badge.Position = UDim2.new(1, -7, 0, 7)
+                entry.badge.Position = UDim2.new(1, -8, 0, 8)
             end
         end
     end
 
-    local tileByDef = {}
-    local tileSeq = 0
-    for _, def in ipairs(healthDefs) do
-        tileSeq += 1
-        local idx = tileSeq
+    return {
+        visual = tileVisual,
+        apply = tileApply,
+        target = tileTarget,
+        subText = subTextFor,
+        density = density,
+        geometry = configureTileGeometry,
+        palMap = palMap,
+    }
+    end)()
+
+    local function buildTile(def, idx)
         local D = DENSITY.Normal
         local isPalette = def.paletteColors ~= nil
         local btn = new("TextButton", scroll, {
@@ -8515,48 +8328,26 @@ local function createMenu(onUnloaded)
         local canvas = group(btn, 0, 0, D.w, D.h)
         canvas.Name = "CardCanvas"
         canvas.ZIndex = 2
-        canvas.ClipsDescendants = false
-        local bg = rect(canvas, 0, 0, D.w, D.h, white, 12)
+        local bg = rect(canvas, 0, 0, D.w, D.h, "card", 12)
         bg.ZIndex = 1
         local grad = new("UIGradient", bg, { Rotation = 90, Color = ColorSequence.new(theme.card, theme.cardTop) })
         local st = new("UIStroke", bg, {
             Thickness = 1, Color = theme.line, Transparency = 0.45,
             ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
         })
-        pcall(function() st.LineJoinMode = Enum.LineJoinMode.Round end)
         st.ZIndex = 3
         local hover = rect(canvas, 0, 0, D.w, D.h, white, 12)
         hover.BackgroundTransparency = 1
         hover.ZIndex = 2
-        -- thin accent edge + glass highlight along the top
-        local topSheen = rect(canvas, 14, 1, D.w - 28, 1, white, 1)
-        topSheen.ZIndex = 3
-        topSheen.BackgroundTransparency = 0.86
-        local topSheenGrad = new("UIGradient", topSheen, {
-            Rotation = 0,
-            Transparency = NumberSequence.new({
-                NumberSequenceKeypoint.new(0, 1), NumberSequenceKeypoint.new(0.5, 0.15),
-                NumberSequenceKeypoint.new(1, 1),
-            }),
-        })
-        local accentBar = rect(canvas, 0, 13, 3, D.h - 26, white, 2)
-        accentBar.ZIndex = 3
-        local accentGrad = new("UIGradient", accentBar, { Rotation = 90 })
 
-        local title = label(canvas, def.title, 10, D.titleY, D.w - 34, 18, S_TITLE - 1, "ink", true)
+        local title = label(canvas, def.title, 10, D.titleY, D.w - 30, 20, S_TITLE, "ink", true)
         title.ZIndex = 4
-        -- shrink long titles instead of showing an ellipsis
-        title.TextScaled = true
-        title.TextTruncate = Enum.TextTruncate.None
-        new("UITextSizeConstraint", title, { MaxTextSize = S_TITLE - 1, MinTextSize = 10 })
-        local sub = label(canvas, "", 10, D.subY, D.w - 20, 15, S_CAP + 0.5, "dim", false)
+        title.TextTruncate = Enum.TextTruncate.AtEnd
+        local sub = label(canvas, "", 10, D.subY, D.w - 40, 16, S_CAP, "dim", false)
         sub.ZIndex = 4
-        local sub2 = label(canvas, "", 10, D.subY, D.w - 20, 15, S_CAP + 0.5, "dim", false)
-        sub2.ZIndex = 4
-        sub2.TextTransparency = 1
         local line2 = nil
         if isPalette then
-            local pal = palMap[def.title]
+            local pal = Tile.palMap[def.title]
             sub.Position = UDim2.fromOffset(10, D.subY - 6)
             sub.Size = UDim2.fromOffset(D.w - 20, 14)
             sub.Text = pal and ("#" .. string.lower(pal.hex[2])) or ""
@@ -8566,17 +8357,11 @@ local function createMenu(onUnloaded)
         end
         local hasSettings = (def.controls ~= nil or def.cycle ~= nil or def.info ~= nil
             or (def.key ~= nil and type(state[def.key]) == "boolean"))
-        if not isPalette then
-            local initial = subTextFor(def)
-            sub.Text = initial
-            sub2.Text = initial
-        end
         local entry = {
-            def = def, idx = idx, tile = btn, canvas = canvas, bg = bg, grad = grad, st = st, hover = hover,
-            accentBar = accentBar, accentGrad = accentGrad, topSheen = topSheen,
-            title = title, sub = sub, sub2 = sub2, line2 = line2, badge = nil, badgeGlyph = nil, gear = nil, gearBg = nil,
+            def = def, tile = btn, canvas = canvas, bg = bg, grad = grad, st = st, hover = hover,
+            title = title, sub = sub, line2 = line2, badge = nil, badgeGlyph = nil, gear = nil,
             palette = isPalette, hasSettings = hasSettings, visible = true, press = false,
-            v = 0, hoverV = 0, inP = 0, flash = 0, subFade = 0, subTarget = nil, scale = sc,
+            v = 0, hoverV = 0, inP = 0,
         }
         if isPalette then
             local num = def.paletteIndex or 1
@@ -8600,9 +8385,6 @@ local function createMenu(onUnloaded)
                 AutoButtonColor = false, ZIndex = 6,
             })
             badge.AnchorPoint = Vector2.new(1, 0)
-            local gearBg = rect(badge, 0, 0, 18, 18, "ink", 6)
-            gearBg.BackgroundTransparency = 1
-            gearBg.ZIndex = 6
             local gear = makeIcon(badge, "settings", 16)
             gear.holder.AnchorPoint = Vector2.new(0.5, 0.5)
             gear.holder.Position = UDim2.fromScale(0.5, 0.5)
@@ -8610,7 +8392,7 @@ local function createMenu(onUnloaded)
             gear.img.ZIndex = 7
             gear.fallback.ZIndex = 7
             gear.setColor(theme.dim)
-            entry.badge, entry.gear, entry.gearBg = badge, gear, gearBg
+            entry.badge, entry.gear = badge, gear
             local badgeScale = new("UIScale", badge, { Scale = 1 })
             badge.MouseEnter:Connect(function()
                 anim("gearHover" .. idx, 1, 0.12, "outQuart", function(v) badgeScale.Scale = 1 + 0.12 * v end)
@@ -8626,31 +8408,27 @@ local function createMenu(onUnloaded)
             end)
         end
         tiles[#tiles + 1] = entry
-        tileByDef[def] = entry
-        configureTileGeometry(entry)
-        tileVisual(entry)
+        Tile.geometry(entry)
+        Tile.visual(entry)
 
         btn.MouseEnter:Connect(function()
             anim("tileHover" .. idx, 1, 0.12, "outQuart", function(v)
                 entry.hoverV = v
-                tileVisual(entry)
+                Tile.visual(entry)
             end)
-            if titleTruncated(title) then TIP.show(def.title, title) end
         end)
         btn.MouseLeave:Connect(function()
             anim("tileHover" .. idx, 0, 0.14, "outQuart", function(v)
                 entry.hoverV = v
-                tileVisual(entry)
+                Tile.visual(entry)
             end)
             if entry.press then
                 entry.press = false
                 anim("tilePress" .. idx, 1, 0.14, "outBack", function(v) sc.Scale = 0.97 + 0.03 * v end)
             end
-            TIP.hide(title)
         end)
         btn.MouseButton1Down:Connect(function()
             entry.press = true
-            TIP.hide(title)
             anim("tilePress" .. idx, 0, 0.08, "outQuart", function(v) sc.Scale = 0.97 + 0.03 * v end)
         end)
         btn.MouseButton1Up:Connect(function()
@@ -8659,14 +8437,17 @@ local function createMenu(onUnloaded)
         end)
         btn.Activated:Connect(function()
             if def.key and type(state[def.key]) == "boolean" then
+                closeSettingsNow()
                 state[def.key] = not state[def.key]
                 markDirty()
                 refresh()
             elseif def.cycle then
+                closeSettingsNow()
                 cycleKey(def.key or def.cycle, def.opts, 1)
                 markDirty()
                 refresh()
             elseif def.action then
+                closeSettingsNow()
                 local ok, err = pcall(def.action)
                 if not ok then showToast("Action failed: " .. tostring(err)) end
                 markDirty()
@@ -8687,6 +8468,10 @@ local function createMenu(onUnloaded)
         end
     end
 
+    for idx, def in ipairs(healthDefs) do
+        buildTile(def, idx)
+    end
+
     --========================================================
     -- active functions list
     --========================================================
@@ -8702,18 +8487,8 @@ local function createMenu(onUnloaded)
         return list
     end
 
-    local function pulseCountBadge()
-        if not countScale or not state.motion then return end
-        anim("countPulse", 1, 0.32, "outBack", function(v)
-            if countScale then countScale.Scale = 1 + 0.12 * (1 - (v or 0)) end
-        end, 0, function()
-            if countScale then countScale.Scale = 1 end
-        end, true)
-    end
-
     rebuildActive = function(first)
         local list = collectActive()
-        local prevCount = wantedCount
         wantedCount = #list
         local wants = {}
         for _, def in ipairs(list) do wants[def.key] = def end
@@ -8748,8 +8523,7 @@ local function createMenu(onUnloaded)
                 emptyLabel.TextTransparency = 1 - v
             end
         else
-            anim("activeCount", #list, 0.28, "outQuart", setCountDisplay)
-            if prevCount ~= wantedCount then pulseCountBadge() end
+            anim("activeCount", #list, 0.24, "outQuart", setCountDisplay)
             anim("emptyFade", (#list == 0 and activeClosing == 0) and 1 or 0, 0.2, "outCubic", function(v)
                 emptyLabel.Visible = v > 0.01
                 emptyLabel.TextTransparency = 1 - v
@@ -8772,11 +8546,9 @@ local function createMenu(onUnloaded)
         local y = categoryRows[index] and categoryRows[index].row.Position.Y.Offset or 0
         if instant then
             tabPill.Position = UDim2.fromOffset(12, y)
-            if tabGlow then tabGlow.Position = UDim2.fromOffset(9, y - 3) end
         else
             anim("tabY", y, 0.22, "outCubic", function(v)
                 tabPill.Position = UDim2.fromOffset(12, v)
-                if tabGlow then tabGlow.Position = UDim2.fromOffset(9, v - 3) end
             end)
         end
     end
@@ -8789,54 +8561,18 @@ local function createMenu(onUnloaded)
                 local delay = math.min(0.25, (order - 1) * 0.022)
                 anim("tileIn_" .. idx, 1, 0.22, "outQuart", function(v)
                     entry.inP = clamp01(v)
-                    tileVisual(entry)
+                    Tile.visual(entry)
                 end, delay)
             else
                 stopChannel("tileIn_" .. idx)
                 channels["tileIn_" .. idx] = { cur = 0, target = 0, from = 0, t = 0, dur = 0, active = false, delay = 0, set = function(v)
                     entry.inP = v
-                    tileVisual(entry)
+                    Tile.visual(entry)
                 end }
                 entry.inP = 0
-                tileVisual(entry)
+                Tile.visual(entry)
             end
         end
-    end
-
-    local function updateTileCanvas()
-        if not scroll then return end
-        local visibleCount = 0
-        for _, entry in ipairs(tiles) do
-            if entry.visible then visibleCount += 1 end
-        end
-        local rows = visibleCount > 0 and math.ceil(visibleCount / math.max(1, gridCols)) or 0
-        local contentH = rows > 0 and (rows * gridCellH + (rows - 1) * gridGap) or 0
-        scroll.CanvasSize = UDim2.new(0, 0, 0, contentH + 8)
-    end
-
-    CAT.update = function(visibleCount)
-        if not CAT.title then return end
-        local raw = searchBox and (searchBox.Text or "") or ""
-        local q = raw:match("^%s*(.-)%s*$") or ""
-        if visibleCount == nil then
-            visibleCount = 0
-            for _, entry in ipairs(tiles) do
-                if entry.visible then visibleCount += 1 end
-            end
-        end
-        local searching = q ~= ""
-        local cat = cats[activeCat]
-        CAT.title.Text = searching and "Search results" or (cat and cat.name or "Modules")
-        if searching then
-            CAT.sub.Text = string.format("%d %s for \"%s\"", visibleCount, visibleCount == 1 and "match" or "matches", q)
-        else
-            CAT.sub.Text = string.format("%d %s · right-click for settings", visibleCount, visibleCount == 1 and "module" or "modules")
-        end
-        if CAT.meta then CAT.meta.Text = tostring(wantedCount) .. " active" end
-        for i, ic in ipairs(CAT.icons or {}) do
-            if ic.holder then ic.holder.Visible = (i == activeCat) end
-        end
-        if CAT.none then CAT.none.Visible = visibleCount == 0 end
     end
 
     applyFilterInstant = function(stagger)
@@ -8855,8 +8591,6 @@ local function createMenu(onUnloaded)
             end
         end
         searchCount.Text = q ~= "" and (tostring(visibleCount) .. " found") or ""
-        updateTileCanvas()
-        CAT.update(visibleCount)
         updateCategoryRows()
         if stagger then
             staggerVisibleTiles()
@@ -8876,7 +8610,6 @@ local function createMenu(onUnloaded)
     end
 
     switchCategory = function(newCat, instant)
-        TIP.hide()
         if newCat == activeCat and not instant then
             updateCategoryRows()
             return
@@ -8898,38 +8631,6 @@ local function createMenu(onUnloaded)
         end)
     end
 
-    -- click an Active row: clear search, switch category, scroll the card into view and flash it
-    jumpToTile = function(def)
-        local entry = tileByDef[def]
-        if not entry then return end
-        local hadSearch = searchBox ~= nil and (searchBox.Text or "") ~= ""
-        if hadSearch then searchBox.Text = "" end
-        local function focusTile()
-            if not entry.tile or not entry.tile.Parent or not mainScroll then return end
-            local contentY = entry.tile.AbsolutePosition.Y - scroll.AbsolutePosition.Y + mainScroll.pos
-            local maxY = math.max(0, (scroll.CanvasSize.Y.Offset or 0) - scroll.AbsoluteSize.Y)
-            mainScroll.max = maxY
-            mainScroll.target = math.clamp(contentY - 16, 0, maxY)
-            if entry.visible and state.motion then
-                anim("tileFlash" .. entry.idx, 1, 0.6, "outCubic", function(v)
-                    entry.flash = 0.5 * (1 - clamp01(v))
-                    tileVisual(entry)
-                end, 0, function()
-                    entry.flash = 0
-                    tileVisual(entry)
-                end, true)
-            end
-        end
-        if def.cat ~= activeCat then
-            switchCategory(def.cat, hadSearch)
-            task.delay(hadSearch and 0.05 or 0.34, focusTile)
-        elseif hadSearch then
-            task.delay(0.04, focusTile)
-        else
-            focusTile()
-        end
-    end
-
     --========================================================
     -- refresh / theme transitions
     --========================================================
@@ -8938,55 +8639,17 @@ local function createMenu(onUnloaded)
     local function updateTiles()
         for idx, entry in ipairs(tiles) do
             local def = entry.def
-            local target = tileTarget(entry)
+            local target = Tile.target(entry)
             local key = "tileVis_" .. idx
             local c = channels[key]
             if not c then
-                anim(key, target, 0, "outCubic", function(v) tileApply(entry, v) end)
+                anim(key, target, 0, "outCubic", function(v) Tile.apply(entry, v) end)
             elseif c.target ~= target then
-                anim(key, target, 0.26, "outCubic", function(v) tileApply(entry, v) end)
-                anim("tileFlash" .. idx, 1, 0.4, "outCubic", function(v)
-                    entry.flash = 0.55 * (1 - clamp01(v))
-                    tileVisual(entry)
-                end, 0, function()
-                    entry.flash = 0
-                    tileVisual(entry)
-                end, true)
+                anim(key, target, 0.22, "outQuart", function(v) Tile.apply(entry, v) end)
             end
             if not entry.palette then
-                local text = subTextFor(def)
-                local shown = entry.subTarget or entry.sub.Text
-                if shown ~= text then
-                    local skey = "tileSub_" .. idx
-                    -- settle any running crossfade on its incoming text before starting the next one
-                    if entry.subTarget ~= nil then
-                        entry.sub.Text = entry.sub2.Text
-                        entry.subFade = 0
-                        entry.sub2.TextTransparency = 1
-                        entry.subTarget = nil
-                    end
-                    if not state.motion then
-                        stopChannel(skey)
-                        entry.sub.Text = text
-                        entry.sub2.Text = text
-                        entry.subFade = 0
-                        entry.subTarget = nil
-                        tileVisual(entry)
-                    else
-                        entry.sub2.Text = text
-                        entry.subTarget = text
-                        anim(skey, 1, 0.18, "outQuart", function(v)
-                            entry.subFade = clamp01(v)
-                            tileVisual(entry)
-                        end, 0, function()
-                            entry.sub.Text = text
-                            entry.sub2.Text = text
-                            entry.subFade = 0
-                            entry.subTarget = nil
-                            tileVisual(entry)
-                        end, true)
-                    end
-                end
+                local text = Tile.subText(def)
+                if entry.sub.Text ~= text then entry.sub.Text = text end
             end
         end
     end
@@ -8996,66 +8659,45 @@ local function createMenu(onUnloaded)
         if countGrad then countGrad.Color = ColorSequence.new(theme.accent, theme.secondary) end
         if scroll then scroll.ScrollBarImageColor3 = theme.accent end
         if activeScroll then activeScroll.ScrollBarImageColor3 = theme.accent end
-        if panelContent then panelContent.ScrollBarImageColor3 = theme.accent end
-        if CFG.list then CFG.list.ScrollBarImageColor3 = theme.accent end
+        if P.scroll then P.scroll.ScrollBarImageColor3 = theme.accent end
+        if configsListFrame then configsListFrame.ScrollBarImageColor3 = theme.accent end
         if searchBox then
             searchBox.PlaceholderColor3 = theme.dim
             searchBox.TextColor3 = theme.ink
         end
         if searchCount then searchCount.TextColor3 = theme.dim end
-        if searchStroke then
-            local sf = clamp01(channels.searchFocus and channels.searchFocus.cur or 0)
-            searchStroke.Color = theme.line:Lerp(theme.accent, sf)
-            searchStroke.Transparency = 0.25 - 0.15 * sf
-        end
-        if searchClear then
-            local ch = clamp01(channels.searchClearHover and channels.searchClearHover.cur or 0)
-            searchClear.TextColor3 = theme.dim:Lerp(theme.ink, ch)
-        end
         if magStroke then magStroke.Color = theme.dim end
         if magHandle then magHandle.BackgroundColor3 = theme.dim end
         if emptyLabel then emptyLabel.TextColor3 = theme.dim end
-        if TOAST.label then TOAST.label.TextColor3 = theme.pale end
-        if TOAST.stroke then
-            if TOAST.pill then TOAST.pill.BackgroundColor3 = theme.raised end
-            TOAST.stroke.Color = theme.accent
-        end
+        if toastLabel then toastLabel.TextColor3 = theme.pale end
         if windowBgStroke then windowBgStroke.Color = theme.line end
-        for idx, entry in ipairs(tiles) do tileVisual(entry) end
+        for idx, entry in ipairs(tiles) do Tile.visual(entry) end
         for _, row in ipairs(activeRows) do styleActiveRow(row) end
         for i, cr in ipairs(categoryRows) do cr.bind() end
-        BG.apply()
-        if fx and fx.active ~= "None" then FX.colors(fx) end
-        if CFG.status then CFG.status.TextColor3 = theme[CFG.statusKey] or theme.dim end
+        BgFx.apply()
+        if fx and fx.active ~= "None" then ScreenFx.colors(fx) end
+        if configsStatus then configsStatus.TextColor3 = theme[configsStatusKey] or theme.dim end
+        P.applyTheme()
     end
 
     relayoutTiles = function()
         if not gridLayout then return end
-        local D = density()
+        local D = Tile.density()
         local gap = D.gap
         local scrollbarReserve = (scroll and scroll.ScrollBarThickness or 4)
-        local avail = math.max(80, (MAIN_W - PAD * 2) - scrollbarReserve - 8)
+        local avail = math.max(80, (MAIN_W - PAD * 2) - scrollbarReserve)
         local minW = D.minW or D.w
         local cols = math.max(1, math.floor((avail + gap) / (minW + gap)))
         local cellW = math.max(60, math.floor((avail - gap * (cols - 1)) / cols))
         gridLayout.HorizontalAlignment = Enum.HorizontalAlignment.Left
         gridLayout.CellSize = UDim2.fromOffset(cellW, D.h)
         gridLayout.CellPadding = UDim2.fromOffset(gap, gap)
-        gridCols, gridCellH, gridGap = cols, D.h, gap
-        -- keep border weight visually constant at any menu zoom, without crushing it to 0
-        local strokeW = math.clamp(1 / math.max(0.35, fitScale), 0.6, 2.2)
         for _, entry in ipairs(tiles) do
             entry.w = cellW
             entry.tile.Size = UDim2.fromOffset(cellW, D.h)
-            entry.st.Thickness = strokeW
-            entry.strokeW = strokeW
-            configureTileGeometry(entry, cellW, D.h)
-            tileVisual(entry)
+            Tile.geometry(entry, cellW, D.h)
+            Tile.visual(entry)
         end
-        for _, row in ipairs(activeRows) do
-            if row.stroke then row.stroke.Thickness = strokeW end
-        end
-        updateTileCanvas()
     end
 
     local function applyGeometry()
@@ -9070,7 +8712,8 @@ local function createMenu(onUnloaded)
         for _, obj in ipairs(opacityTargets) do
             if obj and obj.Parent then obj.BackgroundTransparency = tr end
         end
-        BG.apply()
+        BgFx.apply()
+        P.applyTheme()
     end
 
     refresh = function(instantTheme)
@@ -9097,12 +8740,9 @@ local function createMenu(onUnloaded)
                 end)
             end
         end
-        local panelBindsCopy = panelBinds
-        for _, f in ipairs(panelBindsCopy) do pcall(f) end
         updateTiles()
         rebuildActive(false)
         updateCategoryRows()
-        CAT.update(nil)
         applyGeometry()
         Aura.sync()
         BackSync.sync()
@@ -9118,11 +8758,6 @@ local function createMenu(onUnloaded)
         if window then
             fadeGroup(window, 1 - v)
             windowScale.Scale = fitScale * (0.95 + 0.05 * v)
-            if shadow then
-                shadow.Visible = v > 0.002
-                shadow.BackgroundTransparency = 1 - 0.5 * v
-            end
-            if shadowScale then shadowScale.Scale = windowScale.Scale end
             if v <= 0.002 and (channels.open.target or 0) == 0 then
                 window.Visible = false
             end
@@ -9139,7 +8774,6 @@ local function createMenu(onUnloaded)
             window.Visible = true
             anim("open", 1, 0.24, "outQuart", applyOpen)
         else
-            TIP.hide()
             closeSettingsNow()
             closeConfigsNow()
             if searchBox then pcall(function() searchBox:ReleaseFocus() end) end
@@ -9147,7 +8781,7 @@ local function createMenu(onUnloaded)
         end
     end
 
-    local function insideGui(gui, pos)
+    insideGui = function(gui, pos)
         if not gui then return false end
         local p, s = gui.AbsolutePosition, gui.AbsoluteSize
         return pos.X >= p.X and pos.X <= p.X + s.X and pos.Y >= p.Y and pos.Y <= p.Y + s.Y
@@ -9163,8 +8797,8 @@ local function createMenu(onUnloaded)
     end
 
     local function overInteractive(pos)
-        if panelFrame and panelFrame.Visible and insideGui(panelFrame, pos) then return true end
-        if CFG.frame and CFG.frame.Visible and insideGui(CFG.frame, pos) then return true end
+        if P.frame and P.frame.Visible and insideGui(P.frame, pos) then return true end
+        if configsFrame and configsFrame.Visible and insideGui(configsFrame, pos) then return true end
         for _, row in ipairs(activeRows) do
             if row.frame and row.frame.Parent and row.frame.Visible and insideGui(row.frame, pos) then return true end
         end
@@ -9199,6 +8833,8 @@ local function createMenu(onUnloaded)
                 drag.moved = true
             end
             place(drag.origin.X + delta.X, drag.origin.Y + delta.Y)
+        elseif P.drag and moveMatches(P.drag, input) then
+            P.updateDrag(input)
         elseif sliderDrag and moveMatches(sliderDrag, input) then
             sliderDrag.move(input.Position.X)
         elseif input.UserInputType == Enum.UserInputType.MouseWheel and mode == "open" and hoveredScroll then
@@ -9238,18 +8874,28 @@ local function createMenu(onUnloaded)
 
     local function releasePointer(input)
         if drag and endMatches(drag, input) then finishDrag() end
-        if sliderDrag and endMatches(sliderDrag, input) then finishSlider() end
+        if P.drag and endMatches(P.drag, input) then P.finishDrag() end
+        if sliderDrag and endMatches(sliderDrag, input) then P.finishSlider() end
     end
     trackConn(UserInputService.InputEnded:Connect(releasePointer))
     trackConn(UserInputService.WindowFocusReleased:Connect(function() releasePointer(nil) end))
     trackConn(UserInputService.InputBegan:Connect(function(input, consumed)
         if consumed then return end
+        if input.KeyCode == Enum.KeyCode.Escape then
+            if (P.frame and P.frame.Visible) or (configsFrame and configsFrame.Visible) then
+                pcall(function()
+                    local focused = UserInputService:GetFocusedTextBox()
+                    if focused then focused:ReleaseFocus() end
+                end)
+                if P.frame and P.frame.Visible then closeSettings() end
+                if configsFrame and configsFrame.Visible and closeConfigs then closeConfigs() end
+                return
+            end
+        end
         local okFocus, focused = pcall(function() return UserInputService:GetFocusedTextBox() end)
         if okFocus and focused then return end
         if input.KeyCode == Enum.KeyCode.RightControl then
             setMode(mode == "hidden" and "open" or "hidden")
-        elseif input.KeyCode == Enum.KeyCode.K then
-            setMode(mode == "open" and "hidden" or "open")
         end
     end))
     trackConn(viewport:GetPropertyChangedSignal("AbsoluteSize"):Connect(function() fit(false) end))
@@ -9259,14 +8905,14 @@ local function createMenu(onUnloaded)
         stepAnim(dt)
         stepScrolls(dt)
         layoutActive(dt)
-        BG.step(dt)
-        FX.step(dt)
-        if TOAST.timer > 0 then
-            TOAST.timer -= dt
-            if TOAST.timer <= 0 then
-                anim("toastIn", 0, 0.25, "outCubic", TOAST.apply, 0, function()
-                    if TOAST.pill then TOAST.pill.Visible = false end
-                    if TOAST.label then TOAST.label.Visible = false end
+        BgFx.step(dt)
+        ScreenFx.step(dt)
+        P.stepFx(dt)
+        if toastTimer > 0 then
+            toastTimer -= dt
+            if toastTimer <= 0 then
+                anim("toastIn", 0, 0.25, "outCubic", function(v) toastLabel.TextTransparency = 1 - v end, 0, function()
+                    if toastLabel then toastLabel.Visible = false end
                 end)
             end
         end
@@ -9306,6 +8952,11 @@ local function createMenu(onUnloaded)
             fx = nil
             window = nil
             viewport = nil
+            P.frame = nil
+            P.card, P.shadow, P.body, P.scroll, P.scrollState = nil, nil, nil, nil, nil
+            P.contentGroup, P.scroll = nil, nil
+            P.binds, P.sliderFx = {}, {}
+            for i = #P.btnRegistry, 1, -1 do P.btnRegistry[i] = nil end
             menuBuilt = false
             autosaveDirty = false
             Aura.stop()
@@ -9373,7 +9024,7 @@ local function createMenu(onUnloaded)
     tick = trackConn(RunService.RenderStepped:Connect(function(dt)
         if window then menuTick(dt) end
     end))
-    showToast(bootNotice or "BysterHub ready · right-click a card for options")
+    showToast(bootNotice or "Byster loaded · RightCtrl to toggle")
     local __ngb2 = rawget(_G, "__BysterNergBridge")
     if type(__ngb2) == "table" then
         __ngb2.refresh = refresh
@@ -9389,7 +9040,6 @@ local function createMenu(onUnloaded)
         state = state,
     }
 end
-
 
 -- ==============================================================
 -- NergPlus -> Byster menu bridge (no Obsidian window)
