@@ -6066,7 +6066,7 @@ local function buildMenu()
     pcall(protectGui, Bracket.ScreenAsset)
 
     local W = Bracket:Window({
-        Name = "BysterFX · SCP Visuals",
+        Name = "BysterFX · Evade",
         Color = Color3.fromRGB(255, 144, 179),
         Size = UDim2.new(0, 560, 0, 560),
         Position = UDim2.new(0.5, -280, 0.5, -280),
