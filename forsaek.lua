@@ -8245,7 +8245,7 @@ local function createMenu(onUnloaded)
 
     local function tileApply(entry, v)
         entry.v = v
-        Tile.visual(entry)
+        tileVisual(entry)
     end
 
     local function tileTarget(entry)
