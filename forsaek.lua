@@ -1,11 +1,3 @@
---[[
-    BysterHub Menu (extracted from scp_head_silent_aim.lua).
-    Menu layer: Window / sidebar / tabs / feature cards / search / active list /
-    settings panel / configs. Includes the SCP: Roleplay client-side anticheat
-    guard (__namecall filter, hidden GUI parent) and a live animated Particle
-    Aura (state.auraEnabled). Other feature actions remain UI state only.
-    Run as a LocalScript or via executor loadstring.
-]]--
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
