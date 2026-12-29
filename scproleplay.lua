@@ -2,6 +2,8 @@
 --!nocheck
 --!nolint
 local VERSION = "2.7.4"
+-- Manual-start edition: all feature masters are OFF on every launch.
+-- Saved configs/outfits remain available, but are applied only by user action.
 
 --==============================================================
 -- executor API + safe file API fallbacks (used by the embedded menu)
@@ -358,7 +360,7 @@ local ACID_OUTDOOR = Color3.fromRGB(160, 205, 70)
 
 local Config = {
     circle = {
-        on = true, variant = 9, platform = 3, position = 1,
+        on = false, variant = 9, platform = 3, position = 1,
         outline = 1, motif = 1, density = 1,
         rainbow = false, customColor = false, color = DEFAULT_CHAMS_COLOR,
         glow = true, radius = 3, speed = 1.2, symbols = true,
@@ -366,21 +368,21 @@ local Config = {
         smoke = false, smokeRate = 20, smokeLife = 1.4, smokeSize = 2.0,
         smokeRise = 2.0, smokeOpacity = 0.55,
     },
-    hit = { on = true, index = 1, volume = 3.0, range = 350, requireFire = true },
+    hit = { on = false, index = 1, volume = 3.0, range = 350, requireFire = true },
     tracer = {
-        on = true, colorIndex = 1, customColor = Color3.fromRGB(125, 240, 255), useCustom = false,
+        on = false, colorIndex = 1, customColor = Color3.fromRGB(125, 240, 255), useCustom = false,
         life = 0.65, thickness = 3.2,
     },
     chams = {
-        on = true, color = DEFAULT_CHAMS_COLOR, outline = 1.0, fill = 0.12,
+        on = false, color = DEFAULT_CHAMS_COLOR, outline = 1.0, fill = 0.12,
         alwaysOnTop = true, rainbow = false,
     },
     hat = {
-        on = true, color = DEFAULT_HAT_COLOR, rainbow = false, glow = true, stripes = true,
+        on = false, color = DEFAULT_HAT_COLOR, rainbow = false, glow = true, stripes = true,
         transparency = 0.22, size = 1.0, height = 0.55, spin = 0.7, bands = 96,
     },
     camera = {
-        fovOn = true, fov = 90,
+        fovOn = false, fov = 90,
         spinbot = false, spinbotSpeed = 1800,
     },
     cameraStretch = {on = false, factor = nil},
@@ -391,7 +393,7 @@ local Config = {
         opacity = 0.95, glow = 0.65, thickness = 6,
     },
     world = {
-        on = true,
+        on = false,
         brightness = -0.025, contrast = 0.12, saturation = -0.18,
         bloom = true, bloomIntensity = 0.45, bloomSpread = 22, bloomThreshold = 1.05,
         softness = 0.35,
@@ -403,11 +405,11 @@ local Config = {
         fogStart = 40, fogEnd = 500,
     },
     aura = {
-        on = true, rainbow = false, color = Color3.fromRGB(255, 180, 215),
+        on = false, rainbow = false, color = Color3.fromRGB(255, 180, 215),
         rate = 8, life = 1.1, size = 0.5, speed = 1.0, height = 0.4,
     },
     playerSmoke = {
-        on = true, style = 1, range = 450, rate = 12, life = 2.4, size = 3.2,
+        on = false, style = 1, range = 450, rate = 12, life = 2.4, size = 3.2,
         rise = 3.2, spread = 20, opacity = 0.55, height = 0.4,
         color = Color3.fromRGB(255, 205, 235), rainbow = false,
     },
@@ -418,7 +420,7 @@ local Config = {
         rootChance = 100, maxDistance = 900, targetSCPs = false, autoReload = false,
     },
     movement = {
-        speedOn = false, speed = 44, noclip = false, antiAfk = true, spoof = true,
+        speedOn = false, speed = 44, noclip = false, antiAfk = false, spoof = false,
         speedHack = false, speedMult = 15, antiSlowdown = false,
         fly = false, flySpeed = 35,
         fling = false, flingV2 = false, flingPower = 300, flingRadius = 7,
@@ -449,12 +451,12 @@ local Config = {
         auraTextureId = "", auraTextureUrl = "",
     },
     hud = {
-        enabled = true, arrayList = false, keybinds = false,
+        enabled = false, arrayList = false, keybinds = false,
         killFeed = false, targetHUD = false, keystrokes = false,
         animate = true, theme = "BysterHub",
     },
     watermark = {
-        on = true, opacity = 1, glow = true, speed = 1.6,
+        on = false, opacity = 1, glow = true, speed = 1.6,
         accent = Color3.fromRGB(156, 86, 255), secondary = Color3.fromRGB(214, 178, 255),
         px = 0, py = 12,
     },
@@ -5914,17 +5916,9 @@ function Library:CreateWindow(opts)
 	end
 
 	function Window:LoadAutoload()
-		if not FsReady() then
-			return
-		end
-		pcall(function()
-			if isfile(AutoFile) then
-				local data = ReadConfig(CleanName(readfile(AutoFile)))
-				if data then
-					Restore(data)
-				end
-			end
-		end)
+		-- Never apply persisted switches at startup. The Load config button
+		-- still uses ReadConfig/Restore directly for an explicit manual load.
+		return false, "Autoload disabled; use Load config manually."
 	end
 
 	function Window:AddConfigManager(page)
@@ -6004,15 +5998,7 @@ function Library:CreateWindow(opts)
 			end)
 			RefreshList()
 		end })
-		right:AddButton({ Name = "Set as autoload", Callback = function()
-			local n = Selected()
-			if n and FsReady() then
-				pcall(function()
-					EnsureDirs()
-					writefile(AutoFile, n)
-				end)
-			end
-		end })
+		right:AddLabel({ Name = "Autoload disabled - load configs manually" })
 		right:AddButton({ Name = "Unload menu", Callback = function()
 			Library:Unload()
 		end })
@@ -7696,7 +7682,7 @@ end
 --==============================================================
 -- state / config
 --==============================================================
-local enabled = true
+local enabled = false
 local stopped = false
 local renderConn = nil
 local marker, fovRing = nil, nil
@@ -7738,8 +7724,8 @@ local config = {
     speedOn = false,         -- real ON/OFF toggle; OFF at load touches nothing
     speed = 44,
     noclip = false,
-    antiAfk = true,
-    spoof = true,           -- humanoid WalkSpeed spoof for game scripts
+    antiAfk = false,
+    spoof = false,          -- enabled only from the menu
     -- Feature ports (activated from state in applyState)
     speedHack = false,
     speedMult = 15,
@@ -7782,7 +7768,7 @@ local UI_DEFAULTS = {
     chams = false, chamsWalls = true,
     fullbright = false, noFog = false, camFov = 70,
     -- player
-    speedOn = false, speed = 44, noclip = false, antiAfk = true, spoof = true,
+    speedOn = false, speed = 44, noclip = false, antiAfk = false, spoof = false,
     -- combat
     speedHack = false, speedMult = 15, antiSlowdown = false,
     fly = false, flySpeed = 35,
@@ -7802,7 +7788,7 @@ local UI_DEFAULTS = {
     c4Effect = "None", c4OnDeath = false,
     auraEnabled = false, auraParticle = "angel", auraColor = "White",
     -- BysterHub HUD overlay
-    hudEnabled = true, hudWatermark = false, hudArrayList = false, hudKeybinds = false,
+    hudEnabled = false, hudWatermark = false, hudArrayList = false, hudKeybinds = false,
     hudKillFeed = false, hudTargetHUD = false, hudKeystrokes = false,
     hudAnimate = true, hudTheme = "BysterHub",
     opacity = 0.9, bgBrightness = 1.35, bgSaturation = 1, radius = 24, glow = 0.6,
@@ -24183,6 +24169,10 @@ local Quests = (function()
                 end
             end
         end)
+        -- Restore progress/completion, never persisted run switches.
+        for _, key in ipairs(QUEST_ORDER) do
+            state[DEFS[key].enabled] = false
+        end
     end
 
     local function saveState(force)
@@ -24702,6 +24692,7 @@ local Quests = (function()
         renderMenu()
         saveState(true)
         tickReports()
+        if v == true then api.start() end
     end
 
     function api.isBossEnabled() loadState(); return state.bossEnabled == true end
@@ -24771,6 +24762,11 @@ local Quests = (function()
 
     function api.start()
         loadState()
+        if not (state.bossEnabled or state.coinsEnabled or state.ciEnabled or state.mtfEnabled
+            or state.managerEnabled or state.classdEnabled or state.internalEnabled) then
+            renderMenu()
+            return
+        end
         mergeFromBridge()
         if state.bossEnabled or state.coinsEnabled or state.ciEnabled or state.mtfEnabled
             or state.managerEnabled or state.classdEnabled or state.internalEnabled then
@@ -28497,7 +28493,7 @@ local function loadSaved()
     end)
 end
 
-local startupSaved = readSaved()
+local startupSaved = nil -- Saved outfits are applied only by the Load saved action.
 local pendingWear = false
 if startupSaved then
     mergeNames(startupSaved.names)
@@ -33992,7 +33988,7 @@ local function buildMenu()
         end
     end)
 
-    pcall(function() W:LoadAutoload() end)
+    -- No startup config restore: all features wait for a manual toggle/load.
 
     if infoFeatureSub then
         pcall(function()
