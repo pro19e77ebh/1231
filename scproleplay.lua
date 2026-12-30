@@ -2,8 +2,6 @@
 --!nocheck
 --!nolint
 local VERSION = "2.7.4"
--- Manual-start edition: all feature masters are OFF on every launch.
--- Saved configs/outfits remain available, but are applied only by user action.
 
 --==============================================================
 -- executor API + safe file API fallbacks (used by the embedded menu)
@@ -87,7 +85,6 @@ local LP = Players.LocalPlayer
 
 local sin, cos, pi = math.sin, math.cos, math.pi
 local clock = os.clock
-local teamKillHook = nil -- shared by HUD kill watchers and the Quests module
 local function log(msg) pcall(print, "[BysterFX] " .. tostring(msg)) end
 local function clamp(v, a, b)
     if v < a then return a end
@@ -414,6 +411,7 @@ local Config = {
         color = Color3.fromRGB(255, 205, 235), rainbow = false,
     },
     aim = {
+        targetTeams = {},
         silent = false, fovPx = 200, showFov = false, wallCheck = true, teamCheck = true,
         includeNPCs = false, raySpoof = true, indicator = true,
         targetPart = "Auto", hitChance = 100, headChance = 100, torsoChance = 100,
@@ -426,17 +424,21 @@ local Config = {
         fling = false, flingV2 = false, flingPower = 300, flingRadius = 7,
     },
     esp = {
+        espTeams = {},
         esp = false, boxes = true, tracers = true, team = true, flower = true,
         espTeamCheck = false, espMaxDistance = 900, espSpin = 90,
         chams = false, chamsWalls = true,
     },
-    worldExtra = { fullbright = false, noFog = false, camFovOn = false, camFov = 70 },
+    worldExtra = { fullbright = false, noFog = false, camFovOn = false, camFov = 70,
+        fpsBoost = 0, sector3Textures = false },
     scpEsp = { on = false, names = true },
     weapon = {
         on = false, skinName = "Obsidian", material = "Default",
         tintOn = false, tint = "White", rainbow = false, rainbowSpeed = 1,
     },
     extras = {
+        autoBuyItems = {"M9"}, autoBuyArmor = false, autoBuyDistance = true,
+        armorTextureOn = false, armorTextureId = "", armorColorOn = false, armorColor = "Pink",
         antiNameTag = false, fallReducer = false,
         autoBuy = false, autoBuyItem = "M9", autoHatch = false,
         interactHack = false, interactPrompt = false,
@@ -459,15 +461,6 @@ local Config = {
         on = false, opacity = 1, glow = true, speed = 1.6,
         accent = Color3.fromRGB(156, 86, 255), secondary = Color3.fromRGB(214, 178, 255),
         px = 0, py = 12,
-    },
-    quests = {
-        bossEnabled = false,
-        coinsEnabled = false,
-        ciEnabled = false,
-        mtfEnabled = false,
-        managerEnabled = false,
-        classdEnabled = false,
-        internalEnabled = false,
     },
 }
 
@@ -1821,8 +1814,20 @@ local function tracerColor()
     return entry.color
 end
 
+-- Local model-to-tracer bridge. Never used to construct a network shot.
+local function customVisualShotOrigin(character, tool, now)
+    local shot = GENV.MikuVisualShot
+    if type(shot) ~= 'table' or shot.character ~= character or shot.tool ~= tool
+        or typeof(shot.position) ~= 'Vector3' or type(shot.updatedAt) ~= 'number'
+        or now < shot.updatedAt or now - shot.updatedAt > 0.25 then return nil end
+    return shot.position
+end
+
 local function addTracer(fromPos, toPos, color)
     if not Config.tracer.on then return end
+    local character = LP and LP.Character
+    local tool = character and character:FindFirstChildOfClass('Tool')
+    fromPos = customVisualShotOrigin(character, tool, clock()) or fromPos
     tracerCursor = (tracerCursor % TRACER_POOL) + 1
     local s = tracerSlots[tracerCursor]
     if not s then s = {}; tracerSlots[tracerCursor] = s end
@@ -2489,8 +2494,12 @@ local function installHook()
                 -- Silent aim: hand the game's own gun code a ray toward the
                 -- target part. Camera CFrame is never changed.
                 local spoofRay = GENV.SCP_AIM_RAY
-                if spoofRay ~= nil and self == GENV.SCP_AIM_CAM then
-                    return Ray.new(spoofRay.origin, spoofRay.dir)
+                if spoofRay ~= nil and self == GENV.SCP_AIM_CAM and spoofRay.valid and spoofRay.clear
+                    and spoofRay.live ~= false and clock() <= (spoofRay.expiresAt or -1) then
+                    local _, _, depth = ...
+                    local origin = spoofRay.origin
+                    if type(depth) == "number" and depth == depth and math.abs(depth) < math.huge then origin += spoofRay.dir * depth end
+                    return Ray.new(origin, spoofRay.dir)
                 end
             elseif method == "FireServer" then
                 local a, b, c = ...
@@ -2515,12 +2524,8 @@ local function installHook()
                             local args = table.pack(...)
                             args[payloadIndex] = newPayload
                             if newPart ~= nil then
-                                if argCount >= 3 then
+                                if argCount >= 3 and (hitPart == nil or typeof(hitPart) == "Instance") then
                                     args[3] = newPart
-                                    hitPart = newPart
-                                elseif argCount == 2 then
-                                    args[3] = newPart
-                                    argCount = 3
                                     hitPart = newPart
                                 end
                             end
@@ -2860,11 +2865,13 @@ end
 
 local function restoreLightingOriginals()
     if not origAmbientSaved then return end
-    if origAmbient then pcall(function() Lighting.Ambient = origAmbient end) end
-    if origOutdoor then pcall(function() Lighting.OutdoorAmbient = origOutdoor end) end
-    if origFogColor then pcall(function() Lighting.FogColor = origFogColor end) end
-    if origFogStart then pcall(function() Lighting.FogStart = origFogStart end) end
-    if origFogEnd then pcall(function() Lighting.FogEnd = origFogEnd end) end
+    if _worldCache.ambientApplied and origAmbient then pcall(function() Lighting.Ambient = origAmbient end) end
+    if _worldCache.outdoorApplied and origOutdoor then pcall(function() Lighting.OutdoorAmbient = origOutdoor end) end
+    if _worldCache.fogApplied then
+        if origFogColor then pcall(function() Lighting.FogColor = origFogColor end) end
+        if origFogStart then pcall(function() Lighting.FogStart = origFogStart end) end
+        if origFogEnd then pcall(function() Lighting.FogEnd = origFogEnd end) end
+    end
     origAmbient, origOutdoor, origFogColor, origFogStart, origFogEnd = nil, nil, nil, nil, nil
     origAmbientSaved = false
 end
@@ -3030,6 +3037,7 @@ local function dropWorldFx(which)
     local fx = worldFx
     if which == "bloom" then fx = worldBloom elseif which == "blur" then fx = worldBlur end
     if not fx then return end
+    _worldCache[fx] = nil
     clearGuards(fx)
     pcall(function() fx:Destroy() end)
     if which == "cc" then worldFx = nil
@@ -3097,7 +3105,6 @@ end
 
 local function installLightingGuards()
     if worldGuardsOn then return end
-    worldGuardsOn = true
     saveLightingOriginals()
     guardProp(Lighting, "Ambient", function()
         if Config.world.on and Config.world.ambientOn then
@@ -3130,14 +3137,13 @@ local function installLightingGuards()
     end, function()
         if Config.world.on and Config.world.fogOn then return origFogEnd end
     end)
+    worldGuardsOn = true
 end
 
 local function destroyWorldFx()
     if not worldGuardsOn and not worldFx and not worldBloom and not worldBlur and not origAmbientSaved then return end
-    if worldGuardsOn then
-        clearGuards(Lighting)
-        worldGuardsOn = false
-    end
+    clearGuards(Lighting)
+    worldGuardsOn = false
     dropWorldFx("cc")
     dropWorldFx("bloom")
     dropWorldFx("blur")
@@ -3150,92 +3156,125 @@ local function destroyWorld()
     disableNebula()
 end
 
+local function worldStep(component, update)
+    local ok, err = pcall(update)
+    if not ok then
+        diag.worldFxErrors = (diag.worldFxErrors or 0) + 1
+        diag.worldFxError = component .. ": " .. tostring(err):sub(1, 180)
+    end
+    return ok
+end
+
+local function attachWorldFx(fx)
+    -- Reattach a live instance instead of dropping its tint on temporary removal.
+    local ok = pcall(function() fx.Parent = Lighting end)
+    if not ok then error("World FX instance is no longer writable") end
+end
+
 local function renderWorld(now)
     local w = Config.world
     if not w.on then
         destroyWorldFx()
-        if not pcall(renderNebula, w, now) then disableNebula() end
+        worldStep("nebula", function() renderNebula(w, now) end)
         return
     end
-    local ok = pcall(function()
-        installLightingGuards()
+    worldStep("lighting guards", installLightingGuards)
+    worldStep("color", function()
         local bright = clamp(w.brightness or 0, -1, 1)
         local contrast = clamp(w.contrast or 0, -1, 1)
         local sat = clamp(w.saturation or 0, -1, 1)
         local tint = lerpColor(Color3.new(1, 1, 1), w.color or ACID_TINT,
             clamp(w.tintStrength or 0, 0, 1))
 
-        if not worldFx or not worldFx.Parent then
+        if worldFx and not pcall(function() worldFx.Parent = worldFx.Parent end) then
             dropWorldFx("cc")
+        end
+        if not worldFx then
             local fx = Instance.new("ColorCorrectionEffect")
             fx.Name = rnd(14)
             worldFx = fx
-            pcall(function() fx.Parent = Lighting end)
-            guardColorFx(fx)
         end
+        if not _worldCache[worldFx] then guardColorFx(worldFx); _worldCache[worldFx] = true end
         syncProp(worldFx, "Brightness", bright)
         syncProp(worldFx, "Contrast", contrast)
         syncProp(worldFx, "Saturation", sat)
         syncProp(worldFx, "TintColor", tint)
         syncProp(worldFx, "Enabled", true)
+        attachWorldFx(worldFx)
+    end)
 
+    worldStep("bloom", function()
         if w.bloom ~= false then
-            if not worldBloom or not worldBloom.Parent then
+            if worldBloom and not pcall(function() worldBloom.Parent = worldBloom.Parent end) then
                 dropWorldFx("bloom")
+            end
+            if not worldBloom then
                 local b = Instance.new("BloomEffect")
                 b.Name = rnd(14)
                 worldBloom = b
-                pcall(function() b.Parent = Lighting end)
-                guardBloomFx(b)
             end
+            if not _worldCache[worldBloom] then guardBloomFx(worldBloom); _worldCache[worldBloom] = true end
             syncProp(worldBloom, "Intensity", clamp(w.bloomIntensity or 0.45, 0, 1))
             syncProp(worldBloom, "Size", clamp(w.bloomSpread or 22, 0, 100))
             syncProp(worldBloom, "Threshold", clamp(w.bloomThreshold or 1.05, 0, 2))
             syncProp(worldBloom, "Enabled", true)
+            attachWorldFx(worldBloom)
         else
             dropWorldFx("bloom")
         end
+    end)
 
+    worldStep("blur", function()
         local blurSize = clamp(w.softness or 0, 0, 1) * 6
         if blurSize > 0.05 then
-            if not worldBlur or not worldBlur.Parent then
+            if worldBlur and not pcall(function() worldBlur.Parent = worldBlur.Parent end) then
                 dropWorldFx("blur")
+            end
+            if not worldBlur then
                 local bl = Instance.new("BlurEffect")
                 bl.Name = rnd(14)
                 worldBlur = bl
-                pcall(function() bl.Parent = Lighting end)
-                guardBlurFx(bl)
             end
+            if not _worldCache[worldBlur] then guardBlurFx(worldBlur); _worldCache[worldBlur] = true end
             syncProp(worldBlur, "Size", blurSize)
             syncProp(worldBlur, "Enabled", true)
+            attachWorldFx(worldBlur)
         else
             dropWorldFx("blur")
         end
+    end)
 
+    worldStep("lighting", function()
         local amb = w.ambient or ACID_AMBIENT
         if w.ambientOn then
+            _worldCache.ambientApplied = true
             syncProp(Lighting, "Ambient", amb)
-        elseif origAmbient then
+        elseif _worldCache.ambientApplied and origAmbient then
             syncProp(Lighting, "Ambient", origAmbient)
+            _worldCache.ambientApplied = nil
         end
         local out = w.outdoor or ACID_OUTDOOR
         if w.outdoorOn then
+            _worldCache.outdoorApplied = true
             syncProp(Lighting, "OutdoorAmbient", out)
-        elseif origOutdoor then
+        elseif _worldCache.outdoorApplied and origOutdoor then
             syncProp(Lighting, "OutdoorAmbient", origOutdoor)
+            _worldCache.outdoorApplied = nil
         end
         if w.fogOn then
+            _worldCache.fogApplied = true
             syncProp(Lighting, "FogColor", w.fogColor or Color3.fromRGB(160, 205, 100))
             syncProp(Lighting, "FogStart", fogCfgStart())
             syncProp(Lighting, "FogEnd", fogCfgEnd())
-        else
+        elseif _worldCache.fogApplied then
             if origFogColor then syncProp(Lighting, "FogColor", origFogColor) end
             if origFogStart then syncProp(Lighting, "FogStart", origFogStart) end
             if origFogEnd then syncProp(Lighting, "FogEnd", origFogEnd) end
+            _worldCache.fogApplied = nil
         end
-        renderNebula(w, now)
     end)
-    if not ok then destroyWorld() end
+    -- A transient sky/bloom failure must not tear down healthy color correction.
+    worldStep("nebula", function() renderNebula(w, now) end)
 end
 
 --==============================================================
@@ -3344,6 +3383,34 @@ end)()
 --==============================================================
 -- Bracket V3.2 menu (embedded library) + controls
 --==============================================================
+local espProjection = (function()
+    local api = {Priority = Enum.RenderPriority.Last.Value + 2}
+    local function finite(value) return value == value and math.abs(value) < math.huge end
+    function api.bounds(camera, top, bottom, ratio, minWidth, minHeight)
+        local viewport = camera.ViewportSize
+        if viewport.X <= 1 or viewport.Y <= 1 then return nil end
+        local a = camera:WorldToViewportPoint(top)
+        local b = camera:WorldToViewportPoint(bottom)
+        if a.Z <= 0.01 or b.Z <= 0.01 then return nil end
+        local cf = camera.CFrame
+        -- Unit axes remove only the matrix basis scale, not its final projection.
+        local center = cf.Position + cf.LookVector.Unit * 64
+        local p = camera:WorldToViewportPoint(center)
+        local x = camera:WorldToViewportPoint(center + cf.RightVector.Unit * 4)
+        local y = camera:WorldToViewportPoint(center + cf.UpVector.Unit * 4)
+        local horizontal = Vector2.new(x.X - p.X, x.Y - p.Y).Magnitude
+        local vertical = Vector2.new(y.X - p.X, y.Y - p.Y).Magnitude
+        if not finite(horizontal) or not finite(vertical) or vertical < 0.001 then return nil end
+        local height = math.max(minHeight or 0, math.abs(b.Y - a.Y))
+        local width = math.max(minWidth or 0, height * ratio * horizontal / vertical)
+        local left, upper = (a.X + b.X) / 2 - width / 2, math.min(a.Y, b.Y)
+        if not finite(left) or not finite(upper) or not finite(width) or not finite(height) then return nil end
+        if left + width < 0 or left > viewport.X or upper + height < 0 or upper > viewport.Y then return nil end
+        return left, upper, width, height, a
+    end
+    return api
+end)()
+
 local cameraStretch = (function()
     local SLOT, BEFORE, AFTER = "SCP43", "SCP43_CleanBeforeInput", "SCP43_Draw"
     local api = {Strength = 1, TargetAspect = 4 / 3}
@@ -3568,10 +3635,10 @@ local cameraStretch = (function()
         return true
     end
 
-    function api.attach(holder, new)
+    function api.attach(holder, new, theme)
         local conns, dragging, touch = {}, false, nil
-        local dark, row = Color3.fromRGB(15, 16, 20), Color3.fromRGB(32, 35, 44)
-        local ink, accent = Color3.fromRGB(224, 229, 244), Color3.fromRGB(138, 177, 255)
+        local dark, row = theme and theme.dark or Color3.fromRGB(15, 16, 20), theme and theme.row or Color3.fromRGB(32, 35, 44)
+        local ink, accent = theme and theme.ink or Color3.fromRGB(224, 229, 244), theme and theme.accent or Color3.fromRGB(138, 177, 255)
         local card = new("Frame", {
             Name = "CameraStretch", Position = UDim2.fromOffset(6, 210), Size = UDim2.fromOffset(488, 64),
             BackgroundColor3 = dark, BorderSizePixel = 0,
@@ -4073,7 +4140,7 @@ function Item:Set(v, silent)
 				sel[#sel + 1] = i
 			end
 		end
-		if #sel > 0 then
+		if #sel > 0 or self.multi then
 			table.sort(sel)
 			self.sel = self.multi and sel or { sel[1] }
 		end
@@ -4122,6 +4189,7 @@ local function CreateEsp()
 	local Cfg = {
 		Enabled = false,
 		TeamCheck = false,
+		TargetTeams = {},
 		MaxDistance = 1600,
 		Box = true,
 		BoxFill = true,
@@ -4317,6 +4385,14 @@ local function CreateEsp()
 
 	local Objects = {}
 
+	function Module.TeamAllows(player)
+		local selected = Cfg.TargetTeams
+		if type(selected) ~= "table" or next(selected) == nil then return true end
+		local character = player.Character
+		local name = player.Team and player.Team.Name or (character and character:GetAttribute("Team")) or "Neutral"
+		return table.find(selected, tostring(name)) ~= nil
+	end
+
 	local function createEsp(player)
 		if Objects[player] then
 			return
@@ -4355,6 +4431,7 @@ local function CreateEsp()
 		if not Cfg.Enabled then
 			return Module.Hide(obj)
 		end
+		if not Module.TeamAllows(player) then return Module.Hide(obj) end
 		if Cfg.TeamCheck and player.Team ~= nil and player.Team == LocalPlayer.Team then
 			return Module.Hide(obj)
 		end
@@ -4368,15 +4445,12 @@ local function CreateEsp()
 		if distance > Cfg.MaxDistance then
 			return Module.Hide(obj)
 		end
-		local topPos, topVisible = Camera:WorldToViewportPoint(rootPosition + TopOffset)
-		if not topVisible or topPos.Z <= 0 then
-			return Module.Hide(obj)
-		end
-		local bottomPos = Camera:WorldToViewportPoint(rootPosition - BottomOffset)
-		local height = math.abs(bottomPos.Y - topPos.Y)
-		local cx = topPos.X
-		local w, h = math.floor(height * 0.56), math.floor(height)
-		local left, top = math.floor(cx - w / 2), math.floor(topPos.Y)
+		local left, top, width, height = espProjection.bounds(Camera,
+			rootPosition + TopOffset, rootPosition - BottomOffset, 0.56, 1, 1)
+		if not left then return Module.Hide(obj) end
+		local cx = left + width / 2
+		local w, h = math.floor(width), math.floor(height)
+		left, top = math.floor(left), math.floor(top)
 
 		obj.Frame = obj.Frame + 1
 		if obj.Frame % 8 == 0 and obj.Character then
@@ -4421,7 +4495,7 @@ local function CreateEsp()
 	end)
 	local removing = Players.PlayerRemoving:Connect(removeEsp)
 
-	RunService:BindToRenderStep(BindName, Enum.RenderPriority.Camera.Value + 1, function()
+	RunService:BindToRenderStep(BindName, espProjection.Priority, function()
 		Camera = workspace.CurrentCamera
 		if not Camera then
 			return
@@ -4777,9 +4851,7 @@ function Library:CreateWindow(opts)
 						local sel = table.clone(it.sel)
 						local j = table.find(sel, i)
 						if j then
-							if #sel > 1 then
-								table.remove(sel, j)
-							end
+							table.remove(sel, j)
 						else
 							table.insert(sel, i)
 						end
@@ -5718,6 +5790,31 @@ function Library:CreateWindow(opts)
 		bindColor(bind(extras:AddToggle({ Name = "Distance", Default = true, Color = "#c8c8c8", Flag = "Esp.Distance" }), "Distance"), "InfoColor")
 		bindColor(bind(extras:AddToggle({ Name = "Tracer", Default = true, Color = "#ffffff", Flag = "Esp.Tracer" }), "Tracer"), "TracerColor")
 		bind(extras:AddToggle({ Name = "Team check", Flag = "Esp.TeamCheck" }), "TeamCheck")
+		do
+			local function teamNames()
+				local names, seen = {}, {}
+				local function add(name)
+					name = tostring(name)
+					if not seen[name] then seen[name] = true; names[#names + 1] = name end
+				end
+				for _, team in ipairs(game:GetService("Teams"):GetTeams()) do add(team.Name) end
+				for _, player in ipairs(Players:GetPlayers()) do
+					local ch = player.Character
+					add(player.Team and player.Team.Name or (ch and ch:GetAttribute("Team")) or "Neutral")
+				end
+				for _, name in ipairs(Cfg.TargetTeams) do add(name) end
+				table.sort(names)
+				return names
+			end
+			local picker = bind(extras:AddDropdown({Name = "Selected teams (multiple)", Flag = "Esp.TargetTeams",
+				Multi = true, Options = teamNames(), Default = {}}), "TargetTeams", table.clone)
+			extras:AddButton({Name = "Refresh team list", Callback = function()
+				local selected = table.clone(Cfg.TargetTeams)
+				picker:SetOptions(teamNames()); picker:Set(selected, true)
+			end})
+			extras:AddLabel({Name = "Empty list = all teams."})
+			extras:AddLabel({Name = "Team check still applies."})
+		end
 		bind(extras:AddSlider({ Name = "Fill opacity", Default = 55, Min = 0, Max = 100, Suffix = "%", Flag = "Esp.FillOpacity" }), "FillTransparency", function(v)
 			return 1 - v / 100
 		end)
@@ -5916,9 +6013,17 @@ function Library:CreateWindow(opts)
 	end
 
 	function Window:LoadAutoload()
-		-- Never apply persisted switches at startup. The Load config button
-		-- still uses ReadConfig/Restore directly for an explicit manual load.
-		return false, "Autoload disabled; use Load config manually."
+		if not FsReady() then
+			return
+		end
+		pcall(function()
+			if isfile(AutoFile) then
+				local data = ReadConfig(CleanName(readfile(AutoFile)))
+				if data then
+					Restore(data)
+				end
+			end
+		end)
 	end
 
 	function Window:AddConfigManager(page)
@@ -5998,7 +6103,15 @@ function Library:CreateWindow(opts)
 			end)
 			RefreshList()
 		end })
-		right:AddLabel({ Name = "Autoload disabled - load configs manually" })
+		right:AddButton({ Name = "Set as autoload", Callback = function()
+			local n = Selected()
+			if n and FsReady() then
+				pcall(function()
+					EnsureDirs()
+					writefile(AutoFile, n)
+				end)
+			end
+		end })
 		right:AddButton({ Name = "Unload menu", Callback = function()
 			Library:Unload()
 		end })
@@ -6222,7 +6335,7 @@ return Library
             if type(value) == "table" then
                 local names = {}
                 for _, v in ipairs(value) do names[#names + 1] = tostring(v) end
-                if #names > 0 then it:Set(it.multi and names or names[1]) end
+                if #names > 0 or it.multi then it:Set(it.multi and names or names[1]) end
             elseif type(value) == "string" then
                 it:Set(value)
             end
@@ -6233,6 +6346,11 @@ return Library
     end
 
     local function restoreLibrary(lib, data)
+        if data.ex_autobuyitems == nil and data.ex_autobuyitem ~= nil then
+            data = table.clone(data)
+            local old = type(data.ex_autobuyitem) == "table" and data.ex_autobuyitem[1] or data.ex_autobuyitem
+            data.ex_autobuyitems = old == "All" and {"Knife", "M9", "BR-762", "Pistol", "Kv-45", "Spas - 12"} or {tostring(old)}
+        end
         for flag, value in pairs(data) do
             local it = lib.Items[flag]
             if it then
@@ -6502,6 +6620,38 @@ return Library
 
         function sec:Dropdown(o)
             o = type(o) == "table" and o or {}
+            if o.Multi == true then
+                local names, initial = {}, {}
+                for _, entry in ipairs(o.List or {}) do
+                    names[#names + 1] = tostring(entry.Name)
+                    if entry.Value == true then initial[#initial + 1] = tostring(entry.Name) end
+                end
+                local wrapper = { Name = o.Name, Flag = o.Flag, Kind = "Dropdown", List = o.List or {}, Value = initial }
+                local function sync(values)
+                    wrapper.Value = table.clone(values)
+                    for _, entry in ipairs(wrapper.List) do entry.Value = table.find(values, tostring(entry.Name)) ~= nil end
+                end
+                local item = FlixSec:AddDropdown({
+                    Name = tostring(o.Name or "Dropdown"), Flag = o.Flag, Multi = true,
+                    Options = names, Default = initial,
+                    Callback = function(values)
+                        sync(values)
+                        if o.Callback then o.Callback(table.clone(values)) end
+                    end,
+                })
+                wrapper.Item = item
+                function wrapper:SetValue(values) item:Set(type(values) == "table" and values or {}, true); sync(item:Get()) end
+                function wrapper:SetOptions(options)
+                    names = table.clone(options)
+                    item:SetOptions(names)
+                    item:Set(wrapper.Value, true)
+                    sync(item:Get())
+                end
+                function wrapper:SetVisible(v) item:SetVisible(v == true) end
+                function wrapper:Refresh() item:Refresh() end
+                W.Elements[#W.Elements + 1] = wrapper
+                return wrapper
+            end
             local list = type(o.List) == "table" and o.List or {}
             local names, defaultName = {}, nil
             for i, entry in ipairs(list) do
@@ -7578,6 +7728,7 @@ end
 -- Executor globals can live outside _G/getgenv on some clients.
 local DIRECT_API = {
     hookmetamethod = function() return hookmetamethod end,
+    firesignal = function() return firesignal end,
     getnamecallmethod = function() return getnamecallmethod end,
     checkcaller = function() return checkcaller end,
     newcclosure = function() return newcclosure end,
@@ -7725,7 +7876,7 @@ local config = {
     speed = 44,
     noclip = false,
     antiAfk = false,
-    spoof = false,          -- enabled only from the menu
+    spoof = false,          -- opt-in humanoid WalkSpeed spoof for game scripts
     -- Feature ports (activated from state in applyState)
     speedHack = false,
     speedMult = 15,
@@ -7754,6 +7905,8 @@ local config = {
     interactPrompt = false,
 }
 local UI_DEFAULTS = {
+    targetTeams = {}, espTeams = {}, autoBuyItems = {"M9"}, autoBuyArmor = false, autoBuyDistance = true,
+    armorTextureOn = false, armorTextureId = "", armorColorOn = false, armorColor = "Pink", fpsBoost = 0, sector3Textures = false,
     menuNX = -1, menuNY = -1,
     palette = 1, motion = true, sparks = true, fps = true, watermark = true, zoom = 85,
     -- aim
@@ -7900,23 +8053,45 @@ local function findHead(character)
     return nil
 end
 
+local function normalizedTeamName(value)
+    if typeof(value) == "Instance" and value:IsA("Team") then value = value.Name end
+    if type(value) ~= "string" and type(value) ~= "number" then return "" end
+    return (tostring(value):gsub("^%s+", ""):gsub("%s+$", ""):gsub("%s+", " "):lower())
+end
+
+local function teamNameForFilter(plr, character)
+    -- A replicated Roblox Team is authoritative; attributes are fallback data.
+    local team = plr and plr.Team
+    if team and normalizedTeamName(team.Name) ~= "" then return tostring(team.Name), true end
+    local attribute = plr and type(plr.GetAttribute) == "function" and plr:GetAttribute("Team")
+    if normalizedTeamName(attribute) ~= "" then return tostring(attribute), true end
+    attribute = character and character:GetAttribute("Team")
+    if normalizedTeamName(attribute) ~= "" then return tostring(attribute), true end
+    return "Neutral", false
+end
+
 local function sameTeam(plr, character)
-    local lt, tt = LP.Team, plr.Team
-    if lt ~= nil and tt ~= nil then
-        if lt == tt then return true end
-        local sameName = false
-        pcall(function() sameName = (lt.Name == tt.Name) end)
-        if sameName then return true end
-    end
-    local la = LP.Character and LP.Character:GetAttribute("Team")
-    local ta = character and character:GetAttribute("Team")
-    if la ~= nil and ta ~= nil then
-        if la == ta or tostring(la) == tostring(ta) then return true end
-    end
-    return false
+    local localName, localKnown = teamNameForFilter(LP, LP and LP.Character)
+    local targetName, targetKnown = teamNameForFilter(plr, character)
+    return localKnown and targetKnown and normalizedTeamName(localName) == normalizedTeamName(targetName)
 end
 
 --===== Silent-aim config helpers (own hook stays) =====
+local function selectedTeamAllows(selection, plr, character)
+    if type(selection) ~= "table" then return true, false end
+    local name = normalizedTeamName(teamNameForFilter(plr, character))
+    local explicit = false
+    for key, value in pairs(selection) do
+        local wanted = type(key) == "string" and value == true and key or value
+        wanted = normalizedTeamName(wanted)
+        if wanted ~= "" then
+            explicit = true
+            if wanted == name then return true, true end
+        end
+    end
+    return not explicit, explicit
+end
+
 local SA_HITBOXES = {
     "Head", "HumanoidRootPart", "Torso", "UpperTorso", "LowerTorso",
     "LeftUpperArm", "LeftLowerArm", "LeftHand", "RightUpperArm", "RightLowerArm", "RightHand",
@@ -8080,7 +8255,10 @@ local function refreshNPCs()
     npcCache = list
 end
 
+local aimSelectionStats = {}
 local function findTarget()
+    local stats = {players = 0, teamList = 0, sameTeam = 0, dead = 0, manual = 0, hitbox = 0, candidates = 0}
+    aimSelectionStats = stats
     if not enabled then return nil end
     local hitChance = tonumber(config.hitChance) or 100
     if hitChance < 100 and math.random(1, 100) > hitChance then return nil end
@@ -8097,13 +8275,18 @@ local function findTarget()
 
     local want = manualTarget
     local function consider(name, plr, ch)
-        if not ch then return end
+        if plr then stats.players += 1 end
+        if not ch then stats.dead += 1; return end
         local hum = ch:FindFirstChildOfClass("Humanoid")
-        if not hum or hum.Health <= 0 then return end
-        if want and (not plr or string.lower(plr.Name) ~= want) then return end
-        if config.teamCheck and plr and sameTeam(plr, ch) then return end
+        if not hum or hum.Health <= 0 then stats.dead += 1; return end
+        if want and (not plr or string.lower(plr.Name) ~= want) then stats.manual += 1; return end
+        local allowed, explicit = selectedTeamAllows(config.targetTeams, plr, ch)
+        if not allowed then stats.teamList += 1; return end
+        -- A deliberate allowlist must not be vetoed by the legacy teammate toggle.
+        if not explicit and config.teamCheck and plr and sameTeam(plr, ch) then stats.sameTeam += 1; return end
         local part, score, point = chooseTargetPart(ch, center, camPos, fovSq, maxDistSq)
-        if not part or not score or not point then return end
+        if not part or not score or not point then stats.hitbox += 1; return end
+        stats.candidates += 1
         if score >= bestScore then return end
         local dist = (point - camPos).Magnitude
         if dist > maxDist then return end
@@ -8215,6 +8398,48 @@ local function computeAimRay(target)
     return { origin = camPos, dir = dir, part = hitPart, partName = partName,
         pos = aimPos, clear = clear, valid = validHit }
 end
+
+local aimMotion = (function()
+    local connections, watchedPart, watchedCamera, watchedCharacter, plan = {}, nil, nil, nil, nil
+    local localPoint
+    local function invalidate()
+        if plan then plan.live = false end
+    end
+    local function clear()
+        invalidate()
+        for _, connection in ipairs(connections) do connection:Disconnect() end
+        table.clear(connections)
+        watchedPart, watchedCamera, watchedCharacter, plan, localPoint = nil, nil, nil, nil, nil
+    end
+    local function update()
+        if not plan or not plan.live then return end
+        if not watchedPart.Parent or not watchedCamera.Parent or not watchedCharacter.Parent
+            or not watchedPart:IsDescendantOf(watchedCharacter) then invalidate(); return end
+        local point = watchedPart.CFrame:PointToWorldSpace(localPoint)
+        local origin = watchedCamera.CFrame.Position
+        local delta = point - origin
+        if delta.Magnitude < 0.01 then invalidate(); return end
+        plan.pos, plan.origin, plan.dir = point, origin, delta.Unit
+    end
+    local function publish(nextPlan, target, camera)
+        if not nextPlan or not nextPlan.valid or not nextPlan.clear then clear(); return nextPlan end
+        if watchedPart ~= nextPlan.part or watchedCamera ~= camera or watchedCharacter ~= target.character then
+            clear()
+            watchedPart, watchedCamera, watchedCharacter = nextPlan.part, camera, target.character
+            connections[#connections + 1] = watchedPart:GetPropertyChangedSignal("CFrame"):Connect(update)
+            connections[#connections + 1] = watchedCamera:GetPropertyChangedSignal("CFrame"):Connect(update)
+            connections[#connections + 1] = watchedPart.AncestryChanged:Connect(invalidate)
+            connections[#connections + 1] = watchedCharacter.AncestryChanged:Connect(invalidate)
+            if target.humanoid then connections[#connections + 1] = target.humanoid.Died:Connect(invalidate) end
+        end
+        if plan and plan ~= nextPlan then plan.live = false end
+        plan, localPoint = nextPlan, watchedPart.CFrame:PointToObjectSpace(nextPlan.pos)
+        plan.live, plan.expiresAt = true, os.clock() + 0.25
+        update()
+        return plan
+    end
+    return {publish = publish, clear = clear}
+end)()
 
 --==============================================================
 -- drawing indicator + FOV ring (only if the executor has Drawing)
@@ -8540,7 +8765,6 @@ local SAKURA_R = 11
 local SAKURA_PETALS = 5
 local espGui = nil
 local espEntries = {}
-local espAccum = 0
 local espAngle = 0
 
 local function ensureEspGui()
@@ -8725,12 +8949,7 @@ local function espBounds(model, cam)
         top = root.Position + Vector3.new(0, 1.6, 0)
     end
     local bottom = root.Position - Vector3.new(0, 2.6, 0)
-    local a, visA = cam:WorldToViewportPoint(top)
-    local b, visB = cam:WorldToViewportPoint(bottom)
-    if (not visA and not visB) or a.Z <= 0 or b.Z <= 0 then return nil end
-    local height = math.max(8, math.abs(b.Y - a.Y))
-    local width = math.max(6, height * 0.52)
-    return (a.X + b.X) / 2 - width / 2, math.min(a.Y, b.Y), width, height, a
+    return espProjection.bounds(cam, top, bottom, 0.52, 6, 8)
 end
 
 local function teamNameOf(plr, ch)
@@ -8779,94 +8998,6 @@ local function looksLikeTeamField(name)
         or nm:find("detachment", 1, true) ~= nil
 end
 
-local function collectTeamHints(plr, ch, hum)
-    local hints, seen = {}, {}
-    local function add(v)
-        if v == nil then return end
-        local ok, text = pcall(function()
-            if typeof(v) == "Instance" then return v.Name end
-            return tostring(v)
-        end)
-        if not ok or type(text) ~= "string" then return end
-        text = text:gsub("^%s+", ""):gsub("%s+$", "")
-        if text == "" or text == "No team" then return end
-        if not seen[text] then
-            seen[text] = true
-            hints[#hints + 1] = text
-        end
-    end
-
-    local function addInstanceHints(inst)
-        if not inst then return end
-        pcall(function()
-            for _, tag in ipairs(inst:GetTags()) do add(tag) end
-        end)
-        pcall(function()
-            local attrs = inst:GetAttributes()
-            if type(attrs) == "table" then
-                for _, v in pairs(attrs) do
-                    if type(v) == "string" or typeof(v) == "Instance" then add(v) end
-                end
-            end
-        end)
-        pcall(function()
-            local queue = { { node = inst, depth = 0 } }
-            local scanned = 0
-            while #queue > 0 and scanned < 80 do
-                local item = table.remove(queue, 1)
-                local node = item.node
-                if node then
-                    scanned = scanned + 1
-                    for _, d in ipairs(node:GetChildren()) do
-                        if d:IsA("StringValue") then
-                            add(d.Value)
-                        elseif d:IsA("ObjectValue") then
-                            add(d.Value)
-                        elseif looksLikeTeamField(d.Name) and (d:IsA("IntValue") or d:IsA("NumberValue") or d:IsA("BoolValue")) then
-                            add(tostring(d.Value))
-                        elseif item.depth < 1 and (d:IsA("Folder") or d:IsA("Configuration") or d:IsA("Model")) then
-                            queue[#queue + 1] = { node = d, depth = item.depth + 1 }
-                        end
-                    end
-                end
-            end
-        end)
-    end
-
-    if plr then
-        pcall(function() add(plr.Team) end)
-        for _, key in ipairs(TEAM_HINT_KEYS) do
-            pcall(function() add(plr:GetAttribute(key)) end)
-        end
-        addInstanceHints(plr)
-    end
-    if ch then
-        for _, key in ipairs(TEAM_HINT_KEYS) do
-            pcall(function() add(ch:GetAttribute(key)) end)
-        end
-        if not plr then pcall(function() add(ch.Name) end) end
-        addInstanceHints(ch)
-        pcall(function()
-            local parent = ch.Parent
-            if parent and parent ~= workspace and parent ~= Players then add(parent.Name) end
-            local grand = parent and parent.Parent
-            if grand and grand ~= workspace and grand ~= Players and grand ~= game then add(grand.Name) end
-        end)
-    end
-    if hum then
-        pcall(function() add(hum.Name) end)
-        addInstanceHints(hum)
-    end
-    return hints
-end
-
-local function teamKillHintOf(plr, ch, hum)
-    local hints = collectTeamHints(plr, ch, hum)
-    if #hints == 0 then return teamNameOf(plr, ch) end
-    return hints
-end
-
-
 local function hideAllEsp()
     for _, entry in pairs(espEntries) do entry.hide() end
 end
@@ -8876,9 +9007,6 @@ local function updateESP(dt)
         hideAllEsp()
         return
     end
-    espAccum = espAccum + dt
-    if espAccum < 1 / 45 then return end
-    espAccum = 0
     local cam = workspace.CurrentCamera
     if not cam then hideAllEsp() return end
     local vp = cam.ViewportSize
@@ -8894,6 +9022,7 @@ local function updateESP(dt)
             local hum = ch and ch:FindFirstChildOfClass("Humanoid")
             local show = ch ~= nil and hum ~= nil and hum.Health > 0
             if show and config.espTeamCheck and sameTeam(plr, ch) then show = false end
+            if show and not selectedTeamAllows(config.espTeams, plr, ch) then show = false end
             local x, y, w, h, headScreen
             if show then
                 local root = ch:FindFirstChild("HumanoidRootPart")
@@ -9058,7 +9187,8 @@ local function updateChams(dt)
         if plr ~= LP then
             local ch = plr.Character
             local hum = ch and ch:FindFirstChildOfClass("Humanoid")
-            if ch and hum and hum.Health > 0 and not (config.espTeamCheck and sameTeam(plr, ch)) then
+            if ch and hum and hum.Health > 0 and selectedTeamAllows(config.espTeams, plr, ch)
+                and not (config.espTeamCheck and sameTeam(plr, ch)) then
                 seen[ch] = true
                 local highlight = chams[ch]
                 if not highlight or highlight.Parent ~= ch then
@@ -9899,8 +10029,8 @@ local function updateFallParams()
 end
 
 -- ---- Auto Buy ----
-local autoBuyAt = 0
-local buyAliases = { ["Kv-45"] = { "Kv-45", "KV-45", "KV 45", "Kv45" } }
+local buyAliases = { ["Kv-45"] = { "Kv-45", "KV-45", "KV 45", "Kv45" },
+    Vest = { "Vest", "Armor", "Armour" }, Armor = { "Vest", "Armor", "Armour" } }
 local allBuyItems = { "Knife", "M9", "BR-762", "Pistol", "Kv-45", "Spas - 12" }
 local function normalizeBuyName(name)
     return string.gsub(string.gsub(string.gsub(string.lower(tostring(name)), "%s*-%s*", "-"), "[%s_]", ""), "%-", "")
@@ -9914,7 +10044,8 @@ local function containerHasName(container, item)
     local accepted = {}
     for _, n in ipairs(getBuyNames(item)) do accepted[normalizeBuyName(n)] = true end
     for _, child in ipairs(container:GetChildren()) do
-        if accepted[normalizeBuyName(child.Name)] then return true end
+        if accepted[normalizeBuyName(child.Name)] and (child:IsA("Tool") or child:IsA("Model")
+            or child:IsA("Accessory") or child:IsA("BasePart")) then return true end
     end
     return false
 end
@@ -9926,54 +10057,467 @@ local function hasBoughtItem(item)
         return true
     end
     local ch = currentCharacter()
+    if item == "Armor" or item == "Vest" then
+        local seenStat = false
+        for _, owner in pairs({ player = LP, character = ch, humanoid = ch and ch:FindFirstChildOfClass("Humanoid") }) do
+            for _, name in ipairs(getBuyNames(item)) do
+                local value = owner:GetAttribute(name)
+                local child = owner:FindFirstChild(name)
+                if child and (child:IsA("NumberValue") or child:IsA("IntValue") or child:IsA("BoolValue")) then value = child.Value end
+                if type(value) == "number" or type(value) == "boolean" then
+                    seenStat = true
+                    if value == true or (type(value) == "number" and value > 0) then return true end
+                end
+            end
+        end
+        if seenStat then return false end
+    end
     local bp = LP and LP:FindFirstChild("Backpack")
     return containerHasName(ch, item) or containerHasName(bp, item)
 end
-local function guiFrameMatchesItem(frame, item)
-    local accepted = {}
-    for _, n in ipairs(getBuyNames(item)) do accepted[normalizeBuyName(n)] = true end
-    if accepted[normalizeBuyName(frame.Name)] then return true end
-    for _, d in ipairs(frame:GetDescendants()) do
-        if d:IsA("TextLabel") or d:IsA("TextButton") then
-            if accepted[normalizeBuyName(d.Text or "")] then return true end
-        end
+local function visibleBuyButton(button, pg)
+    local current = button
+    while current and current ~= pg do
+        if current:IsA("GuiObject") and not current.Visible then return false end
+        if current:IsA("ScreenGui") and not current.Enabled then return false end
+        current = current.Parent
     end
-    return false
+    return current == pg
 end
-local function buyItem(item)
-    if type(item) ~= "string" or item == "" then return end
-    local names = getBuyNames(item)
-    local rs = game:GetService("ReplicatedStorage")
-    pcall(function()
-        local remotes = rs:FindFirstChild("Remotes")
-        if not remotes then return end
-        for _, rn in ipairs({ "AlexShop", "JerryShop", "Shop", "BuyItem", "Buy", "Purchase", "Update" }) do
-            local remote = remotes:FindFirstChild(rn)
-            if remote and (remote:IsA("RemoteEvent") or remote:IsA("UnreliableRemoteEvent")) then
-                for _, n in ipairs(names) do pcall(function() remote:FireServer(n) end) end
+local BuyShopCache = (function()
+    -- Local near-only policy, not an invented server/shop activation radius.
+    local NEAR_DISTANCE = 12
+    local utility, pg, states, conns = nil, nil, {}, {}
+    local searches, rebuilds, visits = 0, 0, 0
+    local promptAnchors, recentPrompt = {}, nil
+    local wakeCallback, wakePending, wakeGeneration = nil, false, 0
+    local aliases = {}
+    local names = table.clone(allBuyItems); names[#names + 1] = "Vest"
+    for _, item in ipairs(names) do
+        for _, alias in ipairs(getBuyNames(item)) do aliases[normalizeBuyName(alias)] = item end
+    end
+    local function identity(name)
+        return normalizeBuyName(name):gsub("^shop", ""):gsub("shop$", "")
+    end
+    local function disconnect(list)
+        for _, conn in ipairs(list) do pcall(function() conn:Disconnect() end) end
+        table.clear(list)
+    end
+    local function wake()
+        if not config.autoBuy or wakePending or not wakeCallback then return end
+        wakePending = true
+        local token = wakeGeneration
+        task.defer(function()
+            if token ~= wakeGeneration then return end
+            wakePending = false
+            if not stopped and config.autoBuy then wakeCallback(os.clock()) end
+        end)
+    end
+    local function invalidate()
+        for _, state in ipairs(states) do state.dirty = true; state.nextScan = 0 end
+    end
+    local function changed(object)
+        for _, state in ipairs(states) do
+            if object == state.content or (state.content and object:IsDescendantOf(state.content)) then
+                state.dirty = true
             end
         end
-    end)
+    end
+    local function event(object, name, callback, property, list)
+        pcall(function()
+            local signal = property and object:GetPropertyChangedSignal(name) or object[name]
+            local target = list or conns
+            target[#target + 1] = signal:Connect(callback)
+        end)
+    end
+    local function position(object)
+        if not object or not object:IsDescendantOf(workspace) then return nil end
+        if object:IsA("Attachment") then return object.WorldPosition end
+        if object:IsA("BasePart") then return object.Position end
+        return nil
+    end
+    local function promptIdentity(prompt)
+        local current = prompt
+        for _ = 1, 8 do
+            if not current or current == workspace then break end
+            local key = identity(current.Name)
+            if key == "jerry" or key == "alex" then return key end
+            current = current.Parent
+        end
+        local key = identity(prompt.ObjectText)
+        if key == "jerry" or key == "alex" then return key end
+        return nil
+    end
+    local function rememberPrompt(prompt, player, triggered)
+        if stopped or (player and player ~= LP) or not prompt:IsA("ProximityPrompt") then return end
+        local anchor = prompt.Parent
+        if not position(anchor) then return end
+        local record = {anchor = anchor, prompt = prompt, character = currentCharacter(), at = os.clock()}
+        local key = promptIdentity(prompt)
+        if key then promptAnchors[key] = record end
+        if triggered then record.key = key; recentPrompt = record end
+    end
     pcall(function()
-        local pg = LP and LP:FindFirstChild("PlayerGui")
-        local utility = pg and pg:FindFirstChild("Utility")
-        if not utility or type(firesignal) ~= "function" then return end
-        for _, shopName in ipairs({ "Jerry", "Alex" }) do
-            local shop = utility:FindFirstChild(shopName)
+        local service = game:GetService("ProximityPromptService")
+        trackConn(service.PromptShown:Connect(function(prompt) rememberPrompt(prompt) end))
+        trackConn(service.PromptTriggered:Connect(function(prompt, player) rememberPrompt(prompt, player, true) end))
+    end)
+    local function usePrompt(shared, record)
+        if record and record.character == currentCharacter() and position(record.anchor)
+            and record.prompt.Parent == record.anchor and record.prompt.Enabled then
+            shared.anchor, shared.prompt = record.anchor, record.prompt
+            shared.radius = math.min(NEAR_DISTANCE, math.max(0, record.prompt.MaxActivationDistance))
+            return true
+        end
+        return false
+    end
+    local function nearby(entry)
+        local root = currentRoot()
+        if not root or not root.Parent then return false, "Waiting for character root" end
+        local anchor = entry.anchor
+        local pos = position(anchor)
+        if pos then
+            if entry.nearState.prompt then
+                local prompt = entry.nearState.prompt
+                if not prompt.Parent or not prompt.Enabled then
+                    entry.nearState.anchor, entry.nearState.prompt, entry.anchor = nil, nil, nil
+                    return false, "Shop prompt unavailable"
+                end
+                entry.radius = math.min(NEAR_DISTANCE, math.max(0, prompt.MaxActivationDistance))
+            end
+            local distance = (root.Position - pos).Magnitude
+            return distance <= (entry.radius or NEAR_DISTANCE), string.format("Approach %s: %.1f / %.1f studs", entry.shop.Name, distance, entry.radius or NEAR_DISTANCE)
+        end
+        local now = os.clock()
+        local shop = entry.shop
+        local shared = entry.nearState
+        if now < shared.nextSearch then return false, "Shop location unresolved; near-only purchase blocked" end
+        shared.nextSearch = now + 0.5
+        searches += 1
+        local params
+        pcall(function()
+            params = OverlapParams.new(); params.MaxParts = 128
+            params.FilterType = Enum.RaycastFilterType.Exclude
+            params.FilterDescendantsInstances = {currentCharacter()}
+        end)
+        local ok, parts = pcall(function() return workspace:GetPartBoundsInRadius(root.Position, 32, params) end)
+        if not ok then return false, "Shop location unresolved; near-only purchase blocked" end
+        local shopId = identity(shop.Name)
+        local bestAnchor, bestRadius, bestDistance = nil, nil, math.huge
+        for index, part in ipairs(parts) do
+            if index > 128 then break end
+            local current, named = part, false
+            for _ = 1, 5 do
+                if not current or current == workspace then break end
+                if shopId ~= "" and identity(current.Name) == shopId then named = true; break end
+                current = current.Parent
+            end
+            local anchorPart, radius = named and part or nil, NEAR_DISTANCE
+            local objects = part:GetChildren()
+            for _, child in ipairs(table.clone(objects)) do
+                if child:IsA("Attachment") then
+                    for _, nested in ipairs(child:GetChildren()) do objects[#objects + 1] = nested end
+                end
+            end
+            for _, child in ipairs(objects) do
+                if child:IsA("ProximityPrompt") or child:IsA("ClickDetector") then
+                    local label = child:IsA("ProximityPrompt") and identity(child.ObjectText) or ""
+                    if named or (shopId ~= "" and label == shopId) then
+                        anchorPart = child.Parent
+                        radius = math.min(NEAR_DISTANCE, math.max(0, child.MaxActivationDistance))
+                        break
+                    end
+                end
+            end
+            if anchorPart and position(anchorPart) then
+                local distance = (root.Position - position(anchorPart)).Magnitude
+                if distance < bestDistance then bestAnchor, bestRadius, bestDistance = anchorPart, radius, distance end
+                if distance <= radius then break end
+            end
+        end
+        if bestAnchor then
+            shared.anchor, shared.radius = bestAnchor, bestRadius
+            entry.anchor, entry.radius = bestAnchor, bestRadius
+            return nearby(entry)
+        end
+        return false, "Shop location unresolved; near-only purchase blocked"
+    end
+    local function prepare()
+        local nextPg = LP and LP:FindFirstChild("PlayerGui")
+        local nextUtility = nextPg and nextPg:FindFirstChild("Utility")
+        local shops = {nextUtility and nextUtility:FindFirstChild("Jerry"), nextUtility and nextUtility:FindFirstChild("Alex")}
+        local same = nextUtility == utility
+        for index = 1, 2 do
+            local shop = shops[index]
             local content = shop and shop:FindFirstChild("Content")
-            if content then
-                for _, frame in ipairs(content:GetChildren()) do
-                    if frame:IsA("GuiObject") and guiFrameMatchesItem(frame, item) then
-                        local purchase = frame:FindFirstChild("Purchase")
-                            or frame:FindFirstChildWhichIsA("TextButton")
-                            or frame:FindFirstChildWhichIsA("ImageButton")
-                        if purchase then pcall(firesignal, purchase.MouseButton1Click) end
+            local state = states[index]
+            if not state or state.shop ~= shop or state.content ~= content then same = false end
+        end
+        if same then return end
+        disconnect(conns)
+        for _, state in pairs(states) do disconnect(state.conns) end
+        utility, pg, states = nextUtility, nextPg, {}
+        if not utility then return end
+        if utility:IsA("ScreenGui") then event(utility, "Enabled", wake, true)
+        elseif utility:IsA("GuiObject") then event(utility, "Visible", wake, true) end
+        for index = 1, 2 do
+            local shop = shops[index]
+            states[index] = {shop = shop, content = shop and shop:FindFirstChild("Content"),
+                dirty = true, entries = {}, conns = {}, nearState = {nextSearch = 0}, nextScan = 0, wasOpen = false}
+            if shop then
+                if shop:IsA("GuiObject") then event(shop, "Visible", wake, true)
+                elseif shop:IsA("ScreenGui") then event(shop, "Enabled", wake, true) end
+            end
+        end
+    end
+    local function cardItem(card)
+        local named = aliases[normalizeBuyName(card.Name)]
+        if named then return named end
+        local queue, index, item = {card}, 1, nil
+        while index <= #queue and index <= 32 do
+            local object = queue[index]; index += 1; visits += 1
+            if object:IsA("TextLabel") or object:IsA("TextButton") then
+                local token = aliases[normalizeBuyName(object.Text)]
+                if token then
+                    if item and item ~= token then return nil end
+                    item = token
+                end
+            end
+            if not object:IsA("ViewportFrame") then
+                for _, child in ipairs(object:GetChildren()) do
+                    if #queue >= 32 then break end
+                    if child:IsA("GuiObject") then queue[#queue + 1] = child end
+                end
+            end
+        end
+        return item
+    end
+    local function scan(state)
+        disconnect(state.conns)
+        state.entries, state.dirty, state.nextScan, state.scanned = {}, false, os.clock() + 0.5, true
+        rebuilds += 1
+        -- ixa.txt GUI path, scoped to two shops. Never enter models/ViewportFrames.
+        local queue, index = {state.content}, 1
+        while index <= #queue and index <= 256 do
+            local object = queue[index]; index += 1; visits += 1
+            local function markDirty() state.dirty = true end
+            event(object, "ChildAdded", markDirty, false, state.conns)
+            event(object, "ChildRemoved", markDirty, false, state.conns)
+            if object:IsA("GuiObject") then event(object, "Visible", wake, true, state.conns) end
+            local purchase = object:FindFirstChild("Purchase")
+            if not purchase then
+                purchase = object:FindFirstChildWhichIsA("TextButton") or object:FindFirstChildWhichIsA("ImageButton")
+                if purchase and (aliases[normalizeBuyName(purchase.Name)] or purchase:FindFirstChild("Purchase")
+                    or purchase:FindFirstChildWhichIsA("GuiButton")) then purchase = nil end
+            end
+            local item = purchase and purchase:IsA("GuiButton") and cardItem(object)
+            if item then
+                state.entries[item] = state.entries[item] or {}
+                local entry = {button = purchase, card = object, content = state.content, shop = state.shop,
+                    item = item, nearState = state.nearState}
+                state.entries[item][#state.entries[item] + 1] = entry
+            else
+                for _, child in ipairs(object:GetChildren()) do
+                    if #queue >= 256 then break end
+                    if child:IsA("GuiObject") and not child:IsA("ViewportFrame") then
+                        queue[#queue + 1] = child
                     end
                 end
             end
         end
-    end)
+    end
+    local function allowed(entry, verifyLabel)
+        if not entry or entry.button.Parent ~= entry.card
+            or entry.shop.Parent ~= utility or entry.content.Parent ~= entry.shop
+            or (entry.shop.Name ~= "Jerry" and entry.shop.Name ~= "Alex")
+            or not entry.card:IsDescendantOf(entry.content)
+            or not visibleBuyButton(entry.button, pg) then return false, "Open the shop" end
+        if verifyLabel and cardItem(entry.card) ~= entry.item then return false, "Shop item label changed" end
+        local shared = entry.nearState
+        if not position(shared.anchor) then
+            usePrompt(shared, promptAnchors[identity(entry.shop.Name)])
+        end
+        if shared.anchor then
+            entry.anchor, entry.radius = entry.nearState.anchor, entry.nearState.radius
+        end
+        return nearby(entry)
+    end
+    local function get(item)
+        prepare()
+        local reason = "Open the shop showing " .. item
+        for _, state in ipairs(states) do
+            local open = state.content and visibleBuyButton(state.content, pg) or false
+            if open and not state.wasOpen then
+                -- Associate an actual local interaction with the shop it just opened.
+                local record = recentPrompt
+                if record and os.clock() - record.at <= 1.5
+                    and (not record.key or record.key == identity(state.shop.Name)) then
+                    usePrompt(state.nearState, record)
+                end
+            end
+            state.wasOpen = open
+            if open then
+                if not state.scanned or (state.dirty and os.clock() >= state.nextScan) then scan(state) end
+                -- Missing cards/text may finish loading after Content, without a broad GUI listener.
+                if not state.entries[item] and os.clock() >= state.nextScan then scan(state) end
+                for _, entry in ipairs(state.entries[item] or {}) do
+                    if not entry.button.Parent then state.dirty = true; state.nextScan = 0 end
+                    if visibleBuyButton(entry.button, pg) then
+                        local ok, why = allowed(entry)
+                        if ok then return entry.button, entry end
+                        reason = why
+                    end
+                end
+            end
+        end
+        return nil, nil, reason
+    end
+    local function cleanup()
+        wakeGeneration += 1; wakePending = false
+        disconnect(conns)
+        for _, state in ipairs(states) do disconnect(state.conns) end
+        utility, pg, states = nil, nil, {}
+    end
+    return {get = get, allowed = allowed, invalidate = invalidate, changed = changed, cleanup = cleanup,
+        setWake = function(callback) wakeCallback = callback end, notify = wake,
+        diagnostics = function()
+            local info = {"firesignal=" .. tostring(type(resolveApi("firesignal")) == "function")}
+            for index, name in ipairs({"Jerry", "Alex"}) do
+                local state = states[index]
+                local count = 0
+                if state then for _, list in pairs(state.entries) do count += #list end end
+                info[#info + 1] = name .. ": " .. ((not state or not state.shop) and "missing shop"
+                    or not state.content and "missing Content" or (state.wasOpen and "open" or "closed"))
+                    .. ", cards=" .. count
+            end
+            return table.concat(info, " | ")
+        end,
+        metrics = function() return {rebuilds = rebuilds, visits = visits, spatialQueries = searches} end}
+end)()
+local function findBuyButton(item) return BuyShopCache.get(item) end
+local function buyItem(item, onDispatch, expectedButton, expectedEntry)
+    if type(item) ~= "string" or item == "" then return false, "Invalid item" end
+    local purchase, entry, reason = expectedButton, expectedEntry, nil
+    if not entry then purchase, entry, reason = findBuyButton(item) end
+    if not purchase then return false, reason end
+    local allowed, why = BuyShopCache.allowed(entry, true)
+    if not allowed then return false, why end
+    local fire = resolveApi("firesignal")
+    if type(fire) ~= "function" then return false, "firesignal unavailable" end
+    if onDispatch then onDispatch("GUI") end
+    local ok, message = pcall(fire, purchase.MouseButton1Click)
+    return ok, ok and ("Open-shop purchase invoked: " .. purchase:GetFullName() .. "; awaiting ownership")
+        or ("Shop callback failed: " .. tostring(message))
 end
+
+local BuyQueue = (function()
+    local attempts, completed, visibleButtons, character, signature = {}, {}, {}, nil, nil
+    local status = "Idle"
+    local active = false
+    local function selection()
+        local result, seen = {}, {}
+        local source = config.autoBuyItems
+        if type(source) ~= "table" then source = {config.autoBuyItem or "M9"} end
+        for _, item in ipairs(source) do
+            if item == "Armor" or item == "Armour" then item = "Vest" end
+            local items = item == "All" and allBuyItems or {item}
+            for _, name in ipairs(items) do
+                if (table.find(allBuyItems, name) or name == "Vest") and not seen[name] then
+                    seen[name] = true; result[#result + 1] = name
+                end
+            end
+        end
+        if config.autoBuyArmor and not seen.Vest then result[#result + 1] = "Vest" end
+        return result
+    end
+    local function reset()
+        attempts, completed, visibleButtons, signature = {}, {}, {}, nil
+        status = "Reset"
+    end
+    local function update(now)
+        if not config.autoBuy then
+            if active then reset(); BuyShopCache.cleanup(); active = false end
+            return
+        end
+        active = true
+        local ch = currentCharacter()
+        local items = selection()
+        local key = table.concat(items, "|")
+        if ch ~= character or key ~= signature then
+            reset(); character, signature = ch, key
+        end
+        local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+        if not hum or hum.Health <= 0 then status = "Waiting for character"; return end
+        if #items == 0 then status = "Select guns and/or Vest"; return end
+        local confirmed, requested, details = 0, 0, {}
+        for _, item in ipairs(items) do
+            local attempt = attempts[item]
+            local button, entry, blockedReason = findBuyButton(item)
+            if visibleButtons[item] ~= button and not (attempt and attempt.running) then
+                attempts[item], attempt = nil, nil
+            end
+            visibleButtons[item] = button
+            if hasBoughtItem(item) then
+                if attempt then
+                    completed[item] = string.format("%s: %s -> ownership %.2fs%s", item, attempt.mode or "queued",
+                        math.max(0, now - attempt.startedAt), attempt.returnedAt and
+                        string.format(", callback returned %.2fs", math.max(0, attempt.returnedAt - attempt.startedAt)) or ", callback active at ownership confirmation")
+                end
+                attempts[item] = nil; confirmed += 1
+            else
+                if attempt and attempt.pendingUntil and now >= attempt.pendingUntil then
+                    attempt.pendingUntil = nil
+                    attempt.reason = "Unconfirmed: distance, funds or server rules"
+                end
+                if button and (not attempt or (not attempt.running and attempt.count < 3 and now >= attempt.nextAt)) then
+                    attempt = {count = (attempt and attempt.count or 0) + 1, nextAt = now + 3,
+                        startedAt = now, running = true, reason = "Queued in current batch"}
+                    attempts[item] = attempt
+                    requested += 1
+                    local thisAttempt, selectedKey, selectedCharacter = attempt, signature, ch
+                    task.spawn(function()
+                        if stopped or not config.autoBuy or signature ~= selectedKey or attempts[item] ~= thisAttempt
+                            or currentCharacter() ~= selectedCharacter then return end
+                        local called, ok, reason = pcall(buyItem, item, function(mode)
+                            thisAttempt.mode, thisAttempt.dispatchedAt = mode, os.clock()
+                            thisAttempt.reason = mode .. " request started; waiting for ownership"
+                        end, button, entry)
+                        if not called then ok, reason = false, "Shop request error: " .. tostring(ok) end
+                        if attempts[item] ~= thisAttempt then return end
+                        thisAttempt.running, thisAttempt.returnedAt = false, os.clock()
+                        thisAttempt.reason = tostring(reason)
+                        thisAttempt.nextAt = os.clock() + 3
+                        if ok then thisAttempt.pendingUntil = os.clock() + 2.5
+                        end
+                    end)
+                end
+                if attempt then
+                    local elapsed = math.max(0, now - attempt.startedAt)
+                    local phase = attempt.running and "callback active" or "awaiting ownership"
+                    details[#details + 1] = string.format("%s [%d/3, %s, %.2fs, %s]: %s", item,
+                        attempt.count, attempt.mode or "queued", elapsed, phase, attempt.reason)
+                else details[#details + 1] = item .. ": " .. tostring(blockedReason or "open its shop/card") end
+            end
+        end
+        if confirmed == #items then status = "All selected items confirmed"
+        elseif next(attempts) == nil then status = "Waiting for open shop; " .. table.concat(details, " | ")
+        else status = (requested > 0 and ("Batch queued (" .. requested .. "); ") or "Waiting/retry limit; ") .. table.concat(details, " | ") end
+    end
+    local function step(now)
+        local ok, message = pcall(update, now)
+        if not ok then status = "Auto buy error: " .. tostring(message) end
+    end
+    return {step = step, reset = reset, status = function()
+            local timings = {}; for _, value in pairs(completed) do timings[#timings + 1] = value end; table.sort(timings)
+            local counters = BuyShopCache.metrics()
+            local cache = active and string.format(" | cache: rebuilds=%d visits=%d spatial=%d", counters.rebuilds, counters.visits, counters.spatialQueries) or ""
+            return status .. (#timings > 0 and (" | timings: " .. table.concat(timings, " | ")) or "")
+                .. cache .. " | " .. BuyShopCache.diagnostics()
+        end, selection = selection,
+        metrics = BuyShopCache.metrics,
+        cleanup = function() reset(); active = false; BuyShopCache.cleanup() end}
+end)()
+BuyShopCache.setWake(BuyQueue.step)
 
 -- ---- Auto Hatch ----
 local fireproxFn = getApi("fireproximityprompt")
@@ -10585,21 +11129,7 @@ task.spawn(function()
                 end
             end)
         end
-        if config.autoBuy and os.clock() - autoBuyAt >= 3 then
-            autoBuyAt = os.clock()
-            pcall(function()
-                local item = config.autoBuyItem or "M9"
-                if not hasBoughtItem(item) then
-                    if item == "All" then
-                        for _, n in ipairs(allBuyItems) do
-                            if not hasBoughtItem(n) then buyItem(n) end
-                        end
-                    else
-                        buyItem(item)
-                    end
-                end
-            end)
-        end
+        pcall(BuyQueue.step, os.clock())
     end
 end)
 task.spawn(function()
@@ -10734,7 +11264,9 @@ return {
     teleportLocations = teleportLocations,
     teleportSCPs = teleportSCPs,
     autoBuyList = autoBuyList,
+    buyQueue = BuyQueue,
     weaponSkinList = weaponSkinList,
+    weaponSkinTextures = weaponSkinTextures,
     skinMaterialList = skinMaterialList,
     tintList = tintList,
 }
@@ -10744,6 +11276,427 @@ end)()
 -- Cosmetics: SCP object skins, back accessories,
 -- kill/C4 effects and particle aura. Plain Luau, no extra hooks.
 --==============================================================
+local ClientVisuals = (function()
+    local mapSaved, armorSaved, overlays = {}, {}, {}
+    local armorPbr, armorFailures, armorParts = {}, {}, {}
+    local armorRoots, armorReferences, armorCandidates = {}, {}, {}
+    local armorPink = false
+    local armorColors, armorColorList = {}, {}
+    local function colorPreset(name, ...)
+        local stops = {}
+        for _, rgb in ipairs({...}) do stops[#stops + 1] = Color3.fromRGB(rgb[1], rgb[2], rgb[3]) end
+        armorColors[name] = stops
+        armorColorList[#armorColorList + 1] = name
+    end
+    colorPreset("Pink", {255,105,180})
+    colorPreset("Red", {255,45,65})
+    colorPreset("Orange", {255,135,25})
+    colorPreset("Amber", {255,191,0})
+    colorPreset("Yellow", {255,235,45})
+    colorPreset("Lime", {170,255,30})
+    colorPreset("Green", {45,210,80})
+    colorPreset("Emerald", {0,165,110})
+    colorPreset("Mint", {145,255,205})
+    colorPreset("Teal", {0,150,150})
+    colorPreset("Cyan", {0,235,255})
+    colorPreset("Sky Blue", {100,190,255})
+    colorPreset("Blue", {40,100,255})
+    colorPreset("Navy", {25,35,100})
+    colorPreset("Indigo", {90,55,205})
+    colorPreset("Violet", {155,65,255})
+    colorPreset("Purple", {185,60,205})
+    colorPreset("Magenta", {255,35,220})
+    colorPreset("Rose", {235,75,125})
+    colorPreset("Coral", {255,125,105})
+    colorPreset("Peach", {255,190,150})
+    colorPreset("Lavender", {195,170,255})
+    colorPreset("White", {255,255,255})
+    colorPreset("Silver", {190,200,215})
+    colorPreset("Gray", {110,120,135})
+    colorPreset("Black", {15,15,20})
+    colorPreset("Gold", {225,175,45})
+    colorPreset("Bronze", {175,110,55})
+    colorPreset("Chocolate", {100,55,35})
+    colorPreset("Crimson", {155,15,45})
+    colorPreset("Rainbow Flow", {255,40,40}, {255,200,20}, {65,255,65}, {20,240,255}, {70,70,255}, {220,40,255})
+    colorPreset("Pastel Rainbow", {255,170,195}, {255,225,165}, {180,255,195}, {165,225,255}, {210,180,255})
+    colorPreset("Neon Flow", {255,0,170}, {100,0,255}, {0,255,255}, {150,255,0})
+    colorPreset("Sunset Flow", {255,75,35}, {255,160,65}, {220,45,125}, {100,45,180})
+    colorPreset("Ocean Flow", {10,35,115}, {0,140,210}, {40,255,220})
+    colorPreset("Aurora Flow", {40,255,135}, {30,195,230}, {135,65,255})
+    colorPreset("Fire Flow", {145,10,10}, {255,70,10}, {255,210,35})
+    colorPreset("Ice Flow", {45,125,255}, {130,235,255}, {235,255,255})
+    colorPreset("Toxic Flow", {40,100,0}, {130,255,0}, {235,255,35})
+    colorPreset("Galaxy Flow", {35,15,100}, {125,40,220}, {255,65,180}, {40,120,220})
+    colorPreset("Candy Flow", {255,105,180}, {180,100,255}, {100,220,255})
+    colorPreset("Lava Flow", {35,5,5}, {190,20,0}, {255,125,0})
+    colorPreset("Forest Flow", {10,65,40}, {40,160,70}, {160,210,65})
+    colorPreset("Cotton Candy Flow", {255,175,220}, {160,220,255})
+    colorPreset("Cyberpunk Flow", {255,225,0}, {255,0,150}, {0,230,255})
+    colorPreset("Ruby Pulse", {65,0,20}, {255,35,85})
+    colorPreset("Emerald Pulse", {0,50,30}, {30,255,145})
+    colorPreset("Sapphire Pulse", {5,20,75}, {55,145,255})
+    colorPreset("Gold Pulse", {95,55,5}, {255,215,75})
+    colorPreset("Pearl Flow", {255,225,235}, {220,240,255}, {235,220,255}, {255,245,210})
+    local armorColorName, lastArmorColor = "Pink", 0
+    local function normalizeArmorColor(name)
+        return armorColors[name] and name or "Pink"
+    end
+    local function armorColorAt(name, now)
+        local stops = armorColors[normalizeArmorColor(name)]
+        if #stops == 1 then return stops[1] end
+        local phase = (now % 6) / 6 * #stops
+        local index = math.floor(phase)
+        local alpha = phase - index
+        alpha = alpha * alpha * (3 - 2 * alpha)
+        return stops[index + 1]:Lerp(stops[(index + 1) % #stops + 1], alpha)
+    end
+    local armorBodyParts = {Head=true,HumanoidRootPart=true,Torso=true,UpperTorso=true,LowerTorso=true,
+        LeftHand=true,RightHand=true,LeftFoot=true,RightFoot=true,LeftUpperArm=true,RightUpperArm=true,
+        LeftLowerArm=true,RightLowerArm=true,LeftUpperLeg=true,RightUpperLeg=true,LeftLowerLeg=true,RightLowerLeg=true,
+        ["Left Arm"]=true,["Right Arm"]=true,["Left Leg"]=true,["Right Leg"]=true}
+    local armorLoadGeneration, armorLoad = 0, "off"
+    local generation, mapKey, armorKey, armorCharacter = 0, nil, nil, nil
+    local queue, lastArmor, sectorCount, changedCount = {}, 0, 0, 0
+    local activeLevel, activeSector, armorId = 0, false, nil
+    local function normalized(name) return tostring(name):lower():gsub("[%s_%-]", "") end
+    local function textureId(value)
+        local text = tostring(value or ""):match("^%s*(.-)%s*$")
+        local id = text:match("^(%d+)$") or text:match("^rbxassetid://(%d+)$")
+        if id and tonumber(id) and tonumber(id) > 0 then return "rbxassetid://" .. id end
+        return nil
+    end
+    local function write(saved, object, property, value)
+        local ok, old = pcall(function() return object[property] end)
+        if not ok then return false, tostring(old) end
+        if old == value then return true end
+        local record = saved[object]
+        local previous = record and record[property]
+        local written, message = pcall(function() object[property] = value end)
+        if written then
+            if not record then record = {}; saved[object] = record end
+            local base = old
+            if previous then base = previous.base end
+            record[property] = {base = base, last = value}
+            changedCount += 1
+        end
+        return written, message
+    end
+    local function restore(saved)
+        for object, properties in pairs(saved) do
+            for property, record in pairs(properties) do
+                pcall(function()
+                    if object[property] == record.last then object[property] = record.base end
+                end)
+            end
+        end
+        table.clear(saved)
+    end
+    local function clearArmor()
+        armorLoadGeneration += 1
+        armorLoad = "off"
+        restore(armorSaved)
+        for object, parent in pairs(armorPbr) do
+            pcall(function() if object.Parent == nil and parent.Parent then object.Parent = parent end end)
+        end
+        table.clear(armorPbr); table.clear(armorFailures); table.clear(armorParts)
+        table.clear(armorRoots); table.clear(armorReferences); table.clear(armorCandidates)
+        for _, list in pairs(overlays) do for _, item in ipairs(list) do pcall(function() item:Destroy() end) end end
+        table.clear(overlays)
+    end
+    local function armorMarker(object)
+        local name = normalized(object.Name)
+        return name == "armor" or name == "armour" or name == "vest" or object:GetAttribute("IsArmor") == true
+    end
+    local function protectedAvatar(object, character)
+        if object == character or object:IsA("Humanoid") or object:IsA("Shirt") or object:IsA("Pants")
+            or object:IsA("ShirtGraphic") then return true end
+        if object:IsA("BasePart") and object.Parent == character then
+            if armorBodyParts[object.Name] then return true end
+        end
+        local parent = object
+        while parent and parent ~= workspace do
+            if parent:IsA("Tool") or parent:IsA("Camera") then return true end
+            if parent:IsA("Model") and parent ~= character and parent:FindFirstChildOfClass("Humanoid") then return true end
+            parent = parent.Parent
+        end
+        return false
+    end
+    local function collectArmor(character)
+        table.clear(armorRoots); table.clear(armorReferences); table.clear(armorCandidates)
+        local seen, queued, links = {}, {}, {}
+        local function add(object)
+            if not seen[object] then seen[object] = true; armorCandidates[#armorCandidates + 1] = object end
+        end
+        for _, object in ipairs(character:GetDescendants()) do
+            add(object)
+            if object:IsA("ObjectValue") then links[#links + 1] = object end
+        end
+        -- Follow only actual Character references. A Torso ObjectValue is not armor proof.
+        for index, link in ipairs(links) do
+            if index > 32 then break end
+            local target = link.Value
+            armorReferences[#armorReferences + 1] = link.Name .. " -> " .. (target and (target:GetFullName() .. " [" .. target.ClassName .. "]") or "nil")
+            if target and (target:IsA("Model") or target:IsA("Folder")) then
+                local names = {}
+                for childIndex, child in ipairs(target:GetChildren()) do
+                    if childIndex > 12 then break end
+                    names[#names + 1] = child.Name .. " [" .. child.ClassName .. "]"
+                end
+                armorReferences[#armorReferences + 1] = "  Target children: " .. table.concat(names, ", ")
+            end
+            if target and target ~= workspace and target:IsDescendantOf(workspace) and not target:IsDescendantOf(character)
+                and not protectedAvatar(target, character) and not queued[target] then
+                queued[target] = true
+                local queue, cursor = {target}, 1
+                local linkedArmor = armorMarker(link)
+                local morphs = workspace:FindFirstChild("MorphAssets")
+                local owner = target:FindFirstChild("Character")
+                local ownTorso = link.Parent == character
+                    and link.Name == "Torso"
+                    and target:IsA("Model")
+                    and target.Name == "TorsoAccessory"
+                    and target.Parent == morphs
+                    and owner and owner:IsA("ObjectValue")
+                    and (owner.Value == character or owner.Value == LP)
+
+                linkedArmor = linkedArmor or ownTorso
+                while cursor <= #queue and cursor <= 256 do
+                    local object = queue[cursor]; cursor += 1
+                    if not protectedAvatar(object, character) then
+                        if armorMarker(object) or (object == target and linkedArmor) then armorRoots[object] = true end
+                        add(object)
+                        if object:IsA("Model") or object:IsA("Folder") or object:IsA("Accessory") or object:IsA("BasePart") then
+                            for _, child in ipairs(object:GetChildren()) do
+                                if #queue >= 256 then break end
+                                queue[#queue + 1] = child
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    local function armorOwner(object, character)
+        local parent, found = object, false
+        if protectedAvatar(object, character) then return false end
+        while parent and parent ~= character do
+            if parent:IsA("Tool") then return false end
+            if armorRoots[parent] then return true end
+            if armorMarker(parent) then found = true end
+            parent = parent.Parent
+        end
+        return parent == character and found
+    end
+    local function applyArmor()
+        local ch = currentCharacter()
+        if (not armorId and not armorPink) or not ch then return end
+        collectArmor(ch)
+        table.clear(armorFailures); table.clear(armorParts)
+        local function armorWrite(object, property, value)
+            local ok, message = write(armorSaved, object, property, value)
+            if not ok and #armorFailures < 16 then
+                armorFailures[#armorFailures + 1] = object:GetFullName() .. "." .. property .. ": " .. tostring(message)
+            end
+        end
+        for object, parent in pairs(armorPbr) do
+            if not armorOwner(parent, ch) then
+                pcall(function() if object.Parent == nil and parent.Parent then object.Parent = parent end end)
+                armorPbr[object] = nil
+            end
+        end
+        for object in pairs(armorSaved) do
+            if not armorOwner(object, ch) then
+                local single = {[object] = armorSaved[object]}; restore(single); armorSaved[object] = nil
+            end
+        end
+        for part, list in pairs(overlays) do
+            if not armorOwner(part, ch) then
+                for _, item in ipairs(list) do item:Destroy() end
+                overlays[part] = nil
+            end
+        end
+        for _, object in ipairs(armorCandidates) do
+            if armorOwner(object, ch) and not object:GetAttribute("BysterArmorOverlay") then
+                if object:IsA("MeshPart") then armorWrite(object, "TextureID", armorPink and "" or armorId)
+                elseif object:IsA("SpecialMesh") then
+                    armorWrite(object, "TextureId", armorPink and "" or armorId); armorWrite(object, "VertexColor", Vector3.new(1, 1, 1))
+                elseif object:IsA("Decal") or object:IsA("Texture") then
+                    if not armorPink then armorWrite(object, "Texture", armorId) end
+                    armorWrite(object, "Transparency", armorPink and 1 or 0)
+                    armorWrite(object, "Color3", Color3.new(1, 1, 1))
+                elseif object:IsA("SurfaceAppearance") then
+                    -- ColorMap may be write-restricted and overrides MeshPart.TextureID.
+                    -- Preserve the original object off-tree instead of destroying/cloning it.
+                    local parent = object.Parent
+                    local ok, message = pcall(function() object.Parent = nil end)
+                    if ok then armorPbr[object] = parent
+                    elseif #armorFailures < 16 then armorFailures[#armorFailures + 1] = object:GetFullName() .. ": " .. tostring(message) end
+                end
+                if object:IsA("BasePart") then
+                    armorParts[object] = true
+                    armorWrite(object, "Color", armorPink and armorColorAt(armorColorName, os.clock()) or Color3.new(1, 1, 1))
+                    armorWrite(object, "Material", Enum.Material.SmoothPlastic)
+                    armorWrite(object, "Reflectance", 0)
+                end
+                if not armorPink and object:IsA("BasePart") and not overlays[object] then
+                    -- Overlay also works when imported/PBR texture properties are write-restricted.
+                    local list = {}; overlays[object] = list
+                    for _, face in ipairs(Enum.NormalId:GetEnumItems()) do
+                        local overlay = Instance.new("Texture")
+                        overlay.Name = "BysterArmorTexture"; overlay:SetAttribute("BysterArmorOverlay", true)
+                        overlay.Face = face; overlay.Texture = armorId
+                        overlay.StudsPerTileU = math.max(object.Size.X, object.Size.Z, 0.1)
+                        overlay.StudsPerTileV = math.max(object.Size.Y, 0.1)
+                        overlay.Parent = object; list[#list + 1] = overlay
+                    end
+                end
+            end
+        end
+    end
+    local function mapContext(object)
+        local parent, sector, protected, decorative = object, false, false, false
+        local anchored = false
+        while parent and parent ~= workspace do
+            local name = normalized(parent.Name)
+            if name == "sector3" then sector = true end
+            if name:find("sign", 1, true) or name:find("warning", 1, true) or name:find("screen", 1, true)
+                or name:find("door", 1, true) or name:find("button", 1, true) or name:find("shop", 1, true)
+                or name:find("sahura", 1, true) or name:find("byster", 1, true) then protected = true end
+            if name:find("wall", 1, true) or name:find("floor", 1, true) or name:find("ceiling", 1, true)
+                or name:find("decor", 1, true) or name:find("trim", 1, true) or name:find("pipe", 1, true) then decorative = true end
+            if parent:IsA("BasePart") then
+                anchored = parent.Anchored
+                if parent:FindFirstChildWhichIsA("ProximityPrompt", true) or parent:FindFirstChildWhichIsA("ClickDetector", true)
+                    or parent:FindFirstChildWhichIsA("SurfaceGui", true) or parent:FindFirstChildWhichIsA("BillboardGui", true) then protected = true end
+            end
+            if parent:IsA("Tool") or parent:IsA("Accessory") or parent:IsA("Camera")
+                or (parent:IsA("Model") and parent:FindFirstChildOfClass("Humanoid")) then return false, sector, decorative end
+            parent = parent.Parent
+        end
+        return parent == workspace and anchored and not protected, sector, decorative
+    end
+    local function applyMapObject(object)
+        local allowed, sector, decorative = mapContext(object)
+        if not allowed then return end
+        if activeLevel >= 1 and object:IsA("BasePart") then write(mapSaved, object, "CastShadow", false) end
+        if activeLevel >= 2 then
+            if object:IsA("BasePart") then
+                if object.Material ~= Enum.Material.Neon and object.Material ~= Enum.Material.Glass then
+                    write(mapSaved, object, "Material", Enum.Material.SmoothPlastic)
+                end
+                write(mapSaved, object, "Reflectance", 0)
+            elseif object:IsA("ParticleEmitter") or object:IsA("Trail") or object:IsA("Beam")
+                or object:IsA("Smoke") or object:IsA("Fire") or object:IsA("Sparkles") then
+                write(mapSaved, object, "Enabled", false)
+            end
+        end
+        local strip = activeLevel >= 2 or (activeSector and sector and decorative)
+        if strip then
+            if object:IsA("Texture") or object:IsA("Decal") then write(mapSaved, object, "Transparency", 1)
+            elseif object:IsA("MeshPart") then write(mapSaved, object, "TextureID", "")
+            elseif object:IsA("SpecialMesh") then write(mapSaved, object, "TextureId", "") end
+        end
+    end
+    local function apply()
+        local ch = currentCharacter()
+        local pink = config.armorColorOn == true
+        local colorName = normalizeArmorColor(config.armorColor)
+        local id = not pink and config.armorTextureOn and textureId(config.armorTextureId) or nil
+        local nextArmorKey = tostring(config.armorTextureOn) .. ":" .. tostring(id) .. ":color=" .. tostring(pink) .. ":" .. colorName
+        if nextArmorKey ~= armorKey or ch ~= armorCharacter then
+            clearArmor(); armorId, armorPink, armorKey, armorCharacter = id, pink, nextArmorKey, ch
+            armorColorName = colorName
+            armorLoad = pink and ("not required (" .. colorName .. " color)") or not config.armorTextureOn and "off" or not id and "invalid image ID" or "loading"
+            if id then
+                local token = armorLoadGeneration
+                task.spawn(function()
+                    local result = "preload returned without asset status"
+                    local ok, message = pcall(function()
+                        game:GetService("ContentProvider"):PreloadAsync({id}, function(_, status) result = tostring(status) end)
+                    end)
+                    if token == armorLoadGeneration then armorLoad = ok and result or ("load error: " .. tostring(message)) end
+                end)
+            end
+            applyArmor()
+        end
+        local level = math.clamp(math.floor(tonumber(config.fpsBoost) or 0), 0, 2)
+        local sector = config.sector3Textures == true
+        local key = tostring(level) .. ":" .. tostring(sector)
+        if key == mapKey then return end
+        generation += 1
+        local token = generation
+        restore(mapSaved); table.clear(queue)
+        activeLevel, activeSector, mapKey = level, sector, key
+        sectorCount, changedCount = 0, 0
+        if level == 0 and not sector then return end
+        if level >= 1 then write(mapSaved, game:GetService("Lighting"), "GlobalShadows", false) end
+        task.spawn(function()
+            for index, object in ipairs(workspace:GetDescendants()) do
+                if token ~= generation or stopped then return end
+                if normalized(object.Name) == "sector3" then sectorCount += 1 end
+                pcall(applyMapObject, object)
+                if index % 200 == 0 then task.wait() end
+            end
+        end)
+    end
+    trackConn(workspace.DescendantAdded:Connect(function(object)
+        if activeLevel > 0 or activeSector then queue[#queue + 1] = object end
+    end))
+    trackConn(RunService.Heartbeat:Connect(function()
+        if stopped then return end
+        for _ = 1, math.min(#queue, 100) do
+            local object = table.remove(queue)
+            if object.Parent then
+                if normalized(object.Name) == "sector3" then sectorCount += 1 end
+                pcall(applyMapObject, object)
+            end
+        end
+        if (config.armorTextureOn or config.armorColorOn) and os.clock() - lastArmor >= 1 then
+            lastArmor = os.clock(); apply(); pcall(applyArmor)
+        end
+        local now = os.clock()
+        if armorPink and config.armorColorOn and currentCharacter() == armorCharacter
+            and #armorColors[armorColorName] > 1 and now - lastArmorColor >= 1 / 30 then
+            lastArmorColor = now
+            local color = armorColorAt(armorColorName, now)
+            for part in pairs(armorParts) do
+                if part.Parent and armorOwner(part, armorCharacter) then
+                    write(armorSaved, part, "Color", color)
+                end
+            end
+        end
+    end))
+    local function cleanup()
+        generation += 1; restore(mapSaved); clearArmor(); table.clear(queue)
+        activeLevel, activeSector, armorId, armorPink, mapKey, armorKey = 0, false, nil, false, nil, nil
+    end
+    local function report()
+        local count = 0; for _ in pairs(armorParts) do count += 1 end
+        local pbrCount, hidden = 0, 0
+        for _ in pairs(armorPbr) do pbrCount += 1 end
+        local details = {}
+        for part in pairs(armorParts) do
+            if part.Transparency >= 1 or part.LocalTransparencyModifier >= 1 then hidden += 1 end
+            if #details < 12 then details[#details + 1] = part:GetFullName() .. " [" .. part.ClassName .. "]" end
+        end
+        for _, text in ipairs(armorReferences) do details[#details + 1] = "Reference: " .. text end
+        if count == 0 and (config.armorTextureOn or config.armorColorOn) then
+            details[#details + 1] = "No recognized armor geometry. Character children:"
+            local ch = currentCharacter()
+            for index, object in ipairs(ch and ch:GetChildren() or {}) do
+                if index > 32 then break end
+                details[#details + 1] = object.Name .. " [" .. object.ClassName .. "]"
+            end
+        end
+        return string.format("FPS level=%d; modified properties=%d; Sector 3 roots=%d (exact hierarchy name, no coordinate guess); armor parts=%d; texture=%s; image load=%s; preserved PBR=%d; hidden parts=%d; write errors=%d",
+            activeLevel, changedCount, sectorCount, count, armorPink and armorColorName or armorId or "off/invalid ID", armorLoad, pbrCount, hidden, #armorFailures)
+            .. "\n" .. table.concat(details, "\n") .. (#armorFailures > 0 and ("\n" .. table.concat(armorFailures, "\n")) or "")
+    end
+    return {apply = apply, cleanup = cleanup, report = report,
+        armorColorList = armorColorList, normalizeArmorColor = normalizeArmorColor, armorColorAt = armorColorAt}
+end)()
+
 local C = (function()
 local okBuild, built = pcall(function()
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -12652,16 +13605,16 @@ local Config = {
 	ClientName = "BysterHub",
 	GradientSpeed = 1.6,
 	AnimateGradients = true,
-	MasterEnabled = true,
+	MasterEnabled = false,
 	ThemeIndex = 1,
 	Motion = true,
 	Widgets = {
 		Watermark = false,
-		ArrayList = true,
-		Keybinds = true,
-		KillFeed = true,
-		TargetHUD = true,
-		Keystrokes = true,
+		ArrayList = false,
+		Keybinds = false,
+		KillFeed = false,
+		TargetHUD = false,
+		Keystrokes = false,
 	},
 	Colors = {
 		PurpleDark = Themes[1].dark,
@@ -14692,7 +15645,6 @@ local function creditLocalKill(char, plr, hum)
 		if char then creditedKills[char] = true end
 		if hum then localGunHitAt[hum] = nil end
 		pushLocalKill(victimNameFor(char, plr))
-		if teamKillHook then pcall(teamKillHook, teamKillHintOf(plr, char, hum)) end
 	end
 end
 
@@ -14836,6 +15788,7 @@ applyState = function()
     config.showFov = state.showFov and true or false
     config.wallCheck = state.wallCheck ~= false
     config.teamCheck = state.teamCheck and true or false
+    config.targetTeams = type(state.targetTeams) == "table" and table.clone(state.targetTeams) or {}
     config.includeNPCs = state.includeNPCs and true or false
     config.targetSCPs = state.targetSCPs and true or false
     config.targetPart = tostring(state.targetPart or "Auto")
@@ -14864,6 +15817,7 @@ applyState = function()
     config.team = state.team and true or false
     config.flower = state.flower and true or false
     config.espTeamCheck = state.espTeamCheck and true or false
+    config.espTeams = type(state.espTeams) == "table" and table.clone(state.espTeams) or {}
     config.espMaxDistance = math.clamp(tonumber(state.espMaxDistance) or 900, 50, 5000)
     config.espSpin = math.clamp(tonumber(state.espSpin) or 0, 0, 720)
     config.chams = state.chams and true or false
@@ -14959,11 +15913,23 @@ applyState = function()
     local wasFall = config.fallReducer
     config.fallReducer = state.fallReducer and true or false
     if config.fallReducer and not wasFall then F.updateFallParams() end
+    local wasAutoBuy = config.autoBuy
     config.autoBuy = state.autoBuy and true or false
     config.autoBuyItem = tostring(state.autoBuyItem or "M9")
+    config.autoBuyItems = type(state.autoBuyItems) == "table" and table.clone(state.autoBuyItems) or {config.autoBuyItem}
+    config.autoBuyArmor = state.autoBuyArmor == true
+    config.autoBuyDistance = state.autoBuyDistance ~= false
+    config.armorTextureOn = state.armorTextureOn == true
+    config.armorTextureId = tostring(state.armorTextureId or "")
+    config.armorColorOn = state.armorColorOn == true
+    config.armorColor = ClientVisuals.normalizeArmorColor(state.armorColor)
+    config.fpsBoost = math.clamp(math.floor(tonumber(state.fpsBoost) or 0), 0, 2)
+    config.sector3Textures = state.sector3Textures == true
+    ClientVisuals.apply()
     config.autoHatch = state.autoHatch and true or false
     config.interactHack = state.interactHack and true or false
     config.interactPrompt = state.interactPrompt and true or false
+    if config.autoBuy and not wasAutoBuy then F.buyQueue.step(os.clock()) end
     F.refreshCollision()
     -- spoof stays armed whenever the humanoid spoof option is on
     walkSpoofOn = config.spoof
@@ -15052,10 +16018,12 @@ end
 -- Called from inside the BysterFX __namecall wrapper: pure Lua only,
 -- no Instance method calls and no pcall/executor APIs.
 local function aimRewriteFireServer(payload, muzzle, hitPart, payloadIndex, argCount)
+    gunPayloads += 1
     if not enabled or not aimRayReady or config.raySpoof == false then return nil end
     local target = currentTarget
     local plan = aimRayCache
-    if not target or not plan or not plan.valid or not plan.clear or not plan.part then
+    if not target or not plan or not plan.valid or not plan.clear or not plan.part
+        or plan.live == false or os.clock() > (plan.expiresAt or -1) then
         return nil
     end
     if payloadAlignedWithPlan(payload, hitPart, plan) then
@@ -15088,13 +16056,17 @@ local function flushPendingLogs()
 end
 
 local scpEspAt = 0
+local espBindName = "SCP_SakuraESP_FinalProjection"
+RunService:BindToRenderStep(espBindName, espProjection.Priority, function(dt)
+    if stopped then return end
+    espAngle = (espAngle + (tonumber(config.espSpin) or 90) * (dt or 0)) % 360
+    pcall(updateESP, dt or 0)
+end)
 renderConn = RunService.RenderStepped:Connect(function(dt)
     if stopped then return end
     flushPendingLogs()
     if os.clock() - guardRefsAt >= 1 then refreshGuardRefs() end
     dt = dt or 0
-    espAngle = (espAngle + (tonumber(config.espSpin) or 90) * dt) % 360
-    pcall(updateESP, dt)
     pcall(updateChams, dt)
     if os.clock() - scpEspAt >= 0.5 then
         scpEspAt = os.clock()
@@ -15103,6 +16075,7 @@ renderConn = RunService.RenderStepped:Connect(function(dt)
     if config.weaponSkin then pcall(F.applyWeaponSkins, false) end
     if menuTick then pcall(menuTick, dt) end
     if not enabled then
+        aimMotion.clear()
         currentTarget = nil
         aimRayCache = nil
         aimRayReady = false
@@ -15124,6 +16097,7 @@ renderConn = RunService.RenderStepped:Connect(function(dt)
         toolEquipped = okT and toolNow ~= nil
     end
     local ok, target = pcall(findTarget)
+    if not ok then aimSelectionStats.error = tostring(target) end
     currentTarget = ok and target or nil
     aimRayCache = nil
     aimRayReady = false
@@ -15131,15 +16105,18 @@ renderConn = RunService.RenderStepped:Connect(function(dt)
     camRef = nil
     if currentTarget then
         local okRay, ray = pcall(computeAimRay, currentTarget)
+        if not okRay then aimSelectionStats.error = tostring(ray) end
         if okRay and ray then
+            ray = aimMotion.publish(ray, currentTarget, workspace.CurrentCamera)
             aimRayCache = ray
-            aimRayReady = ray.valid and ray.clear and toolEquipped
+            aimRayReady = ray.valid and ray.clear and ray.live == true and toolEquipped
             if config.raySpoof ~= false and aimRayReady then
                 spoofRay = ray
                 camRef = workspace.CurrentCamera
             end
         end
     end
+    if not aimRayReady then aimMotion.clear() end
     env.SCP_AIM_RAY = spoofRay
     env.SCP_AIM_CAM = camRef
     updateIndicator(currentTarget)
@@ -15176,6 +16153,7 @@ setSilent = function(on, doLog)
         end
     else
         enabled = false
+        aimMotion.clear()
         currentTarget = nil
         aimRayCache = nil
         aimRayReady = false
@@ -15413,6 +16391,22 @@ function api.report()
     out[#out + 1] = string.format("enabled=%s fovPx=%d radiusPx=%.0f teamCheck=%s wallCheck=%s includeNPCs=%s manual=%s",
         tostring(enabled), config.fovPx, fovRadiusPx(), tostring(config.teamCheck),
         tostring(config.wallCheck), tostring(config.includeNPCs), tostring(manualTarget))
+    out[#out + 1] = string.format("target=%s rayReady=%s rayValid=%s rayClear=%s rayLive=%s rayExpiresIn=%.3fs selectionError=%s",
+        tostring(currentTarget and currentTarget.name), tostring(aimRayReady),
+        tostring(aimRayCache and aimRayCache.valid), tostring(aimRayCache and aimRayCache.clear),
+        tostring(aimRayCache and aimRayCache.live), aimRayCache and (aimRayCache.expiresAt or 0) - os.clock() or 0,
+        tostring(aimSelectionStats.error))
+    out[#out + 1] = string.format("selection players=%d rejectedList=%d rejectedSameTeam=%d deadOrMissing=%d manual=%d hitboxFovDistanceOrWall=%d candidates=%d",
+        aimSelectionStats.players or 0, aimSelectionStats.teamList or 0, aimSelectionStats.sameTeam or 0,
+        aimSelectionStats.dead or 0, aimSelectionStats.manual or 0, aimSelectionStats.hitbox or 0, aimSelectionStats.candidates or 0)
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LP then
+            local allowed, explicit = selectedTeamAllows(config.targetTeams, player, player.Character)
+            local blocked = not allowed or (not explicit and config.teamCheck and sameTeam(player, player.Character))
+            out[#out + 1] = string.format("team player=%s resolved=%s explicit=%s allowed=%s", player.Name,
+                teamNameForFilter(player, player.Character), tostring(explicit), tostring(not blocked))
+        end
+    end
     out[#out + 1] = string.format("gunPayloads=%d redirected=%d shotsWithTarget=%d lastTarget=%s kick=%s guard=%d",
         gunPayloads, redirected, shotsWithTarget, tostring(lastTargetName), tostring(lastKick), guardBlocks)
     out[#out + 1] = string.format("speedOn=%s speed=%s realWS=%s spoofWS=%s spoofHits=%d cap=%d diag=%s",
@@ -15430,6 +16424,8 @@ end
 function api.stop()
     if stopped then return end
     stopped = true
+    aimMotion.clear()
+    RunService:UnbindFromRenderStep(espBindName)
     enabled = false
     currentTarget = nil
     diagGeneration = diagGeneration + 1
@@ -15459,6 +16455,8 @@ function api.stop()
     pcall(F.unfling)
     pcall(F.setFlingV2, false)
     pcall(F.restoreWeaponSkins)
+    if F.buyQueue then pcall(F.buyQueue.cleanup) end
+    pcall(ClientVisuals.cleanup)
     pcall(F.clearScpEsp)
     pcall(C.cleanup)
     pcall(HUD.cleanup)
@@ -16138,6 +17136,7 @@ end
 return {
     api = api,
     config = config,
+    teamNameForFilter = teamNameForFilter,
     state = state,
     applyState = applyState,
     stop = api.stop,
@@ -16149,6 +17148,7 @@ return {
     teleportSCPs = F.teleportSCPs,
     autoBuyList = F.autoBuyList,
     weaponSkinList = F.weaponSkinList,
+    weaponSkinTextures = F.weaponSkinTextures,
     skinMaterialList = F.skinMaterialList,
     tintList = F.tintList,
     cageList = C.cageList,
@@ -16162,6 +17162,7 @@ return {
     hudThemeList = HUD.themeList,
     AuraV2 = AuraV2,
     CameraFov = CameraFov,
+    clientVisuals = ClientVisuals,
     restoreWorld = restoreWorld,
     restoreFov = restoreFov,
     clearChams = clearChams,
@@ -16228,6 +17229,7 @@ local function engineApply()
     st.showFov = a.showFov == true
     st.wallCheck = a.wallCheck ~= false
     st.teamCheck = a.teamCheck == true
+    st.targetTeams = type(a.targetTeams) == "table" and table.clone(a.targetTeams) or {}
     st.includeNPCs = a.includeNPCs == true
     st.raySpoof = a.raySpoof ~= false
     st.indicator = a.indicator ~= false
@@ -16246,6 +17248,7 @@ local function engineApply()
     st.team = e.team == true
     st.flower = e.flower == true
     st.espTeamCheck = e.espTeamCheck == true
+    st.espTeams = type(e.espTeams) == "table" and table.clone(e.espTeams) or {}
     st.espMaxDistance = e.espMaxDistance
     st.espSpin = e.espSpin
     st.chams = e.chams == true
@@ -16283,6 +17286,15 @@ local function engineApply()
     st.fallReducer = ex.fallReducer == true
     st.autoBuy = ex.autoBuy == true
     st.autoBuyItem = tostring(ex.autoBuyItem or "M9")
+    st.autoBuyItems = type(ex.autoBuyItems) == "table" and table.clone(ex.autoBuyItems) or {st.autoBuyItem}
+    st.autoBuyArmor = ex.autoBuyArmor == true
+    st.autoBuyDistance = ex.autoBuyDistance ~= false
+    st.armorTextureOn = ex.armorTextureOn == true
+    st.armorTextureId = tostring(ex.armorTextureId or "")
+    st.armorColorOn = ex.armorColorOn == true
+    st.armorColor = ENGINE.clientVisuals.normalizeArmorColor(ex.armorColor)
+    st.fpsBoost = wx.fpsBoost or 0
+    st.sector3Textures = wx.sector3Textures == true
     st.autoHatch = ex.autoHatch == true
     st.interactHack = ex.interactHack == true
     st.interactPrompt = ex.interactPrompt == true
@@ -16333,8500 +17345,6 @@ end
 
 
 
--- BEGIN EMBEDDED QUEST SCRIPTS (auto-generated; edit roblox\scp_boss_arena.lua / scp_quest_coins.lua then rebuild)
---==============================================================
-local QUEST_BOSS_SOURCE = [=[
---[[
-    SCP: Roleplay — local arena "DEVOURER" (boss fight)
-    ------------------------------------------------------------
-    Standalone LocalScript / executor script. Everything is created LOCALLY ONLY:
-      • arena far outside the map: (820, 80, -420), 180×180 platform;
-      • monster: 25000 HP, model 1.5× larger, 6 eyes, toothed maw,
-        horns, ribs, claws, tentacles; 3 phases as HP drops;
-      • damage to the boss is dealt while holding LMB or RMB and aiming at it:
-        every hit deals 20 HP; if neither button is held, there is no damage;
-      • boss summons minions: 20000 / 15000 / 5000 HP — 3 small ones each
-        (100 HP); 1000 HP — one big one (500 HP, slightly below the boss);
-      • 16 attacks: 6 basic (slam, wave, jump-charge, shoulder charge,
-        fireball, volley) + 10 new: stomp, circle swipe, rage flurry,
-        double wave, rock projectile, earth split, scream wave, plus
-        aerial attacks (unlocked at HP <= 15000): meteor (huge fireball
-        from the sky), fire rain and boss dive;
-        ground impacts shake the camera and throw up chunks of earth;
-      • boss death: a black beam from the sky pierces it, the Devourer vanishes;
-      • F6 — teleport to the arena / back via the same safe route.
-
-    Teleport is taken from the advancedTeleport scheme (message.txt):
-      descend to y = -80 with blocks underfoot → travel along XZ under the map →
-      ascend to the target. Step 4.5, delay 0.1, 4×1×4 blocks last 5 seconds.
-
-    Controls:
-      F6 or the "ARENA" button — teleport there/back
-      Hold LMB or RMB while aiming at the monster — deal damage
-]]--
-
-local Players = game:GetService("Players")
-local RunService = game:GetService("RunService")
-local UserInputService = game:GetService("UserInputService")
-local TweenService = game:GetService("TweenService")
-local Workspace = game:GetService("Workspace")
-
-local LP = Players.LocalPlayer
-local PLAYER_GUI = LP:WaitForChild("PlayerGui")
-
-local ARENA_CENTER = Vector3.new(820, 80, -420)
-local ARENA_TOP = 80
-local ARENA_HALF = 88
-local ARENA_FLOOR_SIZE = 180
-local SPAWN_PAD = Vector3.new(ARENA_CENTER.X, ARENA_TOP + 3.2, ARENA_CENTER.Z + 48)
-local RETURN_PAD = Vector3.new(ARENA_CENTER.X, ARENA_TOP + 3.2, ARENA_CENTER.Z - 9)
-
-local CONFIG = {
-    Arena = {
-        Center = ARENA_CENTER,
-        TopY = ARENA_TOP,
-        Half = ARENA_HALF,
-        SpawnPad = SPAWN_PAD,
-        ReturnPad = RETURN_PAD,
-        BossHome = Vector3.new(ARENA_CENTER.X, ARENA_TOP, ARENA_CENTER.Z - 18),
-        BossClampRadius = 62,
-        PlayerInsideRadius = 96,
-        SafeFloorY = ARENA_TOP - 22,
-    },
-    Teleport = {
-        MidY = -80,
-        Step = 4.5,
-        Delay = 0.1,
-        BlockSize = 4,
-        BlockLife = 5,
-        LandOffset = 3.2,
-    },
-    Player = {
-        MaxHP = 100,
-        BulletDamage = 20,
-        InvulnTime = 0.6,
-        HeavyHitGrace = 1.25,
-        ThrowPower = 92,
-    },
-    Monster = {
-        MaxHP = 25000,
-        Scale = 1.5,
-        HitRadius = 11.5,
-        HitHeight = 31,
-        DeathTime = 2.8,
-        MoveSpeed = 14,
-        SlamDamage = 30,
-        SlamRadius = 19,
-        SlamWindup = 2.0,
-        LungeDamage = 38,
-        LungeRadius = 11,
-        LungeWindup = 2.0,
-        ShockDamage = 24,
-        ShockRadius = 40,
-        ShockWindup = 2.2,
-        FireballDamage = 26,
-        FireballRadius = 16,
-        FireballSpeed = 86,
-        FireballWindup = 1.4,
-        FireballCooldown = 2.1,
-        VolleyCount = 3,
-        VolleySpread = 0.36,
-        VolleyDamage = 20,
-        VolleyRadius = 14,
-        VolleySpeed = 78,
-        VolleyWindup = 1.8,
-        VolleyCooldown = 3.8,
-        ChargeDamage = 34,
-        ChargeRadius = 16,
-        ChargeSpeed = 88,
-        ChargeRange = 78,
-        ChargeWindup = 2.4,
-        ChargeCooldown = 3.4,
-        RecoverTime = 1.3,
-        RespawnTime = 9,
-        -- New attacks (10 types)
-        AirUnlockHP = 15000,
-        StompDamage = 24,
-        StompRadius = 15,
-        StompWindup = 2.0,
-        StompCooldown = 2.2,
-        SweepDamage = 30,
-        SweepRadius = 19,
-        SweepAngle = 2.1,
-        SweepWindup = 2.0,
-        SweepCooldown = 3.2,
-        FrenzyDamage = 16,
-        FrenzyRadius = 12,
-        FrenzyWindup = 1.8,
-        FrenzyCooldown = 5.0,
-        DoubleWaveDamage = 20,
-        DoubleWaveRadius = 34,
-        DoubleWaveWindup = 2.2,
-        DoubleWaveCooldown = 5.0,
-        DoubleWaveGap = 0.45,
-        RockDamage = 28,
-        RockRadius = 10,
-        RockSpeed = 70,
-        RockWindup = 2.0,
-        RockCooldown = 3.6,
-        RuptureDamage = 26,
-        RuptureRadius = 9,
-        RuptureWindup = 2.4,
-        RuptureCooldown = 4.0,
-        RuptureTravel = 1.6, -- seconds for a full-length wave
-        RuptureLength = 60,
-        MeteorDamage = 40,
-        MeteorRadius = 24,
-        MeteorSpeed = 52,
-        MeteorWindup = 2.8,
-        MeteorCooldown = 8.0,
-        RainCount = 6,
-        RainDamage = 18,
-        RainRadius = 9,
-        RainSpeed = 48,
-        RainWindup = 4.0,
-        RainCooldown = 8.0,
-        DiveDamage = 36,
-        DiveRadius = 18,
-        DiveWindup = 2.4,
-        DiveCooldown = 7.0,
-        ScreamDamage = 22,
-        ScreamRadius = 44,
-        ScreamWindup = 2.6,
-        ScreamCooldown = 9.0,
-    },
-    Minions = {
-        SmallHP = 100,
-        BigHP = 500,
-        SmallDamage = 9,
-        BigDamage = 20,
-        SmallSpeed = 14,
-        BigSpeed = 7.6,
-        SmallRadius = 4.4,
-        BigRadius = 9.4,
-        SmallWindup = 0.55,
-        BigWindup = 0.9,
-        SmallHitRadius = 4.2,
-        SmallHitHeight = 16,
-        BigHitRadius = 9.6,
-        BigHitHeight = 36,
-        BigScale = 1.42,
-        SmallScale = 0.5,
-    },
-    KeyToggle = Enum.KeyCode.F6,
-}
-
---==============================================================
--- Small utilities
---==============================================================
-local function newPart(parent, props)
-    local p = Instance.new(props.Class or "Part")
-    p.Anchored = true
-    p.CanCollide = props.Collide == true
-    p.CanTouch = false
-    p.CanQuery = false
-    p.Massless = true
-    p.TopSurface = Enum.SurfaceType.Smooth
-    p.BottomSurface = Enum.SurfaceType.Smooth
-    p.Material = props.Material or Enum.Material.SmoothPlastic
-    p.Color = props.Color or Color3.fromRGB(255, 255, 255)
-    p.Transparency = props.Transparency or 0
-    p.Size = props.Size or Vector3.one
-    p.CFrame = props.CFrame or CFrame.new()
-    if props.Shape then p.Shape = props.Shape end
-    if props.Name then p.Name = props.Name end
-    if props.CastShadow ~= nil then p.CastShadow = props.CastShadow end
-    if props.Reflectance then p.Reflectance = props.Reflectance end
-    p.Parent = parent
-    return p
-end
-
-local function block(parent, size, cf, color, material, extra)
-    local props = extra or {}
-    props.Size = size
-    props.CFrame = cf
-    props.Color = color
-    props.Material = material
-    return newPart(parent, props)
-end
-
-local function ball(parent, size, cf, color, material, extra)
-    local props = extra or {}
-    props.Size = size
-    props.CFrame = cf
-    props.Color = color
-    props.Material = material
-    props.Shape = Enum.PartType.Ball
-    return newPart(parent, props)
-end
-
-local function cylBetween(parent, a, b, diameter, color, material, extra)
-    local mid = (a + b) * 0.5
-    local len = (b - a).Magnitude
-    if len < 0.01 then len = 0.01 end
-    local cf = CFrame.lookAt(mid, b) * CFrame.Angles(0, math.pi * 0.5, 0)
-    local props = extra or {}
-    props.Size = Vector3.new(len, diameter, diameter)
-    props.CFrame = cf
-    props.Color = color
-    props.Material = material
-    props.Shape = Enum.PartType.Cylinder
-    return newPart(parent, props)
-end
-
-local function wedge(parent, size, cf, color, material, extra)
-    local props = extra or {}
-    props.Class = "WedgePart"
-    props.Size = size
-    props.CFrame = cf
-    props.Color = color
-    props.Material = material
-    return newPart(parent, props)
-end
-
-local function lerpNumber(a, b, t)
-    return a + (b - a) * t
-end
-
-local function lerpAngle(a, b, t)
-    local diff = ((b - a + math.pi) % (math.pi * 2)) - math.pi
-    return a + diff * t
-end
-
-local function clampToArena(pos, radius)
-    local dx = pos.X - ARENA_CENTER.X
-    local dz = pos.Z - ARENA_CENTER.Z
-    local d = math.sqrt(dx * dx + dz * dz)
-    if d > radius and d > 0.001 then
-        local k = radius / d
-        return Vector3.new(ARENA_CENTER.X + dx * k, pos.Y, ARENA_CENTER.Z + dz * k)
-    end
-    return pos
-end
-
-local function flatDist(a, b)
-    local dx = a.X - b.X
-    local dz = a.Z - b.Z
-    return math.sqrt(dx * dx + dz * dz)
-end
-
-local rootCacheChar, rootCacheRoot, rootCacheHum
-local function getRoot()
-    local char = LP.Character
-    if not char then return nil, nil, nil end
-    if char ~= rootCacheChar or not rootCacheRoot or not rootCacheRoot.Parent then
-        rootCacheChar = char
-        rootCacheRoot = char:FindFirstChild("HumanoidRootPart")
-        rootCacheHum = char:FindFirstChildOfClass("Humanoid")
-    end
-    return rootCacheRoot, rootCacheHum, char
-end
-
--- Remove previous local copies (if the script was run again)
-for _, oldName in ipairs({ "SCP_BossArena_Local", "SCP_BossArena_UI" }) do
-    local old = Workspace:FindFirstChild(oldName)
-    if old then old:Destroy() end
-    local oldGui = PLAYER_GUI:FindFirstChild(oldName)
-    if oldGui then oldGui:Destroy() end
-end
-
--- Remove leftover blocks from previous teleports
-for _, child in ipairs(Workspace:GetChildren()) do
-    if child.Name == "BossArenaPath" or string.sub(child.Name, 1, 14) == "BossArenaPath_" then
-        pcall(function() child:Destroy() end)
-    end
-end
-
-local arenaFolder = Instance.new("Folder")
-arenaFolder.Name = "SCP_BossArena_Local"
-arenaFolder.Parent = Workspace
-
---==============================================================
--- Arena beyond the map
---==============================================================
-local arenaModel = Instance.new("Folder")
-arenaModel.Name = "Arena"
-arenaModel.Parent = arenaFolder
-
-local function floorDisc(parent, diameter, y, color, material, transparency, segments)
-    local part = newPart(parent, {
-        Shape = Enum.PartType.Cylinder,
-        Size = Vector3.new(0.12, diameter, diameter),
-        CFrame = CFrame.new(ARENA_CENTER.X, y, ARENA_CENTER.Z) * CFrame.Angles(0, 0, math.pi * 0.5),
-        Color = color,
-        Material = material,
-        Transparency = transparency or 0,
-    })
-    if segments then
-        pcall(function() part.CastShadow = false end)
-    end
-    return part
-end
-
-local function floorRing(parent, innerD, outerD, y, color, material, transparency)
-    floorDisc(parent, outerD, y, color, material, transparency)
-    floorDisc(parent, innerD, y + 0.022, Color3.fromRGB(21, 21, 25), Enum.Material.Slate, 0)
-end
-
-local function addFire(part, offset, rate, sizeMin, sizeMax, speedMin, speedMax, colorA, colorB, lightColor, lightRange, lightBrightness)
-    local att = Instance.new("Attachment")
-    att.Position = offset
-    att.Parent = part
-
-    local fire = Instance.new("ParticleEmitter")
-    fire.Name = "ArenaFire"
-    fire.Texture = "rbxasset://textures/particles/fire_main.dds"
-    fire.Color = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, colorA),
-        ColorSequenceKeypoint.new(0.55, colorB),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(30, 4, 4)),
-    })
-    fire.Size = NumberSequence.new({
-        NumberSequenceKeypoint.new(0, sizeMax),
-        NumberSequenceKeypoint.new(0.45, sizeMin * 0.75),
-        NumberSequenceKeypoint.new(1, sizeMin * 0.15),
-    })
-    fire.Transparency = NumberSequence.new({
-        NumberSequenceKeypoint.new(0, 0.25),
-        NumberSequenceKeypoint.new(0.35, 0.05),
-        NumberSequenceKeypoint.new(1, 1),
-    })
-    fire.Lifetime = NumberRange.new(0.45, 0.95)
-    fire.Rate = math.min(rate, 10)
-    fire.Speed = NumberRange.new(speedMin, speedMax)
-    fire.SpreadAngle = Vector2.new(16, 16)
-    fire.EmissionDirection = Enum.NormalId.Top
-    fire.LightEmission = 1
-    fire.LightInfluence = 0.15
-    fire.Rotation = NumberRange.new(0, 360)
-    fire.RotSpeed = NumberRange.new(-90, 90)
-    fire.Parent = att
-
-    if lightColor then
-        local light = Instance.new("PointLight")
-        light.Color = lightColor
-        light.Range = math.min(lightRange or 20, 20)
-        light.Brightness = math.min(lightBrightness or 1.8, 1.8)
-        light.Shadows = false
-        light.Parent = part
-    end
-    return att
-end
-
--- Main slab and the "floating" rock beneath it
-block(arenaModel, Vector3.new(ARENA_FLOOR_SIZE, 10, ARENA_FLOOR_SIZE),
-    CFrame.new(ARENA_CENTER.X, ARENA_TOP - 5, ARENA_CENTER.Z),
-    Color3.fromRGB(24, 25, 30), Enum.Material.Basalt, { Collide = true, Name = "FloorSlab" })
-
-block(arenaModel, Vector3.new(164, 14, 164), CFrame.new(ARENA_CENTER.X, ARENA_TOP - 17, ARENA_CENTER.Z),
-    Color3.fromRGB(18, 18, 22), Enum.Material.Rock, { CastShadow = false })
-block(arenaModel, Vector3.new(128, 20, 128), CFrame.new(ARENA_CENTER.X + 4, ARENA_TOP - 34, ARENA_CENTER.Z - 3),
-    Color3.fromRGB(15, 15, 19), Enum.Material.Rock, { CastShadow = false })
-block(arenaModel, Vector3.new(84, 24, 84), CFrame.new(ARENA_CENTER.X - 6, ARENA_TOP - 56, ARENA_CENTER.Z + 5),
-    Color3.fromRGB(12, 12, 16), Enum.Material.Rock, { CastShadow = false })
-block(arenaModel, Vector3.new(38, 28, 38), CFrame.new(ARENA_CENTER.X + 2, ARENA_TOP - 82, ARENA_CENTER.Z - 2),
-    Color3.fromRGB(10, 10, 14), Enum.Material.Rock, { CastShadow = false })
-
--- Floor pattern: rings and seal
-local TOP = ARENA_TOP
-floorDisc(arenaModel, 150, TOP + 0.07, Color3.fromRGB(20, 21, 26), Enum.Material.Slate, 0)
-floorRing(arenaModel, 121, 130, TOP + 0.10, Color3.fromRGB(212, 42, 34), Enum.Material.Neon, 0.12)
-floorRing(arenaModel, 104, 111, TOP + 0.13, Color3.fromRGB(96, 22, 22), Enum.Material.Neon, 0.35)
-floorRing(arenaModel, 70, 77, TOP + 0.14, Color3.fromRGB(230, 55, 38), Enum.Material.Neon, 0.08)
-floorRing(arenaModel, 43, 48, TOP + 0.15, Color3.fromRGB(170, 34, 28), Enum.Material.Neon, 0.16)
-
--- Inner cross and 16 seal rays
-for i = 0, 15 do
-    local a = i * (math.pi * 2 / 16)
-    local r = i % 2 == 0 and 49 or 43
-    local len = i % 2 == 0 and 30 or 22
-    local px = ARENA_CENTER.X + math.cos(a) * r
-    local pz = ARENA_CENTER.Z + math.sin(a) * r
-    local bar = block(arenaModel, Vector3.new(i % 2 == 0 and 1.5 or 0.8, 0.1, len),
-        CFrame.new(px, TOP + 0.13, pz) * CFrame.Angles(0, math.pi * 0.5 - a, 0),
-        Color3.fromRGB(205, 40, 34), Enum.Material.Neon, { Transparency = i % 2 == 0 and 0.2 or 0.35 })
-    bar.CastShadow = false
-
-    if i % 4 == 0 then
-        local tipX = ARENA_CENTER.X + math.cos(a) * 67
-        local tipZ = ARENA_CENTER.Z + math.sin(a) * 67
-        block(arenaModel, Vector3.new(3.2, 0.12, 3.2),
-            CFrame.new(tipX, TOP + 0.13, tipZ) * CFrame.Angles(0, math.pi * 0.25 - a, 0),
-            Color3.fromRGB(255, 92, 36), Enum.Material.Neon, { Transparency = 0.05 })
-    end
-end
-
--- Central star under the monster
-for i = 0, 7 do
-    local a = i * (math.pi / 4)
-    local px = ARENA_CENTER.X + math.cos(a) * 21
-    local pz = ARENA_CENTER.Z + math.sin(a) * 21
-    block(arenaModel, Vector3.new(0.9, 0.11, 42),
-        CFrame.new(px, TOP + 0.15, pz) * CFrame.Angles(0, math.pi * 0.5 - a, 0),
-        Color3.fromRGB(160, 28, 24), Enum.Material.Neon, { Transparency = 0.28 })
-end
-
--- Dark metal plates around the perimeter
-for _, side in ipairs({ -1, 1 }) do
-    block(arenaModel, Vector3.new(ARENA_HALF * 2, 0.8, 4),
-        CFrame.new(ARENA_CENTER.X, TOP + 0.35, ARENA_CENTER.Z + side * (ARENA_HALF - 2.4)),
-        Color3.fromRGB(45, 46, 54), Enum.Material.DiamondPlate, { Transparency = 0.05 })
-    block(arenaModel, Vector3.new(4, 0.8, ARENA_HALF * 2),
-        CFrame.new(ARENA_CENTER.X + side * (ARENA_HALF - 2.4), TOP + 0.38, ARENA_CENTER.Z),
-        Color3.fromRGB(45, 46, 54), Enum.Material.DiamondPlate, { Transparency = 0.05 })
-end
-
--- Invisible walls so you cannot fly/fall off the arena
-for _, side in ipairs({ -1, 1 }) do
-    block(arenaModel, Vector3.new(ARENA_HALF * 2 + 4, 42, 2),
-        CFrame.new(ARENA_CENTER.X, TOP + 21, ARENA_CENTER.Z + side * (ARENA_HALF + 1)),
-        Color3.fromRGB(5, 5, 8), Enum.Material.ForceField, { Collide = true, Transparency = 1, CastShadow = false })
-    block(arenaModel, Vector3.new(2, 42, ARENA_HALF * 2 + 4),
-        CFrame.new(ARENA_CENTER.X + side * (ARENA_HALF + 1), TOP + 21, ARENA_CENTER.Z),
-        Color3.fromRGB(5, 5, 8), Enum.Material.ForceField, { Collide = true, Transparency = 1, CastShadow = false })
-end
-
--- Visible iron railing outside the walls
-for _, side in ipairs({ -1, 1 }) do
-    local zEdge = ARENA_CENTER.Z + side * (ARENA_HALF + 1.6)
-    block(arenaModel, Vector3.new(ARENA_HALF * 2 + 6, 0.8, 0.8),
-        CFrame.new(ARENA_CENTER.X, TOP + 4.2, zEdge), Color3.fromRGB(58, 52, 56), Enum.Material.CorrodedMetal)
-    block(arenaModel, Vector3.new(ARENA_HALF * 2 + 6, 0.5, 0.5),
-        CFrame.new(ARENA_CENTER.X, TOP + 2.1, zEdge), Color3.fromRGB(44, 40, 44), Enum.Material.CorrodedMetal)
-    for i = -4, 4 do
-        block(arenaModel, Vector3.new(0.9, 8.5, 0.9),
-            CFrame.new(ARENA_CENTER.X + i * 21, TOP + 4.2, zEdge), Color3.fromRGB(64, 58, 60), Enum.Material.CorrodedMetal)
-    end
-
-    local xEdge = ARENA_CENTER.X + side * (ARENA_HALF + 1.6)
-    block(arenaModel, Vector3.new(0.8, 0.8, ARENA_HALF * 2 + 6),
-        CFrame.new(xEdge, TOP + 4.2, ARENA_CENTER.Z), Color3.fromRGB(58, 52, 56), Enum.Material.CorrodedMetal)
-    block(arenaModel, Vector3.new(0.5, 0.5, ARENA_HALF * 2 + 6),
-        CFrame.new(xEdge, TOP + 2.1, ARENA_CENTER.Z), Color3.fromRGB(44, 40, 44), Enum.Material.CorrodedMetal)
-    for i = -4, 4 do
-        block(arenaModel, Vector3.new(0.9, 8.5, 0.9),
-            CFrame.new(xEdge, TOP + 4.2, ARENA_CENTER.Z + i * 21), Color3.fromRGB(64, 58, 60), Enum.Material.CorrodedMetal)
-    end
-end
-
--- Columns and fire bowls around the perimeter
-local pillarHeights = { 27, 37, 22, 34, 31, 20, 36, 26 }
-for i = 0, 7 do
-    local a = math.pi / 8 + i * (math.pi / 4)
-    local px = ARENA_CENTER.X + math.cos(a) * 84
-    local pz = ARENA_CENTER.Z + math.sin(a) * 84
-    local h = pillarHeights[i + 1]
-    local baseY = TOP + h * 0.5
-
-    block(arenaModel, Vector3.new(9, 3.2, 9), CFrame.new(px, TOP + 1.6, pz),
-        Color3.fromRGB(34, 33, 38), Enum.Material.Basalt)
-    cylBetween(arenaModel, Vector3.new(px, TOP + 3, pz), Vector3.new(px, TOP + h, pz), 6.4,
-        Color3.fromRGB(40, 39, 45), Enum.Material.Slate)
-    block(arenaModel, Vector3.new(8, 2.2, 8), CFrame.new(px, TOP + h + 0.5, pz),
-        Color3.fromRGB(32, 31, 36), Enum.Material.Basalt)
-
-    -- Glowing cracks on the columns
-    for k = 1, 3 do
-        local cy = TOP + h * (0.25 + k * 0.19)
-        block(arenaModel, Vector3.new(0.35, 2.2 + k * 0.5, 0.35),
-            CFrame.new(px, cy, pz) * CFrame.Angles(0.2 * k, a, 0.4),
-            Color3.fromRGB(230, 52, 36), Enum.Material.Neon, { Transparency = 0.15 })
-    end
-
-    -- Fire on every second column
-    if i % 2 == 0 then
-        local bowl = cylBetween(arenaModel, Vector3.new(px, TOP + h + 1.4, pz), Vector3.new(px, TOP + h + 2.6, pz), 7.4,
-            Color3.fromRGB(52, 43, 40), Enum.Material.Metal)
-        pcall(function() bowl.CastShadow = false end)
-        addFire(bowl, Vector3.new(0, 2.4, 0), 24, 1.7, 4.2, 3.2, 6.5,
-            Color3.fromRGB(255, 132, 48), Color3.fromRGB(235, 42, 24),
-            Color3.fromRGB(255, 88, 40), 32, 2.6)
-    else
-        -- Broken top: protruding chunks
-        block(arenaModel, Vector3.new(2.2, 4.5, 2.0),
-            CFrame.new(px + 1.1, TOP + h + 2.0, pz - 0.8) * CFrame.Angles(0.35, a, 0.3),
-            Color3.fromRGB(36, 35, 40), Enum.Material.Slate)
-    end
-end
-
--- Mystic blood-red "moon" and floating obelisks in the background
-local moon = newPart(arenaModel, {
-    Shape = Enum.PartType.Cylinder,
-    Size = Vector3.new(2, 210, 210),
-    CFrame = CFrame.lookAt(Vector3.new(ARENA_CENTER.X - 40, TOP + 165, ARENA_CENTER.Z - 520), Vector3.new(ARENA_CENTER.X, TOP + 90, ARENA_CENTER.Z)) * CFrame.Angles(0, math.pi * 0.5, 0),
-    Color = Color3.fromRGB(150, 36, 30),
-    Material = Enum.Material.Neon,
-    Transparency = 0.32,
-})
-moon.CastShadow = false
-local moonLight = Instance.new("PointLight")
-moonLight.Color = Color3.fromRGB(255, 70, 50)
-moonLight.Range = 80
-moonLight.Brightness = 0.7
-moonLight.Shadows = false
-moonLight.Parent = moon
-
-for i = 1, 10 do
-    local a = i * 2.399
-    local r = 150 + (i % 3) * 38
-    local px = ARENA_CENTER.X + math.cos(a) * r
-    local pz = ARENA_CENTER.Z + math.sin(a) * r
-    local py = TOP + 5 + (i % 4) * 13
-    local h = 18 + (i * 7) % 30
-    local ob = block(arenaModel, Vector3.new(8 + (i % 3) * 3, h, 8 + (i % 2) * 4),
-        CFrame.new(px, py + h * 0.5, pz) * CFrame.Angles(0.08 * ((i % 3) - 1), a, 0.06 * ((i % 2) - 1)),
-        Color3.fromRGB(17, 17, 22), Enum.Material.Rock, { CastShadow = false })
-    block(arenaModel, Vector3.new(0.5, h * 0.55, 0.5),
-        CFrame.new(px, py + h * 0.5, pz) * CFrame.Angles(0, a, 0),
-        Color3.fromRGB(175, 32, 28), Enum.Material.Neon, { Transparency = 0.3, CastShadow = false })
-end
-
--- Embers flying above the arena
-local emberAnchor = newPart(arenaModel, {
-    Size = Vector3.new(1, 1, 1),
-    CFrame = CFrame.new(ARENA_CENTER.X, TOP + 3, ARENA_CENTER.Z),
-    Transparency = 1,
-})
-local emberAtt = Instance.new("Attachment")
-emberAtt.Parent = emberAnchor
-local embers = Instance.new("ParticleEmitter")
-embers.Name = "ArenaEmbers"
-embers.Texture = "rbxasset://textures/particles/sparkles_main.dds"
-embers.Color = ColorSequence.new({
-    ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 130, 52)),
-    ColorSequenceKeypoint.new(1, Color3.fromRGB(180, 30, 20)),
-})
-embers.Size = NumberSequence.new({
-    NumberSequenceKeypoint.new(0, 0.7),
-    NumberSequenceKeypoint.new(1, 0.1),
-})
-embers.Transparency = NumberSequence.new({
-    NumberSequenceKeypoint.new(0, 0.2),
-    NumberSequenceKeypoint.new(0.7, 0.4),
-    NumberSequenceKeypoint.new(1, 1),
-})
-embers.Lifetime = NumberRange.new(4.5, 8)
-embers.Rate = 8
-embers.Speed = NumberRange.new(1.5, 5)
-embers.SpreadAngle = Vector2.new(180, 180)
-embers.Acceleration = Vector3.new(0, 1.4, 0)
-embers.LightEmission = 1
-embers.Parent = emberAtt
-
--- Local light points on the floor
-for _, off in ipairs({ Vector3.new(-58, 6, 0), Vector3.new(58, 6, 0), Vector3.new(0, 6, -58), Vector3.new(0, 6, 58) }) do
-    local lamp = newPart(arenaModel, {
-        Size = Vector3.new(0.4, 0.4, 0.4),
-        CFrame = CFrame.new(ARENA_CENTER + off),
-        Color = Color3.fromRGB(255, 70, 40),
-        Material = Enum.Material.Neon,
-        Transparency = 0.4,
-    })
-end
-
--- Decorative chains on the two front columns
-for _, side in ipairs({ -1, 1 }) do
-    local px = ARENA_CENTER.X + side * 68
-    local pz = ARENA_CENTER.Z + 45
-    for k = 0, 6 do
-        local link = newPart(arenaModel, {
-            Size = Vector3.new(2.4, 0.5, 0.5),
-            CFrame = CFrame.new(px + (k % 2 == 0 and 0.55 or -0.55), TOP + 22 - k * 1.8, pz)
-                * CFrame.Angles(k * 0.55, k % 2 == 0 and 0 or math.pi * 0.5, 0),
-            Color = Color3.fromRGB(62, 57, 58),
-            Material = Enum.Material.CorrodedMetal,
-        })
-        link.CastShadow = false
-    end
-end
-
---==============================================================
--- Lava terrain: lava lake, waterfalls, cracks, obsidian
---==============================================================
-local LavaAnim = {}
-local LAVA_ORANGE = Color3.fromRGB(255, 96, 24)
-local LAVA_BRIGHT = Color3.fromRGB(255, 164, 52)
-local LAVA_DEEP = Color3.fromRGB(138, 28, 10)
-
-local function addLavaPool(parent, px, pz, py, diameter, phase, lightRange)
-    local rot = CFrame.Angles(0, 0, math.pi * 0.5)
-    local pool = newPart(parent, {
-        Shape = Enum.PartType.Cylinder,
-        Size = Vector3.new(0.1, diameter, diameter),
-        CFrame = CFrame.new(px, py, pz) * rot,
-        Color = LAVA_ORANGE,
-        Material = Enum.Material.Neon,
-        Transparency = 0.06,
-    })
-    pool.CastShadow = false
-    local inner = newPart(parent, {
-        Shape = Enum.PartType.Cylinder,
-        Size = Vector3.new(0.1, diameter * 0.62, diameter * 0.62),
-        CFrame = CFrame.new(px, py + 0.03, pz) * rot,
-        Color = LAVA_BRIGHT,
-        Material = Enum.Material.Neon,
-        Transparency = 0.12,
-    })
-    inner.CastShadow = false
-    local rim = newPart(parent, {
-        Shape = Enum.PartType.Cylinder,
-        Size = Vector3.new(0.1, diameter * 1.12, diameter * 1.12),
-        CFrame = CFrame.new(px, py - 0.04, pz) * rot,
-        Color = Color3.fromRGB(28, 22, 22),
-        Material = Enum.Material.Basalt,
-    })
-    rim.CastShadow = false
-    LavaAnim[#LavaAnim + 1] = { inner = inner, phase = phase or 0 }
-    return pool
-end
-
--- Huge lava lake under and around the arena
-local lake = block(arenaModel, Vector3.new(300, 1.2, 300),
-    CFrame.new(ARENA_CENTER.X, TOP - 7.4, ARENA_CENTER.Z),
-    LAVA_ORANGE, Enum.Material.Neon, { Transparency = 0.04, CastShadow = false, Name = "LavaLake" })
-local lakeGlow = Instance.new("PointLight")
-lakeGlow.Color = Color3.fromRGB(255, 100, 36)
-lakeGlow.Range = 70
-lakeGlow.Brightness = 1.2
-lakeGlow.Shadows = false
-lakeGlow.Parent = lake
-
--- Dark crusts of solidified lava floating on the lake
-for i = 1, 14 do
-    local a = i * 2.17
-    local r = ARENA_HALF + 8 + (i % 5) * 17
-    local px = ARENA_CENTER.X + math.cos(a) * r
-    local pz = ARENA_CENTER.Z + math.sin(a) * r
-    local w = 12 + (i % 4) * 6
-    local d = 9 + (i % 3) * 7
-    block(arenaModel, Vector3.new(w, 1.1, d),
-        CFrame.new(px, TOP - 6.65 + (i % 3) * 0.35, pz) * CFrame.Angles(math.sin(a) * 0.05, a * 1.7, math.cos(a) * 0.05),
-        Color3.fromRGB(26, 22, 24), Enum.Material.Basalt, { CastShadow = false })
-end
-
--- Glowing lava waterfalls on all four sides of the platform
-local fallPositions = {
-    { x = -52, z = -ARENA_HALF - 6, sx = 18, sz = 3 },
-    { x = 26, z = -ARENA_HALF - 7, sx = 26, sz = 4 },
-    { x = -30, z = ARENA_HALF + 6, sx = 22, sz = 3 },
-    { x = 54, z = ARENA_HALF + 7, sx = 15, sz = 4 },
-}
-for i, fp in ipairs(fallPositions) do
-    local fall = block(arenaModel, Vector3.new(fp.sx, 46, fp.sz),
-        CFrame.new(ARENA_CENTER.X + fp.x, TOP - 20, ARENA_CENTER.Z + fp.z),
-        i % 2 == 0 and LAVA_BRIGHT or LAVA_ORANGE, Enum.Material.Neon, { Transparency = 0.1, CastShadow = false })
-    -- steam / sparks at the base of the waterfall
-    local att = Instance.new("Attachment")
-    att.Position = Vector3.new(0, -22, 0)
-    att.Parent = fall
-    local steam = Instance.new("ParticleEmitter")
-    steam.Texture = "rbxasset://textures/particles/sparkles_main.dds"
-    steam.Color = ColorSequence.new(Color3.fromRGB(255, 180, 80), Color3.fromRGB(120, 30, 10))
-    steam.Size = NumberSequence.new({ NumberSequenceKeypoint.new(0, 2.2), NumberSequenceKeypoint.new(1, 0.2) })
-    steam.Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.3), NumberSequenceKeypoint.new(1, 1) })
-    steam.Lifetime = NumberRange.new(1.0, 1.8)
-    steam.Rate = 5
-    steam.Speed = NumberRange.new(4, 11)
-    steam.SpreadAngle = Vector2.new(28, 28)
-    steam.EmissionDirection = Enum.NormalId.Top
-    steam.LightEmission = 1
-    steam.Parent = att
-end
-
--- Glowing lava cracks on the arena itself (do not block movement)
-for i = 1, 14 do
-    local a = i * 0.86 + math.sin(i * 1.7) * 0.3
-    local r0 = 52 + (i % 4) * 7
-    local len = 16 + (i % 5) * 6
-    local px = ARENA_CENTER.X + math.cos(a) * (r0 + len * 0.5)
-    local pz = ARENA_CENTER.Z + math.sin(a) * (r0 + len * 0.5)
-    if math.abs(px - ARENA_CENTER.X) < ARENA_HALF - 4 and math.abs(pz - ARENA_CENTER.Z) < ARENA_HALF - 4 then
-        local crack = block(arenaModel, Vector3.new(len, 0.08, 1.4 + (i % 3) * 0.5),
-            CFrame.new(px, TOP + 0.10, pz) * CFrame.Angles(0, math.pi * 0.5 - a + math.sin(i) * 0.5, 0),
-            i % 3 == 0 and LAVA_BRIGHT or LAVA_ORANGE, Enum.Material.Neon, { Transparency = 0.16, CastShadow = false })
-        crack.CastShadow = false
-    end
-end
-
--- Lava puddles at the edges of the arena
-local poolSpots = {
-    { -66, -58, 22 }, { 68, -52, 18 }, { -62, 62, 20 }, { 64, 64, 16 },
-}
-for i, sp in ipairs(poolSpots) do
-    addLavaPool(arenaModel, ARENA_CENTER.X + sp[1], ARENA_CENTER.Z + sp[2], TOP + 0.09, sp[3], i * 1.3, 38)
-end
-
--- Red-hot obsidian spires in the corners and beyond the railing
-for i = 1, 14 do
-    local a = i * (math.pi * 2 / 14) + 0.22
-    local r = ARENA_HALF + 12 + (i % 4) * 9
-    local px = ARENA_CENTER.X + math.cos(a) * r
-    local pz = ARENA_CENTER.Z + math.sin(a) * r
-    local h = 16 + (i * 7) % 26
-    local w = 5 + (i % 3) * 2.5
-    local sp = block(arenaModel, Vector3.new(w, h, w),
-        CFrame.new(px, TOP - 4 + h * 0.5, pz) * CFrame.Angles(math.sin(a) * 0.12, a, math.cos(a) * 0.12),
-        Color3.fromRGB(22, 18, 22), Enum.Material.Basalt, { CastShadow = false })
-    block(arenaModel, Vector3.new(1.1, h * 0.66, 1.1),
-        CFrame.new(px, TOP - 3 + h * 0.42, pz) * CFrame.Angles(math.sin(a) * 0.12, a, math.cos(a) * 0.12),
-        i % 2 == 0 and LAVA_BRIGHT or Color3.fromRGB(255, 72, 28), Enum.Material.Neon, { Transparency = 0.24, CastShadow = false })
-end
-
--- Interior decor: portal arches with torches around the perimeter
-for i = 0, 3 do
-    local side = i % 2 == 0 and -1 or 1
-    local along = (i < 2 and -1 or 1) * 34
-    local px = i % 2 == 0 and (ARENA_CENTER.X + along) or (ARENA_CENTER.X + side * (ARENA_HALF - 3))
-    local pz = i % 2 == 0 and (ARENA_CENTER.Z + side * (ARENA_HALF - 3)) or (ARENA_CENTER.Z + along)
-    local pil = cylBetween(arenaModel, Vector3.new(px - 8, TOP, pz), Vector3.new(px - 8, TOP + 17, pz), 3.2,
-        Color3.fromRGB(38, 32, 34), Enum.Material.Slate)
-    local pir = cylBetween(arenaModel, Vector3.new(px + 8, TOP, pz), Vector3.new(px + 8, TOP + 17, pz), 3.2,
-        Color3.fromRGB(38, 32, 34), Enum.Material.Slate)
-    cylBetween(arenaModel, Vector3.new(px - 9, TOP + 17, pz), Vector3.new(px + 9, TOP + 17, pz), 3.4,
-        Color3.fromRGB(32, 27, 30), Enum.Material.Basalt)
-    addFire(pil, Vector3.new(0, 15.5, 0), 14, 1.2, 2.8, 2.4, 4.8,
-        Color3.fromRGB(255, 140, 56), Color3.fromRGB(230, 44, 24))
-end
-
--- Giant bone skull throne behind the boss (north)
-do
-    local bx = ARENA_CENTER.X
-    local bz = ARENA_CENTER.Z - ARENA_HALF - 22
-    local by = TOP - 7
-    ball(arenaModel, Vector3.new(26, 22, 24), CFrame.new(bx, by + 15, bz), Color3.fromRGB(64, 56, 50), Enum.Material.Limestone, { CastShadow = false })
-    for _, s in ipairs({ -1, 1 }) do
-        -- eye sockets with lights
-        ball(arenaModel, Vector3.new(5, 4, 2), CFrame.new(bx + s * 6, by + 17, bz + 11), Color3.fromRGB(255, 104, 36), Enum.Material.Neon)
-        -- horns
-        cylBetween(arenaModel, Vector3.new(bx + s * 9, by + 24, bz), Vector3.new(bx + s * 21, by + 36, bz - 2), 6.5,
-            Color3.fromRGB(74, 64, 56), Enum.Material.Limestone, { CastShadow = false })
-        cylBetween(arenaModel, Vector3.new(bx + s * 21, by + 36, bz - 2), Vector3.new(bx + s * 27, by + 48, bz - 10), 3.2,
-            Color3.fromRGB(82, 70, 60), Enum.Material.Limestone, { CastShadow = false })
-        -- fangs
-        cylBetween(arenaModel, Vector3.new(bx + s * 8, by + 8, bz + 12), Vector3.new(bx + s * 10, by - 1, bz + 13), 2.6,
-            Color3.fromRGB(86, 76, 66), Enum.Material.Limestone, { CastShadow = false })
-        -- rib columns on the sides of the throne
-        for k = 0, 3 do
-            local ra = 0.9 + k * 0.5
-            cylBetween(arenaModel, Vector3.new(bx + s * 24, by, bz - 12),
-                Vector3.new(bx + s * (24 + math.sin(ra) * 12), by + 10 + k * 7, bz - 12 + math.cos(ra) * 5), 3.0,
-                Color3.fromRGB(70, 60, 52), Enum.Material.Limestone, { CastShadow = false })
-        end
-    end
-    -- open maw with lava inside
-    block(arenaModel, Vector3.new(14, 5, 4), CFrame.new(bx, by + 7, bz + 10),
-        Color3.fromRGB(255, 84, 28), Enum.Material.Neon, { Transparency = 0.08, CastShadow = false })
-end
-
--- cages with coals and chains on the front columns
-for _, side in ipairs({ -1, 1 }) do
-    local cx = ARENA_CENTER.X + side * 36
-    local cz = ARENA_CENTER.Z - ARENA_HALF + 10
-    cylBetween(arenaModel, Vector3.new(cx, TOP + 34, cz), Vector3.new(cx, TOP + 19, cz), 0.5,
-        Color3.fromRGB(52, 48, 50), Enum.Material.CorrodedMetal, { CastShadow = false })
-    block(arenaModel, Vector3.new(8, 8, 0.35), CFrame.new(cx, TOP + 15, cz + 4),
-        Color3.fromRGB(38, 36, 40), Enum.Material.CorrodedMetal, { Transparency = 0.15 })
-    block(arenaModel, Vector3.new(0.35, 8, 8), CFrame.new(cx + 4, TOP + 15, cz),
-        Color3.fromRGB(38, 36, 40), Enum.Material.CorrodedMetal, { Transparency = 0.15 })
-    block(arenaModel, Vector3.new(8, 0.35, 8), CFrame.new(cx, TOP + 19, cz),
-        LAVA_ORANGE, Enum.Material.Neon, { Transparency = 0.12 })
-    ball(arenaModel, Vector3.new(4, 4, 4), CFrame.new(cx, TOP + 14, cz),
-        LAVA_BRIGHT, Enum.Material.Neon, { Transparency = 0.1 })
-end
-
--- Lava fountains - sparks above the lake
-for i = 1, 4 do
-    local a = i * 1.05
-    local r = ARENA_HALF + 20 + (i % 3) * 12
-    local px = ARENA_CENTER.X + math.cos(a) * r
-    local pz = ARENA_CENTER.Z + math.sin(a) * r
-    local anchor = newPart(arenaModel, {
-        Size = Vector3.new(1, 1, 1),
-        CFrame = CFrame.new(px, TOP - 5.5, pz),
-        Transparency = 1,
-    })
-    local att = Instance.new("Attachment")
-    att.Parent = anchor
-    local jet = Instance.new("ParticleEmitter")
-    jet.Texture = "rbxasset://textures/particles/fire_main.dds"
-    jet.Color = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 210, 110)),
-        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(255, 100, 36)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(80, 12, 6)),
-    })
-    jet.Size = NumberSequence.new({
-        NumberSequenceKeypoint.new(0, 3.8),
-        NumberSequenceKeypoint.new(0.5, 1.8),
-        NumberSequenceKeypoint.new(1, 0.2),
-    })
-    jet.Transparency = NumberSequence.new({
-        NumberSequenceKeypoint.new(0, 0.15),
-        NumberSequenceKeypoint.new(1, 1),
-    })
-    jet.Lifetime = NumberRange.new(0.8, 1.5)
-    jet.Rate = 8
-    jet.Speed = NumberRange.new(14, 26)
-    jet.SpreadAngle = Vector2.new(10, 10)
-    jet.EmissionDirection = Enum.NormalId.Top
-    jet.Acceleration = Vector3.new(0, -30, 0)
-    jet.LightEmission = 1
-    jet.Parent = att
-end
-
--- Smoldering bones and skulls along the walls
-for i = 1, 8 do
-    local a = i * 0.78 + 0.2
-    local r = ARENA_HALF - 8 - (i % 3) * 4
-    local px = ARENA_CENTER.X + math.cos(a) * r
-    local pz = ARENA_CENTER.Z + math.sin(a) * r
-    ball(arenaModel, Vector3.new(2.4, 2.2, 2.8), CFrame.new(px, TOP + 1.4, pz), Color3.fromRGB(176, 162, 140), Enum.Material.Limestone, { CastShadow = false })
-    ball(arenaModel, Vector3.new(1.2, 1.4, 1.2), CFrame.new(px + 1.6, TOP + 1.7, pz + 0.6), Color3.fromRGB(160, 146, 126), Enum.Material.Limestone, { CastShadow = false })
-end
-
--- Living lava: pulsing glow of puddles, lake and column reflections
-local function updateArenaFx(now)
-    if now < (LavaAnim.nextAt or 0) then return end
-    LavaAnim.nextAt = now + 0.12
-    for i = 1, #LavaAnim do
-        local e = LavaAnim[i]
-        if e.inner and e.inner.Parent then
-            e.inner.Transparency = 0.12 + 0.06 * (0.5 + 0.5 * math.sin(now * 1.15 + e.phase * 1.7))
-        end
-    end
-end
-
---==============================================================
--- Monster "DEVOURER" — local detailed model, 1.5×
--- Smooth organic shapes: ellipsoids, capsules, curved bone spikes
---==============================================================
-local monsterModel = Instance.new("Model")
-monsterModel.Name = "Pozhiratel"
-monsterModel.Parent = arenaFolder
-local ALL_RIG_PARTS = {}
-local applyMonsterPose
-
-local function applyGroup(list, cf)
-    for i = 1, #list do
-        local e = list[i]
-        e.part.CFrame = cf * CFrame.new(e.pos) * e.rot
-    end
-end
-
-do
--- Scale of the whole model (1.5× of the original build)
-local MS = CONFIG.Monster.Scale or 1.5
-local PART_BASE_TRANS = {}
-local frames = {}
--- The monster has a fixed part order. Minions use their own smaller rigs.
-local function applyGroup(list, cf)
-    for i = 1, #list do
-        local e = list[i]
-        frames[e.slot] = cf * e.bind
-    end
-end
-
-local C_HIDE = Color3.fromRGB(29, 26, 39)
-local C_HIDE2 = Color3.fromRGB(62, 53, 73)
-local C_FLESH = Color3.fromRGB(98, 27, 29)
-local C_FLESH_D = Color3.fromRGB(58, 20, 27)
-local C_TENDON = Color3.fromRGB(122, 44, 42)
-local C_BONE = Color3.fromRGB(180, 148, 116)
-local C_BONE_L = Color3.fromRGB(240, 213, 169)
-local C_BONE_D = Color3.fromRGB(96, 73, 72)
-local C_CLAW = Color3.fromRGB(20, 18, 20)
-local C_EYE = Color3.fromRGB(255, 84, 30)
-local C_CORE = Color3.fromRGB(255, 42, 24)
-local C_BLACK = Color3.fromRGB(7, 6, 8)
-local C_IRON = Color3.fromRGB(62, 56, 60)
-
-local SMOOTH = Enum.Material.SmoothPlastic
-local ROCK = Enum.Material.Rock
-local SLATE = Enum.Material.Slate
-local BONE = Enum.Material.Limestone
-local METAL = Enum.Material.Metal
-
-local RIG = {
-    body = {}, head = {}, jaw = {},
-    armR = {}, armL = {}, foreR = {}, foreL = {},
-    legR = {}, legL = {},
-}
-local TENDRILS = {}
-local EYE_PARTS = {}
-local EYE_BASE = {}
-local CORE_PARTS = {}
-
-local function regRigid(list, part, cf)
-    part.Size = part.Size * MS
-    local pos = cf.Position
-    local rot = cf - pos
-    local bind = CFrame.new(pos * MS) * rot
-    local slot = #ALL_RIG_PARTS + 1
-    frames[slot] = bind
-    list[#list + 1] = { slot = slot, bind = bind }
-    if part.Material == Enum.Material.Neon or part.Size.Magnitude < 1.25 * MS then part.CastShadow = false end
-    ALL_RIG_PARTS[#ALL_RIG_PARTS + 1] = part
-    PART_BASE_TRANS[part] = part.Transparency
-    return part
-end
-
-local function rigBall(list, size, cf, color, material, extra)
-    local p = ball(monsterModel, size, cf, color, material, extra)
-    return regRigid(list, p, cf)
-end
-
-local function localCylCF(a, b)
-    local mid = (a + b) * 0.5
-    local len = (b - a).Magnitude
-    if len < 0.01 then len = 0.01 end
-    return CFrame.lookAt(mid, b) * CFrame.Angles(0, math.pi * 0.5, 0), len
-end
-
-local function rigCyl(list, a, b, diameter, color, material, extra)
-    local cf, len = localCylCF(a, b)
-    local props = extra or {}
-    props.Size = Vector3.new(len, diameter, diameter)
-    props.CFrame = cf
-    props.Color = color
-    props.Material = material
-    props.Shape = Enum.PartType.Cylinder
-    local p = newPart(monsterModel, props)
-    return regRigid(list, p, cf)
-end
-
--- Smooth capsule: cylinder + rounded end caps
-local function rigCapsule(list, a, b, dia, color, material, endDia)
-    -- Small tendons and ridges need only one rounded volume.
-    if dia <= 0.48 and not endDia then
-        local cf,len = localCylCF(a,b)
-        rigBall(list,Vector3.new(len+dia,dia,dia),cf,color,material)
-        return
-    end
-    rigCyl(list, a, b, dia, color, material)
-    local d = endDia or dia
-    rigBall(list, Vector3.new(d, d, d), CFrame.new(a), color, material)
-    rigBall(list, Vector3.new(d, d, d), CFrame.new(b), color, material)
-end
-
--- Curved cone/horn: chain of tapering cylinders with ball joints
-local function buildHorn(list, pts, radii, colA, colB, material)
-    local mat = material or BONE
-    local n = #pts - 1
-    for i = 1, n do
-        local col = colA:Lerp(colB, (i-1) / math.max(1,n-1))
-        local diameter = radii[i] + (radii[i+1] or radii[i])
-        rigCyl(list, pts[i], pts[i + 1], diameter, col, mat)
-        if i < n then
-            local d = radii[i + 1] * 2
-            rigBall(list, Vector3.new(d, d, d), CFrame.new(pts[i + 1]), col, mat)
-        end
-    end
-end
-
--- Curved claw from base to tip
-local function rigClaw(list, base, tip, baseDia, bend, color)
-    local dir = tip - base
-    local len = dir.Magnitude
-    local side = Vector3.new(0, 1, 0)
-    if math.abs(dir.Unit.Y) > 0.9 then side = Vector3.new(0, 0, 1) end
-    local bendVec = dir.Unit:Cross(side).Unit * (bend or 0) * len
-    local mid = base:Lerp(tip, 0.5) + bendVec
-    local col = color or C_CLAW
-    buildHorn(list, { base, mid, tip }, {
-        baseDia * 0.5,
-        baseDia * 0.34,
-        0.05,
-    }, C_BONE_D, C_CLAW, SLATE)
-    if col ~= C_CLAW then
-        rigBall(list, Vector3.new(baseDia, baseDia, baseDia), CFrame.new(base), C_BONE_D, BONE)
-    end
-end
-
--- Flat rounded scale/plate instead of a cube
-local function rigScale(list, size, cf, color, material)
-    return rigBall(list, size, cf, color, material)
-end
-
--- Smooth tooth: tapering cone with a slight bend
-local function rigFang(list, pos, w, h, tilt, sway)
-    if list == RIG.jaw then h = -h end
-    local cf = CFrame.new(pos) * CFrame.Angles(tilt or 0, 0, 0)
-    if w <= 0.24 then
-        rigBall(list,Vector3.new(w,math.abs(h)*1.04,w),cf*CFrame.new(0,-h*0.1,0),C_BONE_L,BONE)
-        return
-    end
-    local p0 = (cf * CFrame.new(0, h * 0.42, 0)).Position
-    local p1 = (cf * CFrame.new((sway or 0) * 0.2, -h * 0.05, 0)).Position
-    local p2 = (cf * CFrame.new((sway or 0), -h * 0.62, 0)).Position
-    buildHorn(list, { p0, p1, p2 }, { w * 0.5, w * 0.34, 0.035 }, C_BONE, C_BONE_L, BONE)
-end
-
--- Body (coordinates relative to the torso center: (0, 5.6, 0) from the floor)
-local BODY = RIG.body
-local function B(x, y, z)
-    return Vector3.new(x, y - 5.6, z)
-end
-local function bcf(x, y, z, rx, ry, rz)
-    return CFrame.new(B(x, y, z)) * CFrame.Angles(rx or 0, ry or 0, rz or 0)
-end
-
--- Pelvis: rounded volumes + smooth iliac bone arcs
-rigBall(BODY, Vector3.new(6.4, 3.4, 4.6), bcf(0, 4.25, 0.2), C_HIDE, SLATE)
-rigBall(BODY, Vector3.new(4.8, 2.9, 3.8), bcf(-2.05, 4.3, 0.0), C_HIDE2, ROCK)
-rigBall(BODY, Vector3.new(4.8, 2.9, 3.8), bcf(2.05, 4.3, 0.0), C_HIDE2, ROCK)
-for _, s in ipairs({ -1, 1 }) do
-    rigCapsule(BODY, B(s * 1.25, 5.38, -1.72), B(s * 2.55, 5.32, -1.78), 0.72, C_BONE, BONE)
-    rigCapsule(BODY, B(s * 2.55, 5.32, -1.78), B(s * 3.32, 5.05, -1.2), 0.64, C_BONE, BONE)
-    rigCapsule(BODY, B(s * 3.32, 5.05, -1.2), B(s * 3.5, 4.35, -0.55), 0.54, C_BONE_D, BONE)
-    rigBall(BODY, Vector3.new(1.52, 1.36, 1.12), bcf(s * 2.05, 4.78, -1.86), C_BONE, BONE)
-    rigBall(BODY, Vector3.new(1.15, 1.0, 0.88), bcf(s * 2.7, 3.98, -1.52), C_BONE_D, BONE)
-    rigCapsule(BODY, B(s * 2.86, 4.15, -1.62), B(s * 3.5, 3.72, -0.62), 0.46, C_FLESH_D, SMOOTH)
-end
-rigBall(BODY, Vector3.new(2.05, 2.05, 1.65), bcf(0, 3.85, -1.95), C_BONE_D, BONE)
-
--- Abdomen: rounded abs segments, obliques, tendons
-for k = 0, 3 do
-    local y = 6.15 + k * 1.0
-    for _, s in ipairs({ -1, 1 }) do
-        rigBall(BODY, Vector3.new(1.78, 1.0, 1.42), bcf(s * 1.0, y, -2.08 - k * 0.02), C_FLESH_D, SMOOTH)
-        rigBall(BODY, Vector3.new(1.5, 1.16, 1.12), bcf(s * 2.6, y + 0.04, -1.52 + k * 0.05), C_FLESH_D, SMOOTH)
-        rigBall(BODY, Vector3.new(1.3, 1.55, 2.38), bcf(s * 3.76, y - 0.08, -0.42, 0, s * -0.4, 0), C_FLESH, SMOOTH)
-        rigCapsule(BODY, B(s * 3.3, y + 0.22, -1.62), B(s * 4.1, y + 0.1, -0.72), 0.46, C_TENDON, SMOOTH)
-    end
-end
-rigCapsule(BODY, B(0, 5.8, -2.5), B(0, 9.05, -2.56), 0.44, C_BONE_D, BONE)
--- Side veins along the ribs
-for _, s in ipairs({ -1, 1 }) do
-    rigCapsule(BODY, B(s * 2.2, 6.0, -2.25), B(s * 2.35, 8.95, -2.35), 0.34, C_TENDON, SMOOTH)
-end
-
--- Ribcage: rounded ribbed torso, traps, shoulder blades
-rigBall(BODY, Vector3.new(8.9, 6.5, 5.3), bcf(0, 8.9, 0.15), C_HIDE, SLATE)
-rigBall(BODY, Vector3.new(7.5, 4.9, 4.9), bcf(0, 10.35, 0.65), C_HIDE2, ROCK)
-rigBall(BODY, Vector3.new(7.9, 4.7, 4.3), bcf(0, 9.35, 1.05), C_HIDE, SLATE)
-rigBall(BODY, Vector3.new(4.3, 3.7, 4.5), bcf(0, 11.35, -0.15), C_HIDE2, ROCK)
-rigBall(BODY, Vector3.new(2.8, 2.6, 2.7), bcf(0, 12.35, -0.35), C_HIDE, SLATE)
-for _, s in ipairs({ -1, 1 }) do
-    -- Pectorals and side bundles
-    rigBall(BODY, Vector3.new(3.15, 2.75, 1.85), bcf(s * 2.55, 10.0, -1.85, 0.1, 0, s * -0.16), C_FLESH_D, SMOOTH)
-    rigBall(BODY, Vector3.new(2.66, 2.14, 1.55), bcf(s * 3.35, 8.55, -1.55, 0, s * 0.45, 0), C_FLESH_D, SMOOTH)
-    -- Muscle fibers on the chest
-    rigCapsule(BODY, B(s * 1.15, 10.66, -2.52), B(s * 3.55, 10.38, -2.12), 0.34, C_FLESH, SMOOTH)
-    rigCapsule(BODY, B(s * 1.2, 9.75, -2.66), B(s * 3.6, 9.36, -2.24), 0.3, C_TENDON, SMOOTH)
-    -- Traps and neck muscles
-    rigBall(BODY, Vector3.new(3.3, 2.2, 2.7), bcf(s * 2.05, 11.5, 0.15, 0, 0, s * -0.36), C_HIDE, SLATE)
-    -- Shoulder blades: rounded plates with a bone ridge
-    rigBall(BODY, Vector3.new(3.1, 3.8, 1.0), bcf(s * 2.55, 9.8, 2.3, -0.22, 0, s * -0.3), C_HIDE2, ROCK)
-    rigBall(BODY, Vector3.new(2.1, 2.0, 0.65), bcf(s * 2.6, 10.55, 2.76, -0.26, 0, s * -0.4), C_BONE_D, BONE)
-    rigCapsule(BODY, B(s * 2.0, 9.1, 2.42), B(s * 3.45, 10.8, 2.1), 0.42, C_BONE_D, BONE)
-    -- Clavicles: smooth arcs from sternum to shoulder joint
-    rigCapsule(BODY, B(s * 0.4, 10.9, -2.55), B(s * 2.4, 11.25, -2.12), 0.62, C_BONE, BONE)
-    rigCapsule(BODY, B(s * 2.4, 11.25, -2.12), B(s * 4.3, 11.4, -1.5), 0.54, C_BONE, BONE)
-    rigCapsule(BODY, B(s * 4.3, 11.4, -1.5), B(s * 5.95, 11.25, -0.25), 0.46, C_BONE_D, BONE)
-    rigBall(BODY, Vector3.new(1.0, 0.95, 0.95), bcf(s * 0.6, 10.95, -2.6), C_BONE_D, BONE)
-end
--- Sternum: rounded segments
-for k = 0, 4 do
-    local y = 11.15 - k * 0.68
-    rigBall(BODY, Vector3.new(1.18 - k * 0.07, 0.86, 0.92), bcf(0, y, -2.78 + k * 0.06), C_BONE, BONE)
-end
-
--- Vertebrae along the back
-for k = 0, 8 do
-    local y = 11.75 - k * 0.8
-    local z = 2.72 + math.sin(k * 0.5) * 0.1
-    rigBall(BODY, Vector3.new(1.22, 0.86, 1.06), bcf(0, y, z), C_BONE_D, BONE)
-    if k % 2 == 0 then
-        rigBall(BODY, Vector3.new(0.72, 0.58, 0.72), bcf(0, y - 0.12, z + 0.55), C_BONE, BONE)
-    end
-end
-
--- Shoulder joints and armpit ligaments
-for _, s in ipairs({ -1, 1 }) do
-    rigBall(BODY, Vector3.new(3.4, 3.8, 3.8), bcf(s * 4.9, 9.4, 0.2), C_HIDE, SLATE)
-    rigBall(BODY, Vector3.new(3.6, 3.2, 3.6), bcf(s * 5.9, 10.45, 0.2), C_HIDE2, ROCK)
-    rigCapsule(BODY, B(s * 3.3, 10.3, -1.35), B(s * 5.5, 10.5, -0.5), 0.4, C_FLESH, SMOOTH)
-    rigCapsule(BODY, B(s * 3.0, 8.1, -1.1), B(s * 5.1, 8.7, -0.4), 0.36, C_FLESH, SMOOTH)
-    rigCapsule(BODY, B(s * 3.1, 9.2, -1.35), B(s * 5.2, 9.55, -0.6), 0.32, C_TENDON, SMOOTH)
-end
-
--- Armor plates on the torso and shoulders (rounded, layered)
-rigBall(BODY, Vector3.new(4.4, 0.74, 4.9), bcf(0, 11.55, -0.2, 0.12), C_IRON, METAL)
-rigBall(BODY, Vector3.new(4.0, 0.5, 4.5), bcf(0, 11.28, -0.2, 0.12), C_HIDE2, ROCK)
-for _, s in ipairs({ -1, 1 }) do
-    rigBall(BODY, Vector3.new(3.8, 0.8, 4.2), bcf(s * 4.6, 11.65, 0.1, 0, 0, s * -0.36), C_IRON, METAL)
-    rigBall(BODY, Vector3.new(3.2, 0.6, 3.6), bcf(s * 5.55, 10.92, 0.15, 0, 0, s * -0.72), C_HIDE2, ROCK)
-    rigBall(BODY, Vector3.new(1.2, 2.5, 1.3), bcf(s * 4.9, 8.6, -1.9), C_HIDE2, ROCK)
-    -- Bone spikes on the shoulders (curved)
-    buildHorn(BODY, {
-        B(s * 5.2, 11.3, 0.1),
-        B(s * 6.1, 11.9, 0.15),
-        B(s * 6.95, 12.5, 0.22),
-        B(s * 7.6, 12.9, 0.3),
-    }, { 0.42, 0.33, 0.22, 0.04 }, C_BONE_D, C_CLAW)
-    buildHorn(BODY, {
-        B(s * 4.0, 11.7, 1.0),
-        B(s * 4.55, 12.5, 1.15),
-        B(s * 5.05, 13.2, 1.3),
-        B(s * 5.5, 13.8, 1.4),
-    }, { 0.32, 0.25, 0.17, 0.035 }, C_BONE_D, C_CLAW)
-    buildHorn(BODY, {
-        B(s * 4.3, 6.6, -0.4),
-        B(s * 4.65, 6.95, -1.25),
-        B(s * 4.95, 7.3, -2.1),
-        B(s * 5.2, 7.6, -2.9),
-    }, { 0.4, 0.3, 0.2, 0.04 }, C_BONE_D, C_CLAW)
-end
-
--- Ribcage: dark cavity, core, ribs
-rigBall(BODY, Vector3.new(7.2, 5.4, 1.4), bcf(0, 8.55, -2.28), C_BLACK, SLATE)
-rigBall(BODY, Vector3.new(3.8, 4.1, 1.0), bcf(0, 8.7, -2.48), Color3.fromRGB(32, 6, 6), SLATE)
-local coreOuter = rigBall(BODY, Vector3.new(2.9, 3.1, 2.1), bcf(0, 8.7, -2.62), C_CORE, Enum.Material.Neon, { Transparency = 0.08 })
-local coreInner = rigBall(BODY, Vector3.new(1.5, 1.8, 1.3), bcf(0, 8.7, -3.28), Color3.fromRGB(255, 186, 86), Enum.Material.Neon)
-CORE_PARTS[1] = coreOuter
-CORE_PARTS[2] = coreInner
-
-local coreLight = Instance.new("PointLight")
-coreLight.Name = "CoreLight"
-coreLight.Color = Color3.fromRGB(255, 58, 32)
-coreLight.Range = 18
-coreLight.Brightness = 2.4
-coreLight.Shadows = false
-coreLight.Parent = coreOuter
-
-local coreAtt = Instance.new("Attachment")
-coreAtt.Position = Vector3.new(0, 0, -0.5)
-coreAtt.Parent = coreOuter
-local coreFire = Instance.new("ParticleEmitter")
-coreFire.Name = "CoreFire"
-coreFire.Texture = "rbxasset://textures/particles/fire_main.dds"
-coreFire.Color = ColorSequence.new({
-    ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 170, 70)),
-    ColorSequenceKeypoint.new(0.45, Color3.fromRGB(240, 60, 28)),
-    ColorSequenceKeypoint.new(1, Color3.fromRGB(40, 6, 6)),
-})
-coreFire.Size = NumberSequence.new({
-    NumberSequenceKeypoint.new(0, 2.2),
-    NumberSequenceKeypoint.new(0.5, 1.3),
-    NumberSequenceKeypoint.new(1, 0.2),
-})
-coreFire.Transparency = NumberSequence.new({
-    NumberSequenceKeypoint.new(0, 0.25),
-    NumberSequenceKeypoint.new(0.4, 0.1),
-    NumberSequenceKeypoint.new(1, 1),
-})
-coreFire.Lifetime = NumberRange.new(0.45, 0.95)
-coreFire.Rate = 9
-coreFire.Speed = NumberRange.new(1.2, 3.4)
-coreFire.SpreadAngle = Vector2.new(28, 28)
-coreFire.EmissionDirection = Enum.NormalId.Front
-coreFire.LightEmission = 1
-coreFire.Parent = coreAtt
-
--- Sternum over the cavity: rounded segments
-for k = 0, 3 do
-    rigBall(BODY, Vector3.new(1.1 - k * 0.1, 0.9, 0.8), bcf(0, 10.35 - k * 0.92, -3.0), C_BONE, BONE)
-end
--- Ribs: smooth arcs of several segments with ball joints
-for _, s in ipairs({ -1, 1 }) do
-    for k = 0, 6 do
-        local y = 10.45 - k * 0.68
-        local reach = 2.8 - k * 0.08
-        local a = B(s * 0.55, y, -2.92)
-        local m = B(s * (reach * 0.5), y - 0.22, -3.06 + k * 0.03)
-        local c2 = B(s * (reach * 0.86), y - 0.42, -2.35 + k * 0.1)
-        local c = B(s * (reach + 1.25), y - 0.62, -1.45 + k * 0.13)
-        rigCyl(BODY, a, m, 0.44, C_BONE, BONE)
-        rigBall(BODY, Vector3.new(0.5, 0.5, 0.5), CFrame.new(m), C_BONE_D, BONE)
-        rigCyl(BODY, m, c2, 0.4, C_BONE, BONE)
-        rigBall(BODY, Vector3.new(0.46, 0.46, 0.46), CFrame.new(c2), C_BONE_D, BONE)
-        rigCyl(BODY, c2, c, 0.34, C_BONE, BONE)
-        rigBall(BODY, Vector3.new(0.4, 0.4, 0.4), CFrame.new(c), C_BONE_D, BONE)
-    end
-end
-
--- Spine and curved spikes on the back
-for k = 0, 7 do
-    local y = 12.05 - k * 0.8
-    local z = 1.55 + k * 0.2
-    local h = 2.2 + (k % 3) * 0.4
-    buildHorn(BODY, {
-        B(0, y, z),
-        B(0, y + h * 0.2, z + h * 0.46),
-        B(0, y + h * 0.52, z + h * 0.82),
-    }, { 0.62, 0.4, 0.04 }, C_BONE_D, C_CLAW)
-end
-for _, s in ipairs({ -1, 1 }) do
-    for k = 0, 5 do
-        local y = 10.95 - k * 0.82
-        local z = 2.3 - k * 0.02
-        local h = 1.8 - k * 0.1
-        buildHorn(BODY, {
-            B(s * 2.42, y, z),
-            B(s * 2.62, y + h * 0.28, z + h * 0.42),
-            B(s * 2.86, y + h * 0.62, z + h * 0.86),
-        }, { 0.42, 0.27, 0.03 }, C_BONE_D, C_CLAW)
-    end
-end
-
--- Head (coordinates relative to the neck joint; forward = -Z)
-local HEAD_PIVOT = Vector3.new(0, 12.65 - 5.6, -1.45)
-local HEAD = RIG.head
-local function hcf(x, y, z, rx, ry, rz)
-    return CFrame.new(x, y, z) * CFrame.Angles(rx or 0, ry or 0, rz or 0)
-end
-
--- Neck and back of the head: smooth volumes instead of cubes
-rigBall(HEAD, Vector3.new(4.4, 3.1, 4.1), hcf(0, -0.35, 0.95, -0.25, 0, 0), C_HIDE2, ROCK)
-rigBall(HEAD, Vector3.new(3.8, 2.2, 3.2), hcf(0, -0.75, 0.35), C_HIDE, SLATE)
-rigCapsule(HEAD, Vector3.new(-1.7, 0.1, 0.9), Vector3.new(1.7, 0.1, 0.9), 1.3, C_HIDE, SLATE)
--- Skull
-rigBall(HEAD, Vector3.new(5.1, 3.7, 4.7), hcf(0, 1.15, 0.65), C_HIDE, SLATE)
-rigBall(HEAD, Vector3.new(4.7, 1.45, 4.2), hcf(0, 2.35, 0.55), C_HIDE2, ROCK)
-rigBall(HEAD, Vector3.new(4.4, 1.9, 3.4), hcf(0, 1.85, 1.5), C_HIDE, SLATE)
--- Brow ridge and muzzle
-rigBall(HEAD, Vector3.new(5.8, 1.25, 1.75), hcf(0, 1.05, -1.25, 0.18, 0, 0), C_HIDE2, ROCK)
-rigBall(HEAD, Vector3.new(4.1, 2.0, 2.85), hcf(0, 0.2, -1.2), C_HIDE2, ROCK)
-rigBall(HEAD, Vector3.new(3.2, 1.5, 2.2), hcf(0, 0.08, -1.95), C_HIDE, SLATE)
-rigBall(HEAD, Vector3.new(1.4, 1.4, 2.45), hcf(0, 0.82, -1.65, 0.22, 0, 0), C_BONE_D, BONE)
-rigBall(HEAD, Vector3.new(1.05, 0.7, 0.9), hcf(0, 0.36, -2.6), C_BONE_D, BONE)
--- Cheekbones and temples
-for _, s in ipairs({ -1, 1 }) do
-    rigBall(HEAD, Vector3.new(1.9, 2.65, 2.85), hcf(s * 2.15, 0.0, -0.45), C_HIDE, SLATE)
-    rigBall(HEAD, Vector3.new(1.45, 1.1, 1.35), hcf(s * 2.62, 0.25, -0.72), C_HIDE2, ROCK)
-    rigCapsule(HEAD, Vector3.new(s * 1.55, 1.52, -0.95), Vector3.new(s * 2.75, 1.2, -0.35), 0.56, C_HIDE2, ROCK)
-    rigCapsule(HEAD, Vector3.new(s * 1.5, 0.05, -1.55), Vector3.new(s * 2.55, 0.15, -0.95), 0.62, C_FLESH_D, SMOOTH)
-    -- Masseter muscles from jaw to cheekbone
-    rigCapsule(HEAD, Vector3.new(s * 2.35, 0.35, -0.45), Vector3.new(s * 2.15, -0.55, -0.2), 0.68, C_FLESH_D, SMOOTH)
-    -- Nasal sinus hollows
-    rigBall(HEAD, Vector3.new(0.42, 0.34, 0.36), hcf(s * 0.34, 0.24, -2.92), C_BLACK, SLATE)
-end
-
--- Head details: rounded brow plates, ridges, bone mask
-rigBall(HEAD, Vector3.new(2.5, 0.62, 1.15), hcf(0, 1.88, -1.3, -0.42, 0, 0), C_IRON, METAL)
-rigBall(HEAD, Vector3.new(1.9, 0.44, 0.9), hcf(0, 1.56, -1.68, -0.32, 0, 0), C_BONE_D, BONE)
-rigCapsule(HEAD, Vector3.new(0, 1.72, -1.72), Vector3.new(0, 0.42, -2.75), 0.46, C_BONE_D, BONE)
-for _, s in ipairs({ -1, 1 }) do
-    rigBall(HEAD, Vector3.new(1.75, 0.46, 0.98), hcf(s * 1.72, 1.64, -1.26, -0.3, s * 0.18, s * -0.16), C_IRON, METAL)
-    rigBall(HEAD, Vector3.new(1.25, 0.36, 0.8), hcf(s * 1.86, 1.44, -1.44, -0.22, s * 0.2, s * -0.2), C_HIDE2, ROCK)
-    -- Brow horn process
-    buildHorn(HEAD, {
-        Vector3.new(s * 2.05, 1.78, -1.05),
-        Vector3.new(s * 2.65, 2.05, -1.25),
-        Vector3.new(s * 3.2, 2.15, -1.62),
-    }, { 0.3, 0.2, 0.035 }, C_BONE_D, C_CLAW)
-    -- Cheekbone protrusions
-    buildHorn(HEAD, {
-        Vector3.new(s * 2.5, 0.55, -0.7),
-        Vector3.new(s * 2.95, 0.78, -1.1),
-        Vector3.new(s * 3.28, 0.95, -1.52),
-    }, { 0.28, 0.19, 0.035 }, C_BONE_D, C_CLAW)
-    -- Occipital ridges
-    rigCapsule(HEAD, Vector3.new(s * 0.7, 2.55, 1.15), Vector3.new(s * 0.85, 2.15, 2.35), 0.46, C_HIDE2, ROCK)
-    rigCapsule(HEAD, Vector3.new(s * 2.5, 1.15, 0.2), Vector3.new(s * 2.3, 0.6, 1.55), 0.5, C_BONE_D, BONE)
-    -- Small bone scales on the temples
-    rigBall(HEAD, Vector3.new(0.8, 0.62, 1.35), hcf(s * 2.5, 1.06, -0.1, 0.1, s * 0.28, 0), C_BONE_D, BONE)
-    rigBall(HEAD, Vector3.new(0.5, 0.42, 0.7), hcf(s * 1.35, 1.12, -2.02, 0.2, 0, 0), C_BONE_D, BONE)
-end
-rigBall(HEAD, Vector3.new(1.0, 0.9, 1.2), hcf(0, 2.58, -0.3), C_BONE_D, BONE)
-rigBall(HEAD, Vector3.new(0.65, 0.55, 0.7), hcf(0, 0.72, -2.78), C_BONE, BONE)
-
--- Six main and two small eyes on the temples
-for _, s in ipairs({ -1, 1 }) do
-    rigBall(HEAD, Vector3.new(1.4, 1.02, 1.0), hcf(s * 1.55, 0.88, -1.48), C_BLACK, SLATE)
-    local eye = rigBall(HEAD, Vector3.new(0.98, 0.50, 0.61), hcf(s * 1.55, 0.88, -1.82, 0, 0, s * 0.18), C_EYE, Enum.Material.Neon)
-    rigBall(HEAD, Vector3.new(0.14,0.39,0.13), hcf(s * 1.55,0.88,-2.11), C_BLACK, SMOOTH)
-    rigBall(HEAD, Vector3.new(0.10,0.10,0.08), hcf(s * 1.46,0.98,-2.13), Color3.fromRGB(255,237,178), Enum.Material.Neon)
-    EYE_PARTS[#EYE_PARTS + 1] = eye
-    -- Upper eyelid ridge
-    rigCapsule(HEAD, Vector3.new(s * 1.0, 1.16, -1.7), Vector3.new(s * 2.1, 1.02, -1.42), 0.28, C_HIDE2, ROCK)
-
-    rigBall(HEAD, Vector3.new(0.96, 0.66, 0.6), hcf(s * 2.18, 1.4, -1.05), C_BLACK, SLATE)
-    local eye2 = rigBall(HEAD, Vector3.new(0.56, 0.37, 0.44), hcf(s * 2.18, 1.4, -1.3), C_EYE, Enum.Material.Neon)
-    EYE_PARTS[#EYE_PARTS + 1] = eye2
-
-    rigBall(HEAD, Vector3.new(0.7, 0.48, 0.44), hcf(s * 1.25, 0.35, -1.5), C_BLACK, SLATE)
-    local eye3 = rigBall(HEAD, Vector3.new(0.38, 0.26, 0.34), hcf(s * 1.25, 0.35, -1.73), C_EYE, Enum.Material.Neon)
-    EYE_PARTS[#EYE_PARTS + 1] = eye3
-
-    rigBall(HEAD, Vector3.new(0.52, 0.42, 0.42), hcf(s * 2.66, 0.78, -0.52), C_BLACK, SLATE)
-    local eye4 = rigBall(HEAD, Vector3.new(0.28, 0.22, 0.24), hcf(s * 2.72, 0.78, -0.68), C_EYE, Enum.Material.Neon)
-    EYE_PARTS[#EYE_PARTS + 1] = eye4
-end
-
-local eyeLight = Instance.new("PointLight")
-eyeLight.Color = Color3.fromRGB(255, 92, 36)
-eyeLight.Range = 14
-eyeLight.Brightness = 1.5
-eyeLight.Shadows = false
-eyeLight.Parent = EYE_PARTS[1]
-
--- Horns: two large curved, two side and two small
-for _, s in ipairs({ -1, 1 }) do
-    local mainPts = {
-        Vector3.new(s * 2.05, 1.85, 0.8),
-        Vector3.new(s * 2.9, 3.0, 1.1),
-        Vector3.new(s * 3.75, 4.25, 1.75),
-        Vector3.new(s * 4.15, 5.35, 2.8),
-        Vector3.new(s * 3.85, 6.35, 4.0),
-    }
-    buildHorn(HEAD, mainPts, { 0.72, 0.61, 0.49, 0.34, 0.04 }, C_BONE_D, C_CLAW)
-    -- Ring growths at the base of the horn
-    rigBall(HEAD, Vector3.new(1.1, 0.55, 1.15), CFrame.new(mainPts[1]), C_BONE_D, BONE)
-    rigBall(HEAD, Vector3.new(0.85, 0.45, 0.9), CFrame.new(mainPts[2]), C_BONE_D, BONE)
-
-    local sidePts = {
-        Vector3.new(s * 2.5, 1.2, 0.25),
-        Vector3.new(s * 3.3, 1.45, 0.45),
-        Vector3.new(s * 4.05, 1.85, 1.25),
-        Vector3.new(s * 4.45, 2.25, 2.45),
-        Vector3.new(s * 4.1, 2.55, 3.55),
-    }
-    buildHorn(HEAD, sidePts, { 0.46, 0.38, 0.28, 0.18, 0.03 }, C_BONE_D, C_CLAW)
-
-    local smallPts = {
-        Vector3.new(s * 1.35, 2.2, 0.3),
-        Vector3.new(s * 1.75, 2.95, 0.05),
-        Vector3.new(s * 2.15, 3.6, -0.25),
-    }
-    buildHorn(HEAD, smallPts, { 0.32, 0.21, 0.035 }, C_BONE_D, C_CLAW)
-
-    -- Extra small horn on the cheekbone
-    local cheekPts = {
-        Vector3.new(s * 2.72, 0.1, -0.2),
-        Vector3.new(s * 3.15, 0.35, 0.3),
-        Vector3.new(s * 3.45, 0.5, 0.95),
-    }
-    buildHorn(HEAD, cheekPts, { 0.26, 0.17, 0.03 }, C_BONE_D, C_CLAW)
-
-    rigCapsule(HEAD, Vector3.new(s * 2.55, 0.15, 0.0), Vector3.new(s * 3.5, 0.35, 0.4), 0.62, C_BONE_D, BONE)
-    rigCapsule(HEAD, Vector3.new(s * 3.5, 0.35, 0.4), Vector3.new(s * 4.72, 0.95, 1.3), 0.3, C_CLAW, SLATE)
-end
-
--- Upper teeth (in head space): smooth cones with a bend
-for _, s in ipairs({ -1, 1 }) do
-    rigFang(HEAD, Vector3.new(s * 1.55, -0.46, -2.0), 0.46, 1.95, 0.05, s * -0.05)
-    rigFang(HEAD, Vector3.new(s * 1.68, -0.4, -1.35), 0.36, 1.35, -0.04)
-    rigFang(HEAD, Vector3.new(s * 1.58, -0.37, -0.75), 0.32, 1.05, -0.1)
-    rigFang(HEAD, Vector3.new(s * 1.3, -0.34, -0.2), 0.27, 0.82, -0.14)
-    rigFang(HEAD, Vector3.new(s * 0.62, -0.48, -2.2), 0.36, 1.52)
-    rigFang(HEAD, Vector3.new(s * 0.27, -0.43, -2.26), 0.24, 0.92)
-    rigFang(HEAD, Vector3.new(s * 2.02, -0.22, -1.72), 0.3, 1.15, 0.02)
-    -- Small intermediate teeth
-    rigFang(HEAD, Vector3.new(s * 1.42, -0.44, -2.28), 0.22, 0.66, 0.04)
-    rigFang(HEAD, Vector3.new(s * 1.62, -0.4, -1.68), 0.22, 0.72, -0.02)
-    rigFang(HEAD, Vector3.new(s * 1.64, -0.36, -1.05), 0.2, 0.56, -0.06)
-    rigFang(HEAD, Vector3.new(s * 1.44, -0.34, -0.48), 0.19, 0.5, -0.1)
-    rigFang(HEAD, Vector3.new(s * 0.92, -0.45, -2.34), 0.2, 0.68, 0.03)
-end
--- Upper palate: rounded strip
-rigBall(HEAD, Vector3.new(2.4, 0.42, 2.3), hcf(0, -0.18, -1.45), C_FLESH_D, SMOOTH)
-
--- Lower jaw (coordinates relative to its joint)
-local JAW_PIVOT = Vector3.new(0, -0.5, 0.45)
-local JAW = RIG.jaw
-local function jcf(x, y, z, rx, ry, rz)
-    return CFrame.new(x, y, z) * CFrame.Angles(rx or 0, ry or 0, rz or 0)
-end
-
--- Smooth bone arc of the lower jaw
-for _, s in ipairs({ -1, 1 }) do
-    rigBall(JAW, Vector3.new(1.7, 1.85, 2.05), jcf(s * 1.65, -0.05, 0.1), C_HIDE, SLATE)
-    rigCapsule(JAW, Vector3.new(s * 1.85, -0.18, 0.6), Vector3.new(s * 1.8, -0.5, -1.3), 1.0, C_HIDE, SLATE)
-    rigCapsule(JAW, Vector3.new(s * 1.8, -0.5, -1.3), Vector3.new(s * 1.05, -0.62, -2.72), 0.84, C_HIDE, SLATE)
-    rigCapsule(JAW, Vector3.new(s * 1.05, -0.62, -2.72), Vector3.new(0, -0.64, -3.02), 0.78, C_HIDE, SLATE)
-    rigBall(JAW, Vector3.new(1.0, 0.7, 1.1), jcf(s * 2.0, -0.55, -0.35), C_HIDE2, ROCK)
-end
-rigBall(JAW, Vector3.new(3.3, 1.15, 3.0), jcf(0, -0.28, -1.25), C_HIDE2, ROCK)
-rigBall(JAW, Vector3.new(2.7, 1.0, 2.35), jcf(0, 0.0, -0.95), C_FLESH, SMOOTH)
-rigBall(JAW, Vector3.new(3.0, 0.55, 2.75), jcf(0, 0.16, -1.25), C_FLESH_D, SMOOTH)
--- Bone plate on the chin and side ridges
-rigBall(JAW, Vector3.new(2.5, 0.62, 1.15), jcf(0, -0.66, -2.92), C_BONE_D, BONE)
-rigBall(JAW, Vector3.new(1.8, 0.42, 0.95), jcf(0, -0.3, -2.25, 0.12, 0, 0), C_IRON, METAL)
-for _, s in ipairs({ -1, 1 }) do
-    rigCapsule(JAW, Vector3.new(s * 1.55, -0.4, -1.35), Vector3.new(s * 1.15, -0.72, -2.55), 0.42, C_BONE_D, BONE)
-    rigBall(JAW, Vector3.new(0.72, 0.5, 0.72), jcf(s * 0.55, -0.78, -2.98), C_BONE_D, BONE)
-end
--- Tongue-tentacle: smooth segments
-rigCapsule(JAW, Vector3.new(0, 0.22, -0.85), Vector3.new(0, 0.3, -1.55), 0.46, C_FLESH_D, SMOOTH)
-rigCapsule(JAW, Vector3.new(0, 0.3, -1.55), Vector3.new(0, 0.38, -2.35), 0.38, C_FLESH, SMOOTH)
-rigBall(JAW, Vector3.new(0.42, 0.36, 0.42), jcf(0, 0.42, -2.48), C_FLESH_D, SMOOTH)
-for _, s in ipairs({ -1, 1 }) do
-    rigFang(JAW, Vector3.new(s * 1.45, 0.14, -1.85), 0.4, 1.62, -0.04, s * 0.04)
-    rigFang(JAW, Vector3.new(s * 1.58, 0.16, -1.25), 0.32, 1.16, 0.02)
-    rigFang(JAW, Vector3.new(s * 1.48, 0.18, -0.65), 0.27, 0.9, 0.08)
-    rigFang(JAW, Vector3.new(s * 0.55, 0.12, -2.15), 0.31, 1.3)
-    rigFang(JAW, Vector3.new(s * 0.22, 0.1, -2.2), 0.22, 0.8)
-    rigFang(JAW, Vector3.new(s * 1.9, 0.05, -1.5), 0.26, 1.05, 0.04)
-    -- Small teeth
-    rigFang(JAW, Vector3.new(s * 1.52, 0.15, -2.28), 0.2, 0.6, 0.02)
-    rigFang(JAW, Vector3.new(s * 1.64, 0.14, -1.66), 0.2, 0.64, 0.0)
-    rigFang(JAW, Vector3.new(s * 1.62, 0.16, -1.05), 0.18, 0.52, 0.04)
-    rigFang(JAW, Vector3.new(s * 1.34, 0.15, -0.48), 0.17, 0.44, 0.06)
-    -- Side jaw spikes (curved)
-    buildHorn(JAW, {
-        Vector3.new(s * 1.5, -0.35, -0.25),
-        Vector3.new(s * 2.05, -0.58, 0.3),
-        Vector3.new(s * 2.6, -0.85, 1.0),
-    }, { 0.24, 0.16, 0.03 }, C_BONE_D, C_CLAW)
-end
-
--- Arms
-local SHOULDER_LOCAL = {
-    [1] = Vector3.new(6.1, 10.35 - 5.6, 0.1),
-    [-1] = Vector3.new(-6.1, 10.35 - 5.6, 0.1),
-}
-local ELBOW_LOCAL = {
-    [1] = Vector3.new(1.55, -6.0, -0.1),
-    [-1] = Vector3.new(-1.55, -6.0, -0.1),
-}
-
-local function buildArm(s)
-    local upper = s > 0 and RIG.armR or RIG.armL
-    local fore = s > 0 and RIG.foreR or RIG.foreL
-    local function u(x, y, z)
-        return Vector3.new(s * x, y, z)
-    end
-
-    -- Shoulder: large deltoid made of rounded lobes
-    rigBall(upper, Vector3.new(5.4, 5.5, 5.3), CFrame.new(u(0.15, 0.05, 0.0)), C_HIDE2, ROCK)
-    rigBall(upper, Vector3.new(3.4, 3.0, 3.4), CFrame.new(u(0.8, 1.25, -0.55)), C_HIDE, SLATE)
-    rigBall(upper, Vector3.new(3.5, 3.1, 3.5), CFrame.new(u(0.6, 1.2, 1.05)), C_HIDE, SLATE)
-    rigBall(upper, Vector3.new(2.7, 2.4, 2.8), CFrame.new(u(0.25, -0.35, 0.3)), C_HIDE, SLATE)
-    -- Layered rounded pauldrons
-    rigBall(upper, Vector3.new(3.9, 1.25, 4.3), CFrame.new(u(0.45, 1.55, -0.15)) * CFrame.Angles(0, 0, s * -0.22), C_IRON, METAL)
-    rigBall(upper, Vector3.new(3.2, 0.75, 3.6), CFrame.new(u(0.5, 2.08, 0.05)) * CFrame.Angles(0, 0, s * -0.28), C_HIDE2, ROCK)
-    rigCapsule(upper, u(0.0, 1.35, 1.75), u(1.35, 1.7, 1.9), 0.42, C_BONE_D, BONE)
-    -- Curved shoulder horns
-    buildHorn(upper, {
-        u(1.0, 2.0, 0.3),
-        u(1.55, 2.8, 0.72),
-        u(2.05, 3.6, 1.2),
-        u(2.6, 4.8, 2.2),
-    }, { 0.36, 0.28, 0.18, 0.03 }, C_BONE_D, C_CLAW)
-    buildHorn(upper, {
-        u(2.0, 1.6, 0.3),
-        u(2.7, 1.98, 0.82),
-        u(3.4, 2.4, 1.4),
-        u(4.15, 2.75, 2.6),
-    }, { 0.27, 0.2, 0.13, 0.03 }, C_BONE_D, C_CLAW)
-    buildHorn(upper, {
-        u(0.6, 1.8, 1.6),
-        u(0.95, 2.5, 2.5),
-        u(1.3, 3.2, 3.4),
-    }, { 0.28, 0.2, 0.03 }, C_BONE_D, C_CLAW)
-    buildHorn(upper, {
-        u(1.9, 0.9, 1.2),
-        u(2.6, 1.2, 1.95),
-        u(3.3, 1.5, 2.7),
-    }, { 0.32, 0.22, 0.03 }, C_BONE_D, C_CLAW)
-
-    -- Upper arm: rounded muscle mass, biceps and triceps
-    rigBall(upper, Vector3.new(4.0, 5.6, 4.3), CFrame.new(u(0.95, -2.95, 0.0)) * CFrame.Angles(0, 0, s * 0.14), C_HIDE, SLATE)
-    rigBall(upper, Vector3.new(2.45, 4.25, 2.65), CFrame.new(u(0.95, -2.6, -1.25)), C_FLESH_D, SMOOTH)
-    rigBall(upper, Vector3.new(3.1, 3.0, 2.0), CFrame.new(u(0.7, -1.55, -0.85)) * CFrame.Angles(0, 0, s * 0.2), C_FLESH_D, SMOOTH)
-    rigBall(upper, Vector3.new(2.75, 4.6, 2.7), CFrame.new(u(0.75, -2.75, 1.35)), C_HIDE2, ROCK)
-    rigBall(upper, Vector3.new(3.3, 3.1, 2.1), CFrame.new(u(0.55, -1.45, 1.15)) * CFrame.Angles(0, 0, s * -0.18), C_HIDE2, ROCK)
-    -- Biceps tendons and side veins
-    rigCapsule(upper, u(0.95, -0.85, -1.6), u(1.02, -4.35, -1.92), 0.36, C_TENDON, SMOOTH)
-    rigCapsule(upper, u(1.02, -4.35, -1.92), u(1.55, -5.8, -1.35), 0.3, C_BONE_D, BONE)
-    rigCapsule(upper, u(1.85, -1.7, -1.4), u(1.9, -4.2, -1.55), 0.32, C_BONE_D, BONE)
-    rigCapsule(upper, u(0.15, -1.5, -0.45), u(0.38, -4.75, -0.35), 0.5, C_TENDON, SMOOTH)
-    rigCapsule(upper, u(1.9, -1.35, 1.45), u(2.05, -4.7, 1.6), 0.44, C_TENDON, SMOOTH)
-
-    -- Elbow: rounded joint, bone ridge and spikes
-    rigBall(upper, Vector3.new(3.35, 3.35, 3.65), CFrame.new(u(1.55, -6.0, -0.1)), C_HIDE, SLATE)
-    rigCapsule(upper, u(0.55, -5.95, 0.6), u(2.45, -6.05, 0.85), 0.58, C_BONE_D, BONE)
-    buildHorn(upper, {
-        u(1.55, -6.0, 0.4),
-        u(1.8, -6.25, 1.4),
-        u(2.0, -6.4, 2.4),
-        u(2.15, -6.8, 3.5),
-    }, { 0.3, 0.22, 0.15, 0.03 }, C_BONE_D, C_CLAW)
-    buildHorn(upper, {
-        u(1.55, -6.0, 1.2),
-        u(1.65, -6.7, 2.0),
-        u(1.75, -7.4, 2.8),
-    }, { 0.22, 0.15, 0.03 }, C_BONE_D, C_CLAW)
-
-    -- Forearm: rounded muscle masses, two bones, veins and spikes
-    local function wristCF(x,y,z,rx) return jcf(s*x,y,z,rx) end
-    rigBall(fore, Vector3.new(3.5, 4.5, 3.85), wristCF(0.12, -2.3, -0.28, -0.05), C_HIDE, SLATE)
-    rigBall(fore, Vector3.new(2.95, 3.45, 3.4), wristCF(0.16, -4.05, -0.45, -0.05), C_HIDE2, ROCK)
-    rigCapsule(fore, Vector3.new(-s*0.7, -0.95, -0.35), Vector3.new(-s*0.82, -4.85, -0.55), 0.7, C_BONE_D, BONE)
-    rigCapsule(fore, Vector3.new(s*1.1, -1.0, -0.55), Vector3.new(s*1.02, -4.85, -0.8), 0.64, C_BONE, BONE)
-    rigBall(fore, Vector3.new(2.7, 3.9, 1.1), jcf(0.0, -2.8, -2.2), C_FLESH, SMOOTH)
-    rigBall(fore, Vector3.new(2.15, 3.25, 1.05), wristCF(0.12, -3.25, -2.1), C_FLESH_D, SMOOTH)
-    rigCapsule(fore, Vector3.new(-0.95, -1.3, -2.42), Vector3.new(-0.95, -4.45, -2.52), 0.34, C_BONE_D, BONE)
-    rigCapsule(fore, Vector3.new(0.95, -1.3, -2.42), Vector3.new(0.95, -4.45, -2.52), 0.34, C_BONE_D, BONE)
-    rigCapsule(fore, Vector3.new(-0.05, -1.2, -2.56), Vector3.new(0.05, -4.55, -2.5), 0.26, C_TENDON, SMOOTH)
-    -- Elbow horn-spikes
-    buildHorn(fore, {
-        Vector3.new(s * 1.55, -1.9, 0.7),
-        Vector3.new(s * 2.1, -1.68, 1.7),
-        Vector3.new(s * 2.55, -1.42, 2.6),
-        Vector3.new(s * 2.95, -1.1, 3.75),
-    }, { 0.3, 0.22, 0.15, 0.03 }, C_BONE_D, C_CLAW)
-    buildHorn(fore, {
-        Vector3.new(s * 1.4, -1.2, 1.0),
-        Vector3.new(s * 1.8, -0.7, 2.0),
-        Vector3.new(s * 2.1, -0.2, 3.0),
-    }, { 0.25, 0.17, 0.03 }, C_BONE_D, C_CLAW)
-    buildHorn(fore, {
-        Vector3.new(s * 1.7, -3.6, -1.2),
-        Vector3.new(s * 2.05, -4.4, -1.8),
-        Vector3.new(s * 2.4, -5.2, -2.4),
-    }, { 0.25, 0.17, 0.03 }, C_BONE_D, C_CLAW)
-    -- Rounded bracer: layered ellipsoids
-    rigBall(fore, Vector3.new(3.25, 1.05, 3.7), wristCF(0.1, -2.1, -0.45, -0.05), C_IRON, METAL)
-    rigBall(fore, Vector3.new(3.4, 0.46, 3.85), wristCF(0.1, -1.76, -0.43, -0.05), C_HIDE2, ROCK)
-    rigBall(fore, Vector3.new(3.1, 0.44, 3.55), wristCF(0.1, -2.44, -0.47, -0.05), C_HIDE2, ROCK)
-    -- Wrist and hand
-    rigBall(fore, Vector3.new(2.7, 1.95, 2.55), wristCF(0.15, -5.05, -0.55), C_HIDE, SLATE)
-    rigBall(fore, Vector3.new(4.8, 3.25, 4.7), wristCF(0.15, -5.8, -0.65), C_HIDE2, ROCK)
-    rigBall(fore, Vector3.new(4.25, 2.25, 3.85), wristCF(0.22, -6.45, -1.35, -0.18), C_HIDE2, ROCK)
-    rigBall(fore, Vector3.new(4.3, 0.6, 1.15), wristCF(0.25, -6.86, -2.85), C_BONE_D, BONE)
-    rigBall(fore, Vector3.new(3.5, 0.5, 0.95), wristCF(0.25, -6.34, -2.15, -0.1), C_BONE_D, BONE)
-
-    -- Fingers: rounded phalanges with joints, hook claws and bone plates
-    local fx = { -1.9, -0.65, 0.65, 1.9 }
-    for i = 1, 4 do
-        local x = fx[i]
-        local spread = (i == 1 or i == 4) and 0.08 or 0
-        local lenF = (i == 2 or i == 3) and 1.06 or 1.0
-        local p0 = Vector3.new(s*0.25 + x, -6.72, -2.25)
-        local p1 = Vector3.new(s*0.25 + x * (1.05 + spread), -7.8 * lenF, -4.2)
-        local p2 = Vector3.new(s*0.25 + x * (1.1 + spread), -8.52 * lenF, -6.05)
-        local p3 = Vector3.new(s*0.25 + x * (1.14 + spread), -8.15 * lenF, -7.7)
-        rigBall(fore, Vector3.new(1.36, 1.26, 1.36), CFrame.new(p0), C_HIDE2, ROCK)
-        rigCyl(fore, p0, p1, 1.0, C_HIDE2, ROCK)
-        rigBall(fore, Vector3.new(1.06, 1.06, 1.06), CFrame.new(p1), C_HIDE2, ROCK)
-        rigCyl(fore, p1, p2, 0.8, C_BONE_D, BONE)
-        rigBall(fore, Vector3.new(0.84, 0.84, 0.84), CFrame.new(p2), C_CLAW, SLATE)
-        local clawMid = p2:Lerp(p3, 0.5) + Vector3.new(0, 0.3 * lenF, 0)
-        buildHorn(fore, { p2, clawMid, p3 }, { 0.4, 0.28, 0.035 }, C_BONE_D, C_CLAW, SLATE)
-        -- Joint spike on the bend
-        buildHorn(fore, {
-            p1,
-            p1 + Vector3.new(0, 0.72, 0.35),
-            p1 + Vector3.new(0, 1.25, 0.85),
-        }, { 0.24, 0.16, 0.03 }, C_BONE_D, C_CLAW)
-        -- Bone plate on the back of the finger
-        rigBall(fore, Vector3.new(0.72, 0.44, 1.25), CFrame.new(p0:Lerp(p1, 0.55) + Vector3.new(0, 0.46, 0)), C_BONE_D, BONE)
-    end
-    -- Thumb-claw on the side of the hand
-    local tx = -s * 2.15
-    local t0 = Vector3.new(tx, -6.45, -2.0)
-    local t1 = Vector3.new(tx * 1.05, -7.15, -3.4)
-    local t2 = Vector3.new(tx * 1.08, -7.05, -4.75)
-    rigCapsule(fore, t0, t1, 0.86, C_HIDE2, ROCK, 0.9)
-    rigBall(fore, Vector3.new(0.9, 0.9, 0.9), CFrame.new(t1), C_HIDE2, ROCK)
-    buildHorn(fore, { t1, t1:Lerp(t2, 0.5) + Vector3.new(0, 0.22, 0), t2 }, { 0.34, 0.24, 0.03 }, C_BONE_D, C_CLAW, SLATE)
-
-    -- Smoke from the shoulders
-    local shoulderPart = upper[1].part
-    local smokeAtt = Instance.new("Attachment")
-    smokeAtt.Position = Vector3.new(0, 2.4 * MS, 0.5 * MS)
-    smokeAtt.Parent = shoulderPart
-    local smoke = Instance.new("ParticleEmitter")
-    smoke.Name = "ShoulderSmoke"
-    smoke.Texture = "rbxasset://textures/particles/smoke_main.dds"
-    smoke.Color = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(80, 22, 22)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(15, 12, 15)),
-    })
-    smoke.Size = NumberSequence.new({
-        NumberSequenceKeypoint.new(0, 1.6 * MS),
-        NumberSequenceKeypoint.new(0.5, 3.2 * MS),
-        NumberSequenceKeypoint.new(1, 4.4 * MS),
-    })
-    smoke.Transparency = NumberSequence.new({
-        NumberSequenceKeypoint.new(0, 0.55),
-        NumberSequenceKeypoint.new(0.6, 0.75),
-        NumberSequenceKeypoint.new(1, 1),
-    })
-    smoke.Lifetime = NumberRange.new(1.0, 1.9)
-    smoke.Rate = 4
-    smoke.Speed = NumberRange.new(0.6, 1.8)
-    smoke.SpreadAngle = Vector2.new(35, 35)
-    smoke.EmissionDirection = Enum.NormalId.Top
-    smoke.LightEmission = 0.15
-    smoke.Parent = smokeAtt
-end
-
-buildArm(1)
-buildArm(-1)
-
--- Legs (short, predatory; coordinates relative to the pelvis)
-local HIP_LOCAL = {
-    [1] = Vector3.new(3.0, 3.65, 0.45),
-    [-1] = Vector3.new(-3.0, 3.65, 0.45),
-}
-local KNEE_LOCAL = {
-    [1] = Vector3.new(0.65, -2.15, -0.15),
-    [-1] = Vector3.new(-0.65, -2.15, -0.15),
-}
-local function buildLegFixed(s)
-    local hip = s > 0 and RIG.legR or RIG.legL
-    local shinList = s > 0 and (RIG.shinR or {}) or (RIG.shinL or {})
-    if s > 0 then RIG.shinR = shinList else RIG.shinL = shinList end
-
-    rigBall(hip, Vector3.new(4.0, 3.9, 4.5), CFrame.new(0, 0, 0), C_HIDE, SLATE)
-    rigBall(hip, Vector3.new(3.5, 3.3, 4.1), CFrame.new(s * 0.45, -1.0, 0.0), C_HIDE2, ROCK)
-    rigBall(hip, Vector3.new(3.15, 2.75, 3.5), CFrame.new(s * 0.45, -1.28, -0.1), C_HIDE2, ROCK)
-    rigCapsule(hip, Vector3.new(s * 0.9, -1.05, -1.35), Vector3.new(s * 1.65, -1.25, -1.95), 0.6, C_BONE_D, BONE)
-    rigBall(hip, Vector3.new(2.8, 2.8, 3.0), CFrame.new(s * 0.65, -2.15, -0.15), C_HIDE2, ROCK)
-    -- Rounded knee cap
-    rigBall(hip, Vector3.new(2.3, 1.05, 2.9), CFrame.new(s * 0.65, -0.62, -0.1) * CFrame.Angles(0, 0, s * 0.2), C_IRON, METAL)
-    rigBall(hip, Vector3.new(2.55, 0.5, 3.15), CFrame.new(s * 0.65, -0.3, -0.12) * CFrame.Angles(0, 0, s * 0.2), C_HIDE2, ROCK)
-    buildHorn(hip, {
-        Vector3.new(s * 1.2, -1.6, 1.0),
-        Vector3.new(s * 1.65, -1.9, 1.65),
-        Vector3.new(s * 2.2, -2.2, 2.4),
-    }, { 0.28, 0.2, 0.03 }, C_BONE_D, C_CLAW)
-    rigCapsule(hip, Vector3.new(s * 1.75, -0.4, -0.35), Vector3.new(s * 1.5, -1.9, -0.55), 0.46, C_TENDON, SMOOTH)
-
-    -- Shin and paw: soft volumes, claw-toes
-    rigBall(shinList, Vector3.new(2.8, 2.15, 2.95), CFrame.new(0, -0.6, 0.2), C_HIDE2, ROCK)
-    rigBall(shinList, Vector3.new(2.4, 1.5, 2.5), CFrame.new(0, -0.35, -0.25), C_HIDE, SLATE)
-    rigBall(shinList, Vector3.new(3.7, 1.2, 5.1), CFrame.new(0, -1.0, -0.95), C_HIDE, SLATE)
-    rigCapsule(shinList, Vector3.new(0, -0.3, 1.0), Vector3.new(0, -0.8, 1.9), 0.58, C_BONE_D, BONE)
-    buildHorn(shinList, {
-        Vector3.new(0, -0.35, 1.6),
-        Vector3.new(0, -0.45, 2.25),
-        Vector3.new(0, -0.55, 2.9),
-    }, { 0.25, 0.17, 0.03 }, C_BONE_D, C_CLAW)
-    for _, x in ipairs({ -1.05, 0, 1.05 }) do
-        rigBall(shinList, Vector3.new(1.2, 1.0, 1.3), CFrame.new(x, -0.95, -2.85), C_HIDE2, ROCK)
-        rigCyl(shinList, Vector3.new(x, -0.92, -2.85), Vector3.new(x, -1.02, -3.65), 0.6, C_HIDE2, ROCK)
-        rigBall(shinList, Vector3.new(0.66, 0.62, 0.66), CFrame.new(x, -1.02, -3.65), C_CLAW, SLATE)
-        buildHorn(shinList, {
-            Vector3.new(x, -1.02, -3.65),
-            Vector3.new(x, -1.1, -3.95),
-            Vector3.new(x, -1.38, -4.35),
-        }, { 0.28, 0.19, 0.03 }, C_BONE_D, C_CLAW, SLATE)
-    end
-end
-buildLegFixed(1)
-buildLegFixed(-1)
-
--- Tentacles on the back (updated in pose): 8 total
-local TENDRIL_BASES = {
-    Vector3.new(-3.9, 9.9, 1.7),
-    Vector3.new(-3.0, 10.55, 2.35),
-    Vector3.new(-1.05, 10.8, 2.75),
-    Vector3.new(1.05, 10.8, 2.75),
-    Vector3.new(3.0, 10.55, 2.35),
-    Vector3.new(3.9, 9.9, 1.7),
-    Vector3.new(-2.0, 9.4, 2.5),
-    Vector3.new(2.0, 9.4, 2.5),
-}
-local TENDRIL_DIAS = { 0.95, 0.72, 0.5, 0.24 }
-for i = 1, #TENDRIL_BASES do
-    local origin = TENDRIL_BASES[i]
-    local segs = {base = (origin - Vector3.new(0,5.6,0))*MS, side = math.sign(origin.X), offset = math.abs(origin.X)*1.32}
-    for k = 1, 4 do
-        local dia = TENDRIL_DIAS[k]
-        local isTip = k == 4
-        local p = newPart(monsterModel, {
-            Shape = Enum.PartType.Cylinder,
-            Size = Vector3.new(1.98 + dia*0.27, dia, dia)*MS,
-            CFrame = CFrame.new(ARENA_CENTER),
-            Color = isTip and Color3.fromRGB(225, 54, 40) or C_FLESH_D,
-            Material = isTip and Enum.Material.Neon or SMOOTH,
-            Transparency = isTip and 0.1 or 0,
-        })
-        p.CastShadow = k <= 2
-        segs[k] = #ALL_RIG_PARTS + 1
-        ALL_RIG_PARTS[#ALL_RIG_PARTS + 1] = p
-        PART_BASE_TRANS[p] = p.Transparency
-    end
-    TENDRILS[i] = segs
-end
-
-for _, eye in ipairs(EYE_PARTS) do
-    EYE_BASE[eye] = eye.Size
-end
-
--- Red rim glow
-local mobHighlight = Instance.new("Highlight")
-mobHighlight.Name = "MonsterHighlight"
-mobHighlight.Adornee = monsterModel
-mobHighlight.FillColor = Color3.fromRGB(120, 18, 18)
-mobHighlight.FillTransparency = 0.9
-mobHighlight.OutlineColor = Color3.fromRGB(255, 62, 38)
-mobHighlight.OutlineTransparency = 0.55
-mobHighlight.DepthMode = Enum.HighlightDepthMode.Occluded
-mobHighlight.Parent = monsterModel
-
-local rootCFCache = CFrame.new()
-local bodyCFCache = CFrame.new()
-local lastPoseFade = 0
-local lastEyeScale, lastHeat = -1, -1
-local axisTurn = CFrame.Angles(0,math.pi*0.5,0)
-eyeLight.Range = 17 * MS
-
-local function applyArm(upperList, foreList, shoulderLocal, elbowLocal, a)
-    a = a or {}
-    local scf = bodyCFCache * CFrame.new(shoulderLocal * MS)
-        * CFrame.Angles(a.sx or 0, a.sy or 0, a.sz or 0)
-    applyGroup(upperList, scf)
-    local ecf = scf * CFrame.new(elbowLocal * MS) * CFrame.Angles(a.ex or 0, a.ey or 0, a.ez or 0)
-    applyGroup(foreList, ecf)
-end
-
-local function applyLeg(legList, shinList, hipLocal, kneeLocal, l)
-    l = l or {}
-    local hcf = rootCFCache * CFrame.new(hipLocal * MS) * CFrame.Angles(l.hx or 0, l.hy or 0, l.hz or 0)
-    applyGroup(legList, hcf)
-    local kcf = hcf * CFrame.new(kneeLocal * MS) * CFrame.Angles(l.kx or 0, 0, 0)
-    applyGroup(shinList, kcf)
-end
-
-applyMonsterPose = function(pose, time)
-    local rootCF = CFrame.new(pose.pos + Vector3.new(0, (pose.bob or 0) * MS, 0))
-        * CFrame.Angles(0, pose.yaw or 0, 0)
-        * CFrame.Angles(pose.pitch or 0, 0, pose.roll or 0)
-    rootCFCache = rootCF
-
-    local bodyCF = rootCF * CFrame.new(0, 5.6 * MS, 0)
-        * CFrame.Angles(pose.bodyPitch or 0, pose.bodyYaw or 0, pose.bodyRoll or 0)
-    bodyCFCache = bodyCF
-    applyGroup(RIG.body, bodyCF)
-
-    local headCF = bodyCF * CFrame.new(HEAD_PIVOT * MS)
-        * CFrame.Angles(pose.headPitch or 0, pose.headYaw or 0, pose.headRoll or 0)
-    applyGroup(RIG.head, headCF)
-
-    local jawCF = headCF * CFrame.new(JAW_PIVOT * MS) * CFrame.Angles(-(pose.jaw or 0), 0, 0)
-    applyGroup(RIG.jaw, jawCF)
-
-    applyArm(RIG.armR, RIG.foreR, SHOULDER_LOCAL[1], ELBOW_LOCAL[1], pose.armR)
-    applyArm(RIG.armL, RIG.foreL, SHOULDER_LOCAL[-1], ELBOW_LOCAL[-1], pose.armL)
-    applyLeg(RIG.legR, RIG.shinR, HIP_LOCAL[1], KNEE_LOCAL[1], pose.legR)
-    applyLeg(RIG.legL, RIG.shinL, HIP_LOCAL[-1], KNEE_LOCAL[-1], pose.legL)
-
-    -- Tentacles: chain of four segments, glowing tip
-    local amp = pose.tendrilAmp or 1
-    local phase = time * 1.9 + (pose.tendrilPhase or 0)
-    for i = 1, #TENDRILS do
-        local segs = TENDRILS[i]
-        local prev = segs.base
-        local wave = phase + segs.offset
-        for k = 1, 4 do
-            local sway = math.sin(wave-k*0.68) * (0.11 + k*0.048) * amp
-            local swayZ = math.cos(wave*0.8-k*0.56) * 0.17 * amp
-            local dir = Vector3.new(segs.side*(0.11+segs.offset*0.043+sway), -1, 0.39+swayZ).Unit
-            local nxt = prev + dir * (1.98*MS)
-            local mid = (prev + nxt) * 0.5
-            frames[segs[k]] = bodyCF * CFrame.lookAt(mid,nxt) * axisTurn
-            prev = nxt
-        end
-    end
-    Workspace:BulkMoveTo(ALL_RIG_PARTS, frames, Enum.BulkMoveMode.FireCFrameChanged)
-
-    -- Core, eye and glow pulse
-    local pulse = 1 + math.sin(time * 5.4) * 0.075
-    local coreScale = (pose.coreScale or 1) * pulse
-    coreOuter.Size = Vector3.new(2.9, 3.1, 2.1) * MS * coreScale
-    coreInner.Size = Vector3.new(1.5, 1.8, 1.3) * MS * (pose.coreScale or 1) * (1 + math.sin(time * 8.1) * 0.1)
-    local heat = math.clamp(pose.coreColorMix or 0,0,1)
-    if heat ~= lastHeat then
-        local ember = C_CORE:Lerp(Color3.fromRGB(255,162,53), heat)
-        coreOuter.Color, coreLight.Color = ember, ember
-        coreInner.Color = Color3.fromRGB(255,178,72):Lerp(Color3.fromRGB(255,246,212),heat)
-        mobHighlight.OutlineColor = ember
-        local iris = C_EYE:Lerp(Color3.fromRGB(255,218,112),heat)
-        eyeLight.Color = iris
-        for _,eye in ipairs(EYE_PARTS) do eye.Color = iris end
-        lastHeat = heat
-    end
-    coreLight.Brightness = (pose.coreBrightness or 4) * (0.86 + 0.22 * math.sin(time * 7.2))
-    coreLight.Range = (28 + (pose.coreBrightness or 4) * 2) * MS * 0.85
-
-    local eyeScale = pose.eyeScale or 1
-    if math.abs(eyeScale-lastEyeScale) > 0.005 then
-        for _, eye in ipairs(EYE_PARTS) do eye.Size = EYE_BASE[eye] * eyeScale end
-        lastEyeScale = eyeScale
-    end
-    eyeLight.Brightness = (pose.eyeBrightness or 2.6) * (0.9 + 0.14 * math.sin(time * 9.1))
-
-    -- Dissolving into the black beam: fade all parts out
-    local fade = math.clamp(pose.fade or 0, 0, 1)
-
-    local hl = pose.highlight or 0
-    mobHighlight.FillTransparency = math.clamp(0.9 - 0.42 * hl + fade, 0, 1)
-    mobHighlight.OutlineTransparency = math.clamp(0.55 - 0.45 * hl + fade, 0, 1)
-    mobHighlight.Enabled = fade < 0.995
-
-    if fade ~= lastPoseFade then
-        for i = 1, #ALL_RIG_PARTS do
-            local p = ALL_RIG_PARTS[i]
-            local bt = PART_BASE_TRANS[p] or 0
-            p.Transparency = math.clamp(bt + fade * (1 - bt), 0, 1)
-        end
-    end
-    lastPoseFade = fade
-end
-end
---==============================================================
--- Arena and combat HUD (compact)
---==============================================================
-local ACTIONS = {
-    toggleArena = function() end,
-    attack = function() end,
-}
-
-local ui
-local gui
-
-do
-
-local function getGuiParent()
-    local ok, hidden = pcall(function()
-        if type(gethui) == "function" then return gethui() end
-        if type(get_hidden_gui) == "function" then return get_hidden_gui() end
-        return nil
-    end)
-    if ok and typeof(hidden) == "Instance" then return hidden end
-    return PLAYER_GUI
-end
-
-local guiParent = getGuiParent()
-pcall(function()
-    local oldUi = guiParent and guiParent:FindFirstChild("SCP_BossArena_UI")
-    if oldUi then oldUi:Destroy() end
-end)
-
-gui = Instance.new("ScreenGui")
-gui.Name = "SCP_BossArena_UI"
-gui.ResetOnSpawn = false
-gui.IgnoreGuiInset = true
-gui.DisplayOrder = 80
-pcall(function() gui.Parent = guiParent end)
-pcall(function()
-    local protect = rawget(_G, "protect_gui") or rawget(_G, "protectgui")
-    if type(protect) == "function" then pcall(protect, gui) end
-end)
-
-local function mk(class, props, parent)
-    local obj = Instance.new(class)
-    for k, v in pairs(props) do obj[k] = v end
-    if parent then obj.Parent = parent end
-    return obj
-end
-
-local COL = {
-    panel = Color3.fromRGB(13, 11, 14),
-    panel2 = Color3.fromRGB(22, 16, 18),
-    border = Color3.fromRGB(135, 34, 34),
-    red = Color3.fromRGB(214, 40, 34),
-    redBright = Color3.fromRGB(255, 78, 48),
-    orange = Color3.fromRGB(255, 152, 62),
-    bone = Color3.fromRGB(232, 222, 204),
-    dim = Color3.fromRGB(160, 146, 144),
-    green = Color3.fromRGB(76, 214, 112),
-    yellow = Color3.fromRGB(240, 190, 62),
-}
-
-ui = {}
-
--- Arena button in the top left
-local arenaBtn = mk("TextButton", {
-    Name = "ArenaButton",
-    Position = UDim2.fromOffset(18, 18),
-    Size = UDim2.fromOffset(188, 48),
-    BackgroundColor3 = COL.panel,
-    BackgroundTransparency = 0.08,
-    BorderSizePixel = 0,
-    AutoButtonColor = true,
-    Text = "",
-    ZIndex = 6,
-}, gui)
-mk("UICorner", { CornerRadius = UDim.new(0, 10) }, arenaBtn)
-mk("UIStroke", { Color = COL.border, Transparency = 0.25, Thickness = 1.4 }, arenaBtn)
-local arenaBtnAccent = mk("Frame", {
-    Position = UDim2.fromOffset(0, 8),
-    Size = UDim2.new(0, 4, 1, -16),
-    BackgroundColor3 = COL.red,
-    BorderSizePixel = 0,
-    ZIndex = 7,
-}, arenaBtn)
-mk("UICorner", { CornerRadius = UDim.new(1, 0) }, arenaBtnAccent)
-local arenaBtnTitle = mk("TextLabel", {
-    Position = UDim2.fromOffset(16, 6),
-    Size = UDim2.new(1, -24, 0, 20),
-    BackgroundTransparency = 1,
-    Font = Enum.Font.GothamBold,
-    TextSize = 15,
-    TextColor3 = COL.bone,
-    TextXAlignment = Enum.TextXAlignment.Left,
-    Text = "ARENA  [F6]",
-    ZIndex = 7,
-}, arenaBtn)
-local arenaBtnSub = mk("TextLabel", {
-    Position = UDim2.fromOffset(16, 25),
-    Size = UDim2.new(1, -24, 0, 16),
-    BackgroundTransparency = 1,
-    Font = Enum.Font.Gotham,
-    TextSize = 11,
-    TextColor3 = COL.dim,
-    TextXAlignment = Enum.TextXAlignment.Left,
-    Text = "teleport to the boss",
-    ZIndex = 7,
-}, arenaBtn)
-arenaBtn.MouseButton1Click:Connect(function()
-    pcall(ACTIONS.toggleArena)
-end)
-
--- Teleport progress panel
-local tpPanel = mk("Frame", {
-    Name = "TeleportPanel",
-    AnchorPoint = Vector2.new(0.5, 0),
-    Position = UDim2.new(0.5, 0, 0, 86),
-    Size = UDim2.fromOffset(380, 64),
-    BackgroundColor3 = COL.panel,
-    BackgroundTransparency = 0.08,
-    BorderSizePixel = 0,
-    Visible = false,
-    ZIndex = 12,
-}, gui)
-mk("UICorner", { CornerRadius = UDim.new(0, 10) }, tpPanel)
-mk("UIStroke", { Color = COL.border, Transparency = 0.2, Thickness = 1.3 }, tpPanel)
-local tpLabel = mk("TextLabel", {
-    Position = UDim2.fromOffset(16, 8),
-    Size = UDim2.new(1, -32, 0, 22),
-    BackgroundTransparency = 1,
-    Font = Enum.Font.GothamBold,
-    TextSize = 14,
-    TextColor3 = COL.bone,
-    TextXAlignment = Enum.TextXAlignment.Left,
-    Text = "TELEPORTING...",
-    ZIndex = 13,
-}, tpPanel)
-local tpTrack = mk("Frame", {
-    Position = UDim2.fromOffset(16, 38),
-    Size = UDim2.new(1, -32, 0, 12),
-    BackgroundColor3 = Color3.fromRGB(38, 28, 30),
-    BorderSizePixel = 0,
-    ZIndex = 13,
-}, tpPanel)
-mk("UICorner", { CornerRadius = UDim.new(1, 0) }, tpTrack)
-local tpFill = mk("Frame", {
-    Size = UDim2.new(0, 0, 1, 0),
-    BackgroundColor3 = COL.red,
-    BorderSizePixel = 0,
-    ZIndex = 14,
-}, tpTrack)
-mk("UICorner", { CornerRadius = UDim.new(1, 0) }, tpFill)
-
--- Boss bar: name, HP bar, small status chips under the bar
-local bossPanel = mk("Frame", {
-    Name = "BossPanel",
-    AnchorPoint = Vector2.new(0.5, 0),
-    Position = UDim2.new(0.5, 0, 0, 18),
-    Size = UDim2.fromOffset(620, 98),
-    BackgroundColor3 = COL.panel,
-    BackgroundTransparency = 0.12,
-    BorderSizePixel = 0,
-    Visible = false,
-    ZIndex = 8,
-}, gui)
-mk("UICorner", { CornerRadius = UDim.new(0, 12) }, bossPanel)
-mk("UIStroke", { Color = COL.border, Transparency = 0.15, Thickness = 1.5 }, bossPanel)
-local bossTitle = mk("TextLabel", {
-    Position = UDim2.fromOffset(18, 8),
-    Size = UDim2.new(1, -36, 0, 26),
-    BackgroundTransparency = 1,
-    Font = Enum.Font.GothamBlack,
-    TextSize = 21,
-    TextColor3 = COL.bone,
-    TextXAlignment = Enum.TextXAlignment.Left,
-    Text = "DEVOURER",
-    ZIndex = 9,
-}, bossPanel)
-local bossTrack = mk("Frame", {
-    Position = UDim2.fromOffset(18, 40),
-    Size = UDim2.new(1, -36, 0, 22),
-    BackgroundColor3 = Color3.fromRGB(38, 25, 27),
-    BorderSizePixel = 0,
-    ClipsDescendants = true,
-    ZIndex = 9,
-}, bossPanel)
-mk("UICorner", { CornerRadius = UDim.new(0, 6) }, bossTrack)
-mk("UIStroke", { Color = Color3.fromRGB(80, 32, 32), Transparency = 0.2, Thickness = 1 }, bossTrack)
-local bossLag = mk("Frame", {
-    Name = "Lag",
-    Size = UDim2.new(1, 0, 1, 0),
-    BackgroundColor3 = Color3.fromRGB(255, 225, 190),
-    BorderSizePixel = 0,
-    ZIndex = 10,
-}, bossTrack)
-local bossFill = mk("Frame", {
-    Name = "Fill",
-    Size = UDim2.new(1, 0, 1, 0),
-    BackgroundColor3 = COL.red,
-    BorderSizePixel = 0,
-    ZIndex = 11,
-}, bossTrack)
-local bossGrad = mk("UIGradient", {
-    Color = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(140, 20, 20)),
-        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(236, 46, 34)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(120, 16, 18)),
-    }),
-    Rotation = 0,
-}, bossFill)
-local bossHpText = mk("TextLabel", {
-    Position = UDim2.fromOffset(0, 0),
-    Size = UDim2.new(1, 0, 1, 0),
-    BackgroundTransparency = 1,
-    Font = Enum.Font.GothamBold,
-    TextSize = 14,
-    TextColor3 = Color3.fromRGB(255, 246, 232),
-    TextStrokeTransparency = 0.4,
-    TextStrokeColor3 = Color3.fromRGB(0, 0, 0),
-    Text = "30000 / 30000",
-    ZIndex = 12,
-}, bossTrack)
-
--- Row of small chips under the HP bar
-local chipRow = mk("Frame", {
-    Name = "ChipRow",
-    Position = UDim2.fromOffset(18, 68),
-    Size = UDim2.new(1, -36, 0, 22),
-    BackgroundTransparency = 1,
-    ZIndex = 10,
-}, bossPanel)
-local chipLayout = mk("UIListLayout", {
-    FillDirection = Enum.FillDirection.Horizontal,
-    HorizontalAlignment = Enum.HorizontalAlignment.Center,
-    VerticalAlignment = Enum.VerticalAlignment.Center,
-    Padding = UDim.new(0, 6),
-    SortOrder = Enum.SortOrder.LayoutOrder,
-}, chipRow)
-
-local chipData = {
-    phase = nil,
-    rage = nil,
-    minions = nil,
-    respawn = nil,
-    event = nil,
-}
-local lastChipSig = ""
-
-local function refreshChips()
-    local order = { "phase", "rage", "minions", "respawn", "event" }
-    local sig = ""
-    for i = 1, #order do
-        local c = chipData[order[i]]
-        if c and c.text and c.text ~= "" then
-            sig = sig .. "|" .. order[i] .. ":" .. c.text .. ":" .. tostring(c.color)
-        end
-    end
-    if sig == lastChipSig then return end
-    lastChipSig = sig
-    local kids = chipRow:GetChildren()
-    for i = 1, #kids do
-        local k = kids[i]
-        if k:IsA("Frame") then k:Destroy() end
-    end
-    for i = 1, #order do
-        local c = chipData[order[i]]
-        if c and c.text and c.text ~= "" then
-            local chip = mk("Frame", {
-                Name = "Chip_" .. order[i],
-                AutomaticSize = Enum.AutomaticSize.X,
-                Size = UDim2.new(0, 0, 1, 0),
-                BackgroundColor3 = COL.panel2,
-                BackgroundTransparency = 0.08,
-                BorderSizePixel = 0,
-                LayoutOrder = i,
-                ZIndex = 11,
-            }, chipRow)
-            mk("UICorner", { CornerRadius = UDim.new(0, 5) }, chip)
-            mk("UIStroke", { Color = c.color or COL.border, Transparency = 0.2, Thickness = 1 }, chip)
-            mk("UIPadding", {
-                PaddingLeft = UDim.new(0, 8),
-                PaddingRight = UDim.new(0, 8),
-            }, chip)
-            mk("TextLabel", {
-                AutomaticSize = Enum.AutomaticSize.X,
-                Size = UDim2.new(0, 0, 1, 0),
-                BackgroundTransparency = 1,
-                Font = Enum.Font.GothamBold,
-                TextSize = 11,
-                TextColor3 = c.color or COL.orange,
-                Text = c.text,
-                ZIndex = 12,
-            }, chip)
-        end
-    end
-end
-
--- Player bar
-local playerPanel = mk("Frame", {
-    Name = "PlayerPanel",
-    AnchorPoint = Vector2.new(0.5, 1),
-    Position = UDim2.new(0.5, 0, 1, -28),
-    Size = UDim2.fromOffset(390, 58),
-    BackgroundColor3 = COL.panel,
-    BackgroundTransparency = 0.12,
-    BorderSizePixel = 0,
-    Visible = false,
-    ZIndex = 8,
-}, gui)
-mk("UICorner", { CornerRadius = UDim.new(0, 10) }, playerPanel)
-mk("UIStroke", { Color = Color3.fromRGB(90, 50, 50), Transparency = 0.25, Thickness = 1.2 }, playerPanel)
-local playerLabel = mk("TextLabel", {
-    Position = UDim2.fromOffset(14, 6),
-    Size = UDim2.new(1, -28, 0, 18),
-    BackgroundTransparency = 1,
-    Font = Enum.Font.GothamBold,
-    TextSize = 12,
-    TextColor3 = COL.bone,
-    TextXAlignment = Enum.TextXAlignment.Left,
-    Text = "YOUR HEALTH",
-    ZIndex = 9,
-}, playerPanel)
-local playerHpText = mk("TextLabel", {
-    AnchorPoint = Vector2.new(1, 0),
-    Position = UDim2.new(1, -14, 0, 6),
-    Size = UDim2.fromOffset(140, 18),
-    BackgroundTransparency = 1,
-    Font = Enum.Font.GothamBold,
-    TextSize = 12,
-    TextColor3 = COL.bone,
-    TextXAlignment = Enum.TextXAlignment.Right,
-    Text = "100 / 100",
-    ZIndex = 9,
-}, playerPanel)
-local playerTrack = mk("Frame", {
-    Position = UDim2.fromOffset(14, 28),
-    Size = UDim2.new(1, -28, 0, 18),
-    BackgroundColor3 = Color3.fromRGB(36, 28, 30),
-    BorderSizePixel = 0,
-    ClipsDescendants = true,
-    ZIndex = 9,
-}, playerPanel)
-mk("UICorner", { CornerRadius = UDim.new(0, 5) }, playerTrack)
-local playerFill = mk("Frame", {
-    Size = UDim2.new(1, 0, 1, 0),
-    BackgroundColor3 = COL.green,
-    BorderSizePixel = 0,
-    ZIndex = 10,
-}, playerTrack)
-
--- Controls hint
-local hintLabel = mk("TextLabel", {
-    AnchorPoint = Vector2.new(0, 1),
-    Position = UDim2.new(0, 20, 1, -24),
-    Size = UDim2.fromOffset(430, 22),
-    BackgroundTransparency = 1,
-    Font = Enum.Font.GothamMedium,
-    TextSize = 13,
-    TextColor3 = COL.dim,
-    TextStrokeTransparency = 0.5,
-    TextStrokeColor3 = Color3.fromRGB(0, 0, 0),
-    TextXAlignment = Enum.TextXAlignment.Left,
-    Text = "Hold LMB / RMB — attack the monster     F6 — leave the arena",
-    Visible = false,
-    ZIndex = 8,
-}, gui)
-
--- Victory/defeat/entry banner
-local banner = mk("Frame", {
-    Name = "Banner",
-    AnchorPoint = Vector2.new(0.5, 0.5),
-    Position = UDim2.new(0.5, 0, 0.5, -40),
-    Size = UDim2.fromOffset(640, 108),
-    BackgroundColor3 = Color3.fromRGB(10, 8, 10),
-    BackgroundTransparency = 0.22,
-    BorderSizePixel = 0,
-    Visible = false,
-    ZIndex = 30,
-}, gui)
-mk("UICorner", { CornerRadius = UDim.new(0, 14) }, banner)
-local bannerStroke = mk("UIStroke", { Color = COL.red, Transparency = 0.1, Thickness = 2 }, banner)
-local bannerTitle = mk("TextLabel", {
-    Position = UDim2.fromOffset(20, 12),
-    Size = UDim2.new(1, -40, 0, 42),
-    BackgroundTransparency = 1,
-    Font = Enum.Font.GothamBlack,
-    TextSize = 32,
-    TextColor3 = COL.bone,
-    TextStrokeTransparency = 0.25,
-    TextStrokeColor3 = Color3.fromRGB(0, 0, 0),
-    Text = "",
-    ZIndex = 31,
-}, banner)
-local bannerSub = mk("TextLabel", {
-    Position = UDim2.fromOffset(24, 58),
-    Size = UDim2.new(1, -48, 0, 40),
-    BackgroundTransparency = 1,
-    Font = Enum.Font.GothamMedium,
-    TextSize = 14,
-    TextColor3 = COL.dim,
-    TextWrapped = true,
-    Text = "",
-    ZIndex = 31,
-}, banner)
-
--- Red damage flash
-local flashFrame = mk("Frame", {
-    Name = "DamageFlash",
-    Size = UDim2.new(1, 0, 1, 0),
-    BackgroundColor3 = Color3.fromRGB(190, 10, 10),
-    BackgroundTransparency = 1,
-    BorderSizePixel = 0,
-    ZIndex = 25,
-}, gui)
-
-function ui.setArenaButton(mode, sub)
-    if mode == "arena" then
-        arenaBtnTitle.Text = "ARENA  [F6]"
-        arenaBtnTitle.TextColor3 = COL.bone
-        arenaBtnSub.Text = sub or "teleport to the boss"
-        arenaBtnAccent.BackgroundColor3 = COL.red
-        arenaBtn.BackgroundColor3 = COL.panel
-    elseif mode == "return" then
-        arenaBtnTitle.Text = "RETURN  [F6]"
-        arenaBtnTitle.TextColor3 = COL.bone
-        arenaBtnSub.Text = sub or "back to the map"
-        arenaBtnAccent.BackgroundColor3 = COL.orange
-        arenaBtn.BackgroundColor3 = COL.panel
-    elseif mode == "busy" then
-        arenaBtnTitle.Text = "TELEPORTING..."
-        arenaBtnTitle.TextColor3 = COL.orange
-        arenaBtnSub.Text = sub or "don't move, teleporting"
-        arenaBtnAccent.BackgroundColor3 = COL.orange
-        arenaBtn.BackgroundColor3 = COL.panel2
-    elseif mode == "combat" then
-        arenaBtnTitle.Text = "FIGHT  [F6]"
-        arenaBtnTitle.TextColor3 = COL.redBright
-        arenaBtnSub.Text = sub or "F6 — retreat to the map"
-        arenaBtnAccent.BackgroundColor3 = COL.redBright
-        arenaBtn.BackgroundColor3 = COL.panel
-    end
-end
-
-function ui.showProgress(label, pct)
-    tpPanel.Visible = true
-    tpLabel.Text = string.format("%s  %d%%", label, math.clamp(math.floor((pct or 0) * 100 + 0.5), 0, 100))
-    tpFill.Size = UDim2.new(math.clamp(pct or 0, 0, 1), 0, 1, 0)
-end
-
-function ui.hideProgress()
-    tpPanel.Visible = false
-end
-
-function ui.setBossVisible(v)
-    bossPanel.Visible = v
-end
-
-local lastBossPct = 1
-local lagPct = 1
-
-function ui.updateBoss(hp, maxHp, phase, enraged)
-    local pct = math.clamp(hp / maxHp, 0, 1)
-    lastBossPct = pct
-    bossFill.Size = UDim2.new(pct, 0, 1, 0)
-    bossHpText.Text = string.format("%d / %d  •  %.1f%%", math.max(0, math.ceil(hp)), maxHp, pct * 100)
-    if phase and chipData.phase and chipData.phase.text == phase then return end
-    if phase then
-        chipData.phase = { text = phase, color = enraged and COL.orange or COL.redBright }
-        refreshChips()
-    end
-    if phase == 'PHASE III' then
-        bossGrad.Color = ColorSequence.new({
-            ColorSequenceKeypoint.new(0, Color3.fromRGB(133, 21, 98)),
-            ColorSequenceKeypoint.new(0.54, Color3.fromRGB(255, 66, 108)),
-            ColorSequenceKeypoint.new(1, Color3.fromRGB(255, 161, 62)),
-        })
-    elseif enraged then
-        bossGrad.Color = ColorSequence.new({
-            ColorSequenceKeypoint.new(0, Color3.fromRGB(190, 34, 14)),
-            ColorSequenceKeypoint.new(0.5, Color3.fromRGB(255, 108, 36)),
-            ColorSequenceKeypoint.new(1, Color3.fromRGB(165, 22, 14)),
-        })
-    else
-        bossGrad.Color = ColorSequence.new({
-            ColorSequenceKeypoint.new(0, Color3.fromRGB(140, 20, 20)),
-            ColorSequenceKeypoint.new(0.5, Color3.fromRGB(236, 46, 34)),
-            ColorSequenceKeypoint.new(1, Color3.fromRGB(120, 16, 18)),
-        })
-    end
-end
-
-function ui.setRageChip(text)
-    chipData.rage = text and { text = text, color = COL.redBright } or nil
-    refreshChips()
-end
-
-function ui.setMinionChip(text)
-    chipData.minions = text and { text = text, color = COL.orange } or nil
-    refreshChips()
-end
-
-function ui.setRespawnChip(text)
-    chipData.respawn = text and { text = text, color = COL.dim } or nil
-    refreshChips()
-end
-
-function ui.clearChips()
-    chipData.phase = nil
-    chipData.rage = nil
-    chipData.minions = nil
-    chipData.respawn = nil
-    chipData.event = nil
-    refreshChips()
-end
-
-function ui.resetBossLag()
-    lastBossPct = 1
-    lagPct = 1
-    bossLag.Size = UDim2.new(1, 0, 1, 0)
-end
-
-local lastLagShown = 1
-function ui.updateBossLag(dt)
-    lagPct = lagPct + (lastBossPct - lagPct) * math.min(1, dt * 3.5)
-    if lagPct > lastBossPct then
-        lagPct = math.max(lastBossPct, lagPct - dt * 0.06)
-    end
-    local shown = math.clamp(lagPct, 0, 1)
-    if math.abs(shown - lastLagShown) > 0.0015 then
-        lastLagShown = shown
-        bossLag.Size = UDim2.new(shown, 0, 1, 0)
-    end
-end
-
-function ui.setCallout(text, color)
-    if text and text ~= "" then
-        chipData.event = { text = text, color = color or COL.orange }
-    else
-        chipData.event = nil
-    end
-    refreshChips()
-end
-
-function ui.updatePlayer(hp, maxHp)
-    local pct = math.clamp(hp / maxHp, 0, 1)
-    playerFill.Size = UDim2.new(pct, 0, 1, 0)
-    playerHpText.Text = string.format("%d / %d", math.max(0, math.ceil(hp)), maxHp)
-    if pct > 0.5 then
-        playerFill.BackgroundColor3 = COL.green
-    elseif pct > 0.25 then
-        playerFill.BackgroundColor3 = COL.yellow
-    else
-        playerFill.BackgroundColor3 = COL.redBright
-    end
-end
-
-function ui.setPlayerVisible(v)
-    playerPanel.Visible = v
-    hintLabel.Visible = v
-end
-
-function ui.showBanner(title, sub, color, duration)
-    bannerTitle.Text = title
-    bannerSub.Text = sub or ""
-    bannerStroke.Color = color or COL.red
-    banner.Visible = true
-    local token = {}
-    ui._bannerToken = token
-    if duration then
-        task.delay(duration, function()
-            if ui._bannerToken == token then
-                banner.Visible = false
-            end
-        end)
-    end
-end
-
-function ui.hideBanner()
-    ui._bannerToken = nil
-    banner.Visible = false
-end
-
-function ui.flash(color, strength)
-    flashFrame.BackgroundColor3 = color or Color3.fromRGB(190, 10, 10)
-    flashFrame.BackgroundTransparency = 1 - math.clamp(strength or 0.55, 0, 0.9)
-    TweenService:Create(flashFrame, TweenInfo.new(0.45, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
-        BackgroundTransparency = 1,
-    }):Play()
-end
-
-local damageLane = 0
-function ui.damageNumber(amount, target)
-    local incoming = target == 'player'
-    local minor = target == 'minion'
-    if not incoming then damageLane = (damageLane + 1) % 4 end
-    local lane = incoming and 0 or (damageLane - 1.5) * 36
-    local vp = Workspace.CurrentCamera and Workspace.CurrentCamera.ViewportSize or Vector2.new(1280, 720)
-    local lbl = mk("TextLabel", {
-        AnchorPoint = Vector2.new(0.5, 0.5),
-        Position = UDim2.fromOffset(vp.X * 0.5 + lane, vp.Y * (incoming and 0.69 or 0.44)),
-        Size = UDim2.fromOffset(220, 44),
-        BackgroundTransparency = 1,
-        Font = Enum.Font.GothamBlack,
-        TextSize = incoming and 28 or (minor and 18 or 23),
-        TextColor3 = incoming and Color3.fromRGB(255, 84, 88) or (minor and Color3.fromRGB(107, 238, 255) or Color3.fromRGB(255, 222, 142)),
-        TextStrokeTransparency = 0.25,
-        TextStrokeColor3 = Color3.fromRGB(0, 0, 0),
-        Text = incoming and ("−" .. amount .. " HP") or tostring(amount),
-        Rotation = lane * 0.06,
-        ZIndex = 40,
-    }, gui)
-    local startPos = lbl.Position
-    TweenService:Create(lbl, TweenInfo.new(0.58, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
-        Position = startPos + UDim2.fromOffset(lane * 0.55, incoming and 38 or -64),
-        Rotation = 0,
-    }):Play()
-    TweenService:Create(lbl, TweenInfo.new(0.5, Enum.EasingStyle.Quad, Enum.EasingDirection.In, 0, false, 0.12), {
-        TextTransparency = 1,
-        TextStrokeTransparency = 1,
-    }):Play()
-    task.delay(0.75, function()
-        if lbl then lbl:Destroy() end
-    end)
-end
-
-end
---==============================================================
--- Safe teleport (advancedTeleport scheme from message.txt)
---==============================================================
-local tpState = {
-    busy = false,
-    id = 0,
-    progress = 0,
-    label = "",
-}
-
-local savedReturnPos = nil
-
-local function runTeleport(targetPos, label, onFinished)
-    local hrp, hum, char = getRoot()
-    if not hrp or not hum or hum.Health <= 0 then
-        if onFinished then onFinished(false) end
-        return false
-    end
-
-    tpState.busy = true
-    tpState.id = tpState.id + 1
-    tpState.progress = 0
-    tpState.label = label
-    local myId = tpState.id
-
-    ui.setArenaButton("busy", label)
-    ui.showProgress(label, 0)
-
-    local targetX, targetY, targetZ = targetPos.X, targetPos.Y, targetPos.Z
-    local y1 = CONFIG.Teleport.MidY
-    local s = CONFIG.Teleport.Step
-    local d = CONFIG.Teleport.Delay
-    local bs = CONFIG.Teleport.BlockSize
-    local life = CONFIG.Teleport.BlockLife
-
-    local folderName = "BossArenaPath_" .. tostring(myId)
-    local folder = Workspace:FindFirstChild(folderName)
-    if not folder then
-        folder = Instance.new("Folder")
-        folder.Name = folderName
-        folder.Parent = Workspace
-    end
-
-    local startPos = hrp.Position
-    local leg1Steps = math.max(1, math.ceil(math.abs(startPos.Y - y1) / s))
-    local horizSteps = math.max(1, math.ceil(flatDist(startPos, targetPos) / s))
-    local leg3Steps = math.max(1, math.ceil(math.abs(targetY - y1) / s))
-    local totalSteps = math.max(1, leg1Steps + horizSteps + leg3Steps)
-    local stepsDone = 0
-
-    local function alive()
-        if tpState.id ~= myId then return false end
-        if not arenaFolder.Parent or not gui.Parent then return false end
-        if not hrp or not hrp.Parent then return false end
-        if not hum or not hum.Parent or hum.Health <= 0 then return false end
-        return true
-    end
-
-    local function advanceProgress()
-        stepsDone = stepsDone + 1
-        tpState.progress = math.clamp(stepsDone / totalSteps, 0, 1)
-        ui.showProgress(label, tpState.progress)
-    end
-
-    local function blockStep(pos)
-        local b = Instance.new("Part")
-        b.Size = Vector3.new(bs, 1, bs)
-        b.Position = pos - Vector3.new(0, 2, 0)
-        b.Anchored = true
-        b.CanCollide = true
-        b.CanTouch = false
-        b.CanQuery = false
-        b.Material = Enum.Material.Metal
-        b.Transparency = 1
-        b.Parent = folder
-        task.delay(life, function()
-            if b and b.Parent then b:Destroy() end
-        end)
-    end
-
-    -- Descend/ascend along Y with blocks underfoot (as in the original scheme)
-    local function moveY(destY)
-        local pos = hrp.Position
-        local dir = (destY > pos.Y) and 1 or -1
-        while (dir == 1 and pos.Y < destY) or (dir == -1 and pos.Y > destY) do
-            if not alive() then return false end
-            local y = pos.Y + dir * s
-            if math.abs(y - destY) < s then y = destY end
-            pos = Vector3.new(pos.X, y, pos.Z)
-            hrp.CFrame = CFrame.new(pos)
-            pcall(function() hrp.AssemblyLinearVelocity = Vector3.zero end)
-            blockStep(pos)
-            advanceProgress()
-            task.wait(d)
-        end
-        return true
-    end
-
-    -- Travel along XZ at height y1 = -80 (under the map, outside collision zones)
-    local function moveXZ(destX, destZ)
-        local pos = hrp.Position
-        local to = Vector3.new(destX, y1, destZ)
-        local delta = to - pos
-        local dist = delta.Magnitude
-        if dist < 0.5 then
-            hrp.CFrame = CFrame.new(to)
-            return true
-        end
-        local dir = delta.Unit
-        local steps = math.ceil(dist / s)
-        for i = 1, steps do
-            if not alive() then return false end
-            local newPos = pos + dir * math.min(i * s, dist)
-            hrp.CFrame = CFrame.new(newPos)
-            pcall(function() hrp.AssemblyLinearVelocity = Vector3.zero end)
-            blockStep(newPos)
-            advanceProgress()
-            task.wait(d)
-        end
-        hrp.CFrame = CFrame.new(destX, y1, destZ)
-        return true
-    end
-
-    local finished = false
-    local function finish(ok)
-        if finished then return end
-        finished = true
-        if tpState.id ~= myId then return end
-        tpState.busy = false
-        tpState.progress = ok and 1 or tpState.progress
-        ui.hideProgress()
-        task.delay(CONFIG.Teleport.BlockLife + 0.5, function()
-            if folder and folder.Parent then folder:Destroy() end
-        end)
-        if onFinished then
-            pcall(onFinished, ok)
-        end
-    end
-
-    task.spawn(function()
-        local ok, err = pcall(function()
-            if not moveY(y1) then return false end
-            if not moveXZ(targetX, targetZ) then return false end
-            if not moveY(targetY) then return false end
-            return true
-        end)
-        if not ok then
-            warn("[BossArena] teleport error: " .. tostring(err))
-            finish(false)
-        else
-            finish(err == true)
-        end
-    end)
-
-    return true
-end
-
---==============================================================
--- Combat state, effects, hitboxes
---==============================================================
-local rng = Random.new((os.time() * 7919 + math.floor(os.clock() * 1000)) % 2147483647)
-
-local STATE = {
-    inArena = false,
-    combat = false,
-    dead = false,
-    bossDead = false,
-    playerHP = CONFIG.Player.MaxHP,
-    playerMaxHP = CONFIG.Player.MaxHP,
-    invulnUntil = 0,
-    lastAttackAt = 0,
-    kills = 0,
-    deaths = 0,
-    reviveToken = 0,
-}
-
--- Boss HP thresholds (25,000)
-local PHASE_2_HP = 17500
-local PHASE_3_HP = 10000
--- Minion summon triggers: HP -> wave type
-local MINION_TRIGGERS = {
-    { hp = 20000, kind = "small", count = 3, tag = "t20" },
-    { hp = 15000, kind = "small", count = 3, tag = "t15" },
-    { hp = 5000,  kind = "small", count = 3, tag = "t5"  },
-    { hp = 1000,  kind = "big",   count = 1, tag = "t1"  },
-}
-
-local boss = {
-    hp = CONFIG.Monster.MaxHP,
-    maxHp = CONFIG.Monster.MaxHP,
-    phase = 1,
-    state = "dormant",
-    stateT = 0,
-    stateDur = 1,
-    attack = nil,
-    target = Vector3.new(ARENA_CENTER.X, ARENA_TOP, ARENA_CENTER.Z),
-    startPos = Vector3.new(ARENA_CENTER.X, ARENA_TOP, ARENA_CENTER.Z),
-    endPos = Vector3.new(ARENA_CENTER.X, ARENA_TOP, ARENA_CENTER.Z),
-    pos = Vector3.new(CONFIG.Arena.BossHome.X, ARENA_TOP, CONFIG.Arena.BossHome.Z),
-    yaw = math.pi,
-    cooldown = 0,
-    slamAt = 0,
-    lungeAt = 0,
-    shockAt = 0,
-    fireAt = 0,
-    volleyAt = 0,
-    chargeAt = 0,
-    chargeHit = false,
-    stompAt = 0,
-    sweepAt = 0,
-    frenzyAt = 0,
-    doubleAt = 0,
-    rockAt = 0,
-    ruptureAt = 0,
-    meteorAt = 0,
-    rainAt = 0,
-    diveAt = 0,
-    screamAt = 0,
-    wave2At = 0,
-    wave2T = 0,
-    wave2Done = false,
-    frenzyT = 0,
-    frenzyLeft = 0,
-    airLift = 0,
-    air = false,
-    walkPhase = 0,
-    moving = false,
-    hitFlash = 0,
-    hitSide = 1,
-    respawnAt = 0,
-    spawnFx = false,
-    lastCountdown = -1,
-    triggers = {},
-    fireCast = false,
-}
-
-local minions = {}
-local fireballs = {}
-
-local onPlayerDeath
-
-local function phaseForHP(hp)
-    if hp <= PHASE_3_HP then return 3 end
-    if hp <= PHASE_2_HP then return 2 end
-    return 1
-end
-
-local PHASE_LABEL = { [1] = "PHASE I", [2] = "PHASE II", [3] = "PHASE III" }
-local PHASE_RAGE = { [1] = nil, [2] = "RAGE", [3] = "FINAL STAGE" }
-
-local function phaseSpeed()
-    if boss.phase >= 3 then return 1.36 end
-    if boss.phase == 2 then return 1.16 end
-    return 1
-end
-
-local function phaseDamageScale()
-    if boss.phase >= 3 then return 1.25 end
-    if boss.phase == 2 then return 1.12 end
-    return 1
-end
-
--- Point intersection with a vertical hitbox cylinder
-local function pointInCylinder(p, cx, cz, yBase, radius, height)
-    if p.Y < yBase - 0.5 or p.Y > yBase + height + 0.5 then return false end
-    local dx = p.X - cx
-    local dz = p.Z - cz
-    return dx * dx + dz * dz <= radius * radius
-end
-
--- Segment (bullet flying from a to b) vs vertical cylinder
-local function segmentHitsCylinder(a, b, cx, cz, yBase, radius, height)
-    local yMin, yMax = yBase - 0.5, yBase + height + 0.5
-    local lo, hi = 0, 1
-    -- Y clipping (slab)
-    local dy = b.Y - a.Y
-    if math.abs(dy) < 1e-5 then
-        if a.Y < yMin or a.Y > yMax then return false end
-    else
-        local t1 = (yMin - a.Y) / dy
-        local t2 = (yMax - a.Y) / dy
-        if t1 > t2 then t1, t2 = t2, t1 end
-        lo = math.max(lo, t1)
-        hi = math.min(hi, t2)
-        if lo > hi then return false end
-    end
-    -- circle in the XZ plane
-    local ax, az = a.X - cx, a.Z - cz
-    local bx, bz = b.X - cx, b.Z - cz
-    local dx, dz = bx - ax, bz - az
-    local A = dx * dx + dz * dz
-    if A < 1e-6 then
-        return (ax * ax + az * az) <= radius * radius
-    end
-    local B = 2 * (ax * dx + az * dz)
-    local C = ax * ax + az * az - radius * radius
-    local disc = B * B - 4 * A * C
-    if disc < 0 then return false end
-    local sq = math.sqrt(disc)
-    local r1 = (-B - sq) / (2 * A)
-    local r2 = (-B + sq) / (2 * A)
-    if r1 > r2 then r1, r2 = r2, r1 end
-    return math.max(r1, lo) <= math.min(r2, hi)
-end
-
--- Telegraph marker on the floor (one reused cylinder)
-local telegraph = newPart(arenaFolder, {
-    Name = "AttackTelegraph",
-    Shape = Enum.PartType.Cylinder,
-    Size = Vector3.new(0.12, 2, 2),
-    CFrame = CFrame.new(ARENA_CENTER.X, ARENA_TOP + 0.24, ARENA_CENTER.Z) * CFrame.Angles(0, 0, math.pi * 0.5),
-    Color = Color3.fromRGB(255, 54, 32),
-    Material = Enum.Material.Neon,
-    Transparency = 1,
-})
-telegraph.CastShadow = false
-
--- The outer line stays at the attack radius; the inner one counts down.
-local warningFace = Instance.new('SurfaceGui')
-warningFace.Face = Enum.NormalId.Right
-warningFace.CanvasSize = Vector2.new(512,512)
-warningFace.SizingMode = Enum.SurfaceGuiSizingMode.FixedSize
-warningFace.LightInfluence = 0
-warningFace.Enabled = false
-warningFace.Parent = telegraph
-local function warningCircle(width)
-    local frame = Instance.new('Frame')
-    frame.AnchorPoint = Vector2.new(0.5,0.5)
-    frame.Position = UDim2.fromScale(0.5,0.5)
-    frame.Size = UDim2.fromScale(0.98,0.98)
-    frame.BackgroundTransparency = 1
-    frame.Parent = warningFace
-    local corner = Instance.new('UICorner')
-    corner.CornerRadius = UDim.new(0.5,0)
-    corner.Parent = frame
-    local stroke = Instance.new('UIStroke')
-    stroke.Thickness = width
-    stroke.Parent = frame
-    return frame, stroke
-end
-local _, edgeStroke = warningCircle(5)
-local timerCircle, timerStroke = warningCircle(3)
-local ruptureLane = newPart(arenaFolder, {
-    Name='RupturePath', Material=Enum.Material.Neon, Color=Color3.fromRGB(255,99,36),
-    CastShadow=false, Transparency=1,
-})
-
-local function showTelegraph(pos, radius, transparency, color, progress)
-    warningFace.Enabled = progress ~= nil
-    if progress then
-        local size = 0.08 + 0.90 * progress
-        timerCircle.Size = UDim2.fromScale(size,size)
-        edgeStroke.Color = color:Lerp(Color3.new(1,1,1), 0.22 + 0.56 * progress ^ 4)
-        timerStroke.Color = edgeStroke.Color
-        transparency = 0.54 + transparency * 0.4
-    end
-    local d = math.max(radius * 2, 0.5)
-    telegraph.Size = Vector3.new(0.12, d, d)
-    telegraph.CFrame = CFrame.new(pos.X, ARENA_TOP + 0.24, pos.Z) * CFrame.Angles(0, 0, math.pi * 0.5)
-    telegraph.Transparency = math.clamp(transparency, 0, 1)
-    telegraph.Color = color or Color3.fromRGB(255, 54, 32)
-end
-
-local function hideTelegraph()
-    ruptureLane.Transparency = 1
-    warningFace.Enabled = false
-    telegraph.Transparency = 1
-end
-
--- Impact flash: expanding ring + sparks + fiery burst
-local function impactBurst(pos, radius, color, count)
-    local ground = Vector3.new(pos.X, ARENA_TOP + 0.28, pos.Z)
-    local ring = newPart(arenaFolder, {
-        Shape = Enum.PartType.Cylinder,
-        Size = Vector3.new(0.2, 3, 3),
-        CFrame = CFrame.new(ground) * CFrame.Angles(0, 0, math.pi * 0.5),
-        Color = color or Color3.fromRGB(255, 82, 42),
-        Material = Enum.Material.Neon,
-        Transparency = 0.15,
-    })
-    ring.CastShadow = false
-    local finalD = math.max(6, radius * 2.35)
-    TweenService:Create(ring, TweenInfo.new(0.42, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
-        Size = Vector3.new(0.2, finalD, finalD),
-        Transparency = 1,
-    }):Play()
-    task.delay(0.5, function()
-        if ring and ring.Parent then ring:Destroy() end
-    end)
-
-    local holder = newPart(arenaFolder, {
-        Size = Vector3.new(1, 1, 1),
-        CFrame = CFrame.new(pos.X, ARENA_TOP + 1.5, pos.Z),
-        Transparency = 1,
-    })
-    local att = Instance.new("Attachment")
-    att.Parent = holder
-    local sparks = Instance.new("ParticleEmitter")
-    sparks.Texture = "rbxasset://textures/particles/sparkles_main.dds"
-    sparks.Color = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, color or Color3.fromRGB(255, 150, 70)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(150, 20, 16)),
-    })
-    sparks.Size = NumberSequence.new({
-        NumberSequenceKeypoint.new(0, 1.6),
-        NumberSequenceKeypoint.new(1, 0.15),
-    })
-    sparks.Transparency = NumberSequence.new({
-        NumberSequenceKeypoint.new(0, 0.05),
-        NumberSequenceKeypoint.new(0.7, 0.3),
-        NumberSequenceKeypoint.new(1, 1),
-    })
-    sparks.Lifetime = NumberRange.new(0.35, 0.85)
-    sparks.Speed = NumberRange.new(18, 46)
-    sparks.SpreadAngle = Vector2.new(82, 82)
-    sparks.Drag = 1.35
-    sparks.Squash = NumberSequence.new(-0.45, 0)
-    sparks.Orientation = Enum.ParticleOrientation.VelocityParallel
-    sparks.Acceleration = Vector3.new(0, -62, 0)
-    sparks.Rate = 0
-    sparks.LightEmission = 1
-    sparks.Parent = att
-    pcall(function() sparks:Emit(math.min(count or 30, 18)) end)
-
-    local fire = Instance.new("ParticleEmitter")
-    fire.Texture = "rbxasset://textures/particles/fire_main.dds"
-    fire.Color = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 180, 80)),
-        ColorSequenceKeypoint.new(0.5, color or Color3.fromRGB(240, 60, 30)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(30, 4, 4)),
-    })
-    fire.Size = NumberSequence.new({
-        NumberSequenceKeypoint.new(0, 3.4),
-        NumberSequenceKeypoint.new(1, 0.4),
-    })
-    fire.Transparency = NumberSequence.new({
-        NumberSequenceKeypoint.new(0, 0.1),
-        NumberSequenceKeypoint.new(1, 1),
-    })
-    fire.Lifetime = NumberRange.new(0.35, 0.7)
-    fire.Speed = NumberRange.new(6, 18)
-    fire.SpreadAngle = Vector2.new(65, 65)
-    fire.Rate = 0
-    fire.LightEmission = 1
-    fire.Parent = att
-    pcall(function() fire:Emit(math.clamp(math.floor((count or 30) * 0.35), 7, 12)) end)
-
-    task.delay(1.3, function()
-        if holder and holder.Parent then holder:Destroy() end
-    end)
-end
-
--- Small bullet impact spark
-local function hitSpark(pos, color)
-    local sp = newPart(arenaFolder, {
-        Shape = Enum.PartType.Ball,
-        Size = Vector3.new(0.7, 0.7, 0.7),
-        CFrame = CFrame.new(pos),
-        Color = color or Color3.fromRGB(255, 176, 84),
-        Material = Enum.Material.Neon,
-        Transparency = 0.05,
-    })
-    sp.CastShadow = false
-    TweenService:Create(sp, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
-        Size = Vector3.new(2.4, 2.4, 2.4),
-        Transparency = 1,
-    }):Play()
-    task.delay(0.18, function()
-        if sp and sp.Parent then sp:Destroy() end
-    end)
-end
-
---==============================================================
--- Camera shake and flying chunks of earth
---==============================================================
-local shakeState = { power = 0, untilT = 0, dur = 0.4, seed = 0 }
-
-local function shakeCamera(power, duration)
-    local now = os.clock()
-    local remain = shakeState.untilT - now
-    local cur = remain > 0 and shakeState.power * (remain / math.max(shakeState.dur, 0.01)) or 0
-    if power >= cur then
-        shakeState.power = power
-        shakeState.dur = math.max(0.08, duration or 0.45)
-        shakeState.untilT = now + shakeState.dur
-        shakeState.seed = shakeState.seed + 1
-    end
-end
-
--- Shake strength depends on distance to the player
-local function shakeFrom(pos, power, duration, maxDist)
-    local root = getRoot()
-    local dist = root and flatDist(root.Position, pos) or 0
-    local f = math.clamp(1 - dist / (maxDist or 90), 0.1, 1)
-    shakeCamera(power * f, duration or 0.5)
-end
-
-local function applyCameraShake(dt)
-    local cam = Workspace.CurrentCamera
-    if not cam then return end
-    local now = os.clock()
-    local remain = shakeState.untilT - now
-    if remain <= 0 or shakeState.power <= 0 then return end
-    local k = math.clamp(remain / math.max(shakeState.dur, 0.01), 0, 1)
-    local amp = shakeState.power * k * k
-    local t = now * 46 + shakeState.seed * 17.3
-    local ox = math.noise(t, 0.3, 1.7) * 2.0 * amp
-    local oy = math.noise(2.1, t, 4.4) * 2.0 * amp
-    local rz = math.noise(6.2, 1.9, t) * 2.6 * amp
-    cam.CFrame = cam.CFrame * CFrame.new(ox, oy, 0) * CFrame.Angles(0, 0, rz)
-end
-
-local debrisList = {}
-
-local function spawnDebris(pos, count, power)
-    local base = Vector3.new(pos.X, ARENA_TOP + 0.5, pos.Z)
-    for i = 1, count do
-        local s = rng:NextNumber(0.9, 2.4)
-        local p = newPart(arenaFolder, {
-            Size = Vector3.new(s * rng:NextNumber(0.8, 1.5), s * rng:NextNumber(0.45, 1.0), s * rng:NextNumber(0.8, 1.4)),
-            CFrame = CFrame.new(base + Vector3.new(rng:NextNumber(-2.2, 2.2), rng:NextNumber(0.1, 1.0), rng:NextNumber(-2.2, 2.2)))
-                * CFrame.Angles(rng:NextNumber(0, 6.28), rng:NextNumber(0, 6.28), rng:NextNumber(0, 6.28)),
-            Color = Color3.fromRGB(64, 50, 40):Lerp(Color3.fromRGB(122, 98, 74), rng:NextNumber()),
-            Material = rng:NextNumber() < 0.5 and Enum.Material.Slate or Enum.Material.Rock,
-        })
-        p.CastShadow = false
-        p.CanCollide = false
-        local ang = rng:NextNumber(0, math.pi * 2)
-        local horiz = rng:NextNumber(0.3, 1.0) * power
-        local vy = rng:NextNumber(0.75, 1.55) * power
-        debrisList[#debrisList + 1] = {
-            part = p,
-            vel = Vector3.new(math.cos(ang) * horiz, vy, math.sin(ang) * horiz),
-            spin = Vector3.new(rng:NextNumber(-7, 7), rng:NextNumber(-7, 7), rng:NextNumber(-7, 7)),
-            life = 0,
-            maxLife = rng:NextNumber(0.9, 1.4),
-            rest = false,
-        }
-    end
-end
-
-local function updateDebris(dt)
-    for i = #debrisList, 1, -1 do
-        local d = debrisList[i]
-        d.life = d.life + dt
-        local p = d.part
-        if not p or not p.Parent or d.life >= d.maxLife then
-            if p and p.Parent then p:Destroy() end
-            table.remove(debrisList, i)
-        else
-            if not d.rest then
-                d.vel = d.vel + Vector3.new(0, -82 * dt, 0)
-                local np = p.Position + d.vel * dt
-                if np.Y <= ARENA_TOP + 0.55 then
-                    np = Vector3.new(np.X, ARENA_TOP + 0.55, np.Z)
-                    if math.abs(d.vel.Y) > 10 then
-                        d.vel = Vector3.new(d.vel.X * 0.55, -d.vel.Y * 0.3, d.vel.Z * 0.55)
-                    else
-                        d.rest = true
-                        d.vel = Vector3.zero
-                    end
-                end
-                p.CFrame = CFrame.new(np) * CFrame.Angles(d.spin.X * d.life, d.spin.Y * d.life, d.spin.Z * d.life)
-            end
-            local fadeStart = d.maxLife - 0.35
-            if d.life > fadeStart then
-                p.Transparency = math.clamp((d.life - fadeStart) / 0.35, 0, 1)
-            end
-        end
-    end
-end
-
-local function clearDebris()
-    for i = #debrisList, 1, -1 do
-        local p = debrisList[i].part
-        if p and p.Parent then p:Destroy() end
-    end
-    table.clear(debrisList)
-end
-
--- Ground impact: ring, dust, sparks, earth chunks, camera shake
-local function groundImpactFx(pos, radius, color, debrisCount, shakePower, shakeDur)
-    local ground = Vector3.new(pos.X, ARENA_TOP, pos.Z)
-    impactBurst(ground, radius, color, 14 + math.floor(radius * 0.7))
-
-    local dust = newPart(arenaFolder, {
-        Shape = Enum.PartType.Cylinder,
-        Size = Vector3.new(0.25, radius * 1.5, radius * 1.5),
-        CFrame = CFrame.new(ground.X, ARENA_TOP + 0.36, ground.Z) * CFrame.Angles(0, 0, math.pi * 0.5),
-        Color = Color3.fromRGB(126, 98, 76),
-        Material = Enum.Material.Slate,
-        Transparency = 0.5,
-    })
-    dust.CastShadow = false
-    TweenService:Create(dust, TweenInfo.new(0.55, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
-        Size = Vector3.new(0.25, radius * 3.4, radius * 3.4),
-        Transparency = 1,
-    }):Play()
-    task.delay(0.6, function()
-        if dust and dust.Parent then dust:Destroy() end
-    end)
-
-    spawnDebris(ground, math.max(4, math.floor((debrisCount or 10) * 0.55)), math.clamp(radius * 0.95, 9, 36))
-    shakeFrom(ground, shakePower or 0.35, shakeDur or 0.5)
-end
-
-local function spawnSlash(fromPos, toPos, crit, heavy)
-    local mid = (fromPos + toPos) * 0.5
-    local len = math.max((toPos - fromPos).Magnitude, 0.5)
-    local cf = CFrame.lookAt(mid, toPos) * CFrame.Angles(0, math.pi * 0.5, 0)
-    local thick = crit and 0.5 or (heavy and 0.38 or 0.24)
-    local slash = newPart(arenaFolder, {
-        Shape = Enum.PartType.Cylinder,
-        Size = Vector3.new(len, thick, thick),
-        CFrame = cf,
-        Color = crit and Color3.fromRGB(255, 214, 96) or Color3.fromRGB(255, 116, 62),
-        Material = Enum.Material.Neon,
-        Transparency = 0.08,
-    })
-    slash.CastShadow = false
-    TweenService:Create(slash, TweenInfo.new(0.17, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
-        Transparency = 1,
-        Size = Vector3.new(len, 0.02, 0.02),
-    }):Play()
-    task.delay(0.22, function()
-        if slash and slash.Parent then slash:Destroy() end
-    end)
-end
-
---==============================================================
--- Black beam of death (created in advance, hidden)
---==============================================================
-local BEAM_HEIGHT = 320
-local deathBeam = {}
-do
-    local function beamPart(name, color, material, shape)
-        local p = newPart(arenaFolder, {
-            Name = name,
-            Shape = shape or Enum.PartType.Cylinder,
-            Size = Vector3.new(0.2, 1, 1),
-            CFrame = CFrame.new(ARENA_CENTER.X, ARENA_TOP + BEAM_HEIGHT * 0.5, ARENA_CENTER.Z) * CFrame.Angles(0, 0, math.pi * 0.5),
-            Color = color,
-            Material = material,
-            Transparency = 1,
-        })
-        p.CastShadow = false
-        p.CanCollide = false
-        return p
-    end
-    deathBeam.halo = beamPart("DeathBeamHalo", Color3.fromRGB(96, 40, 140), Enum.Material.Neon, Enum.PartType.Cylinder)
-    deathBeam.column = beamPart("DeathBeamColumn", Color3.fromRGB(5, 4, 8), Enum.Material.Neon, Enum.PartType.Cylinder)
-    deathBeam.core = beamPart("DeathBeamCore", Color3.fromRGB(180, 140, 255), Enum.Material.Neon, Enum.PartType.Cylinder)
-    deathBeam.slit = beamPart("DeathBeamSlit", Color3.fromRGB(8, 6, 12), Enum.Material.Neon, Enum.PartType.Cylinder)
-    local ring = newPart(arenaFolder, {
-        Name = "DeathBeamRing",
-        Shape = Enum.PartType.Cylinder,
-        Size = Vector3.new(0.25, 6, 6),
-        CFrame = CFrame.new(ARENA_CENTER.X, ARENA_TOP + 0.3, ARENA_CENTER.Z) * CFrame.Angles(0, 0, math.pi * 0.5),
-        Color = Color3.fromRGB(8, 6, 12),
-        Material = Enum.Material.Neon,
-        Transparency = 1,
-    })
-    ring.CastShadow = false
-    deathBeam.ring = ring
-    local ring2 = newPart(arenaFolder, {
-        Name = "DeathBeamRingInner",
-        Shape = Enum.PartType.Cylinder,
-        Size = Vector3.new(0.3, 4, 4),
-        CFrame = CFrame.new(ARENA_CENTER.X, ARENA_TOP + 0.34, ARENA_CENTER.Z) * CFrame.Angles(0, 0, math.pi * 0.5),
-        Color = Color3.fromRGB(150, 110, 240),
-        Material = Enum.Material.Neon,
-        Transparency = 1,
-    })
-    ring2.CastShadow = false
-    deathBeam.ringInner = ring2
-end
-
-local function hideDeathBeam()
-    for _, p in pairs(deathBeam) do
-        if p then p.Transparency = 1 end
-    end
-end
-
--- t = 0..1 over death time
-local function updateDeathBeam(pos, t)
-    local cx, cz = pos.X, pos.Z
-    local rot = CFrame.Angles(0, 0, math.pi * 0.5)
-
-    -- 0.00–0.18: thin black slit in the air above the boss
-    local slitGrow = math.clamp(t / 0.10, 0, 1)
-    local slitFade = math.clamp((t - 0.16) / 0.10, 0, 1)
-    local slitH = 34 * slitGrow
-    deathBeam.slit.Size = Vector3.new(slitH, 0.7 + 0.5 * slitGrow, 0.7 + 0.5 * slitGrow)
-    deathBeam.slit.CFrame = CFrame.new(cx, ARENA_TOP + 18 + (1 - slitGrow) * 22, cz) * rot
-    deathBeam.slit.Transparency = (1 - slitGrow * 0.15) + slitFade
-
-    -- 0.12–0.30: beam strike from the sky
-    local drop = math.clamp((t - 0.12) / 0.12, 0, 1)
-    local dropEase = 1 - (1 - drop) ^ 3
-    local beamOn = t >= 0.12 and t <= 0.86
-    if beamOn then
-        local hold = 1 - math.clamp((t - 0.70) / 0.16, 0, 1)
-        local pulse = 0.92 + 0.08 * math.sin(t * 190)
-        local w = (2.5 + 9.5 * dropEase) * hold * pulse
-        local h = BEAM_HEIGHT * dropEase
-        local beamY = ARENA_TOP + BEAM_HEIGHT - h * 0.5
-
-        deathBeam.column.Size = Vector3.new(h, w * 1.55, w * 1.55)
-        deathBeam.column.CFrame = CFrame.new(cx, beamY, cz) * rot
-        deathBeam.column.Transparency = 0.04 + 0.06 * (1 - dropEase)
-
-        deathBeam.halo.Size = Vector3.new(h, w * 2.9, w * 2.9)
-        deathBeam.halo.CFrame = CFrame.new(cx, beamY, cz) * rot
-        deathBeam.halo.Transparency = 0.72 + 0.12 * dropEase
-
-        deathBeam.core.Size = Vector3.new(h, math.max(0.6, w * 0.22), math.max(0.6, w * 0.22))
-        deathBeam.core.CFrame = CFrame.new(cx, beamY, cz) * rot
-        deathBeam.core.Transparency = 0.35 + 0.25 * (1 - hold)
-
-        local ringGrow = math.clamp((t - 0.22) / 0.55, 0, 1)
-        local ringD = 8 + 118 * (1 - (1 - ringGrow) ^ 2) * hold
-        deathBeam.ring.Size = Vector3.new(0.26, ringD, ringD)
-        deathBeam.ring.CFrame = CFrame.new(cx, ARENA_TOP + 0.3, cz) * rot
-        deathBeam.ring.Transparency = 0.12 + 0.7 * ringGrow
-
-        local innerD = 5 + 44 * ringGrow * hold
-        deathBeam.ringInner.Size = Vector3.new(0.32, innerD, innerD)
-        deathBeam.ringInner.CFrame = CFrame.new(cx, ARENA_TOP + 0.34, cz) * rot
-        deathBeam.ringInner.Transparency = 0.25 + 0.65 * ringGrow
-    else
-        deathBeam.column.Transparency = 1
-        deathBeam.halo.Transparency = 1
-        deathBeam.core.Transparency = 1
-        deathBeam.ring.Transparency = 1
-        deathBeam.ringInner.Transparency = 1
-    end
-end
-
--- Arena damage belongs to the local encounter, never to the Roblox character.
-local function applyPlayerDamage(amount, sourcePos, knockPower, source)
-    local now = os.clock()
-    if STATE.dead or STATE.bossDead or not STATE.inArena or not STATE.combat or tpState.busy then return end
-    if now < STATE.invulnUntil then return end
-    local root, hum = getRoot()
-    if not root or not hum or hum.Health <= 0 then return end
-
-    if not (amount > 0 and amount < math.huge) then return end
-    local before = STATE.playerHP
-    amount = math.max(1, math.floor(amount + 0.5))
-    STATE.invulnUntil = now + (amount >= 30 and CONFIG.Player.HeavyHitGrace or CONFIG.Player.InvulnTime)
-    amount = math.min(amount, STATE.playerHP)
-    STATE.playerHP -= amount
-    ui.updatePlayer(STATE.playerHP, STATE.playerMaxHP)
-    ui.damageNumber(amount, 'player')
-    ui.flash(Color3.fromRGB(190, 12, 12), 0.62)
-
-    if sourcePos and STATE.playerHP > 0 then
-        local dir = Vector3.new(root.Position.X - sourcePos.X, 0, root.Position.Z - sourcePos.Z)
-        if dir.Magnitude > 0.1 then
-            dir = dir.Unit
-        else
-            dir = Vector3.new(0, 0, 1)
-        end
-        local kp = knockPower or 72
-        pcall(function()
-            root.AssemblyLinearVelocity = Vector3.new(dir.X * kp, 26, dir.Z * kp)
-        end)
-    end
-
-    if STATE.playerHP <= 0 then
-        onPlayerDeath(string.format('%s: %d → 0 HP  •  Boss: %d HP', string.upper(source or boss.attack or 'Devourer'), before, boss.hp))
-    end
-    return true
-end
-
-local function tryHitPlayer(center, radius, damage, knockPower, source)
-    if not STATE.combat or STATE.dead or STATE.bossDead then return end
-    local root, hum = getRoot()
-    if not root or not hum or hum.Health <= 0 then return end
-    if flatDist(root.Position, center) <= radius then
-        return applyPlayerDamage(damage, center, knockPower, source)
-    end
-end
---==============================================================
--- Minions and fireballs
---==============================================================
-local MINION_SEQ = 0
-local MINION_HEAD = Vector3.new(0, 9.1, -0.9)
-local MINION_JAW = Vector3.new(0, -0.35, -0.9)
-local MINION_SHOULDER_R = Vector3.new(3.1, 8.1, -0.1)
-local MINION_SHOULDER_L = Vector3.new(-3.1, 8.1, -0.1)
-local MINION_HIP_R = Vector3.new(1.7, 3.5, 0.1)
-local MINION_HIP_L = Vector3.new(-1.7, 3.5, 0.1)
-
-local function makeMinionRig(S, kind)
-    MINION_SEQ = MINION_SEQ + 1
-    local model = Instance.new("Model")
-    model.Name = "Minion_" .. tostring(kind) .. "_" .. tostring(MINION_SEQ)
-    model.Parent = arenaFolder
-
-    local rig = { body = {}, head = {}, jaw = {}, armR = {}, armL = {}, legR = {}, legL = {} }
-    local all = {}
-    local baseTrans = {}
-
-    local function ecc(list, part, pos, rot)
-        part.Size = part.Size * S
-        part.CFrame = CFrame.new(pos * S) * (rot or CFrame.new())
-        part.CanQuery = true
-        list[#list + 1] = { part = part, pos = pos * S, rot = rot or CFrame.new() }
-        all[#all + 1] = part
-        baseTrans[part] = part.Transparency
-        return part
-    end
-
-    local function mBlock(list, size, pos, rot, color, mat, extra)
-        local p = block(model, size, CFrame.new(), color, mat, extra)
-        return ecc(list, p, pos, rot)
-    end
-
-    local function mBall(list, size, pos, color, mat, extra)
-        local p = ball(model, size, CFrame.new(), color, mat, extra)
-        return ecc(list, p, pos)
-    end
-
-    local function mCyl(list, a, b, dia, color, mat)
-        local mid = (a + b) * 0.5
-        local len = math.max((b - a).Magnitude, 0.05)
-        local rot = CFrame.lookAt(mid, b) * CFrame.Angles(0, math.pi * 0.5, 0) - mid
-        local p = newPart(model, {
-            Shape = Enum.PartType.Cylinder,
-            Size = Vector3.new(len, dia, dia),
-            CFrame = CFrame.lookAt(mid, b) * CFrame.Angles(0, math.pi * 0.5, 0),
-            Color = color,
-            Material = mat,
-        })
-        return ecc(list, p, mid, rot)
-    end
-
-    -- Body
-    local B = rig.body
-    mBall(B, Vector3.new(4.4, 4.0, 4.0), Vector3.new(0, 6.4, 0), C_HIDE, Enum.Material.Slate)
-    mBlock(B, Vector3.new(5.6, 4.4, 4.0), Vector3.new(0, 7.5, 0.1), nil, C_HIDE2, Enum.Material.Rock)
-    mBall(B, Vector3.new(4.8, 3.8, 3.8), Vector3.new(0, 8.6, -0.2), C_HIDE, Enum.Material.Slate)
-    mBall(B, Vector3.new(3.4, 2.6, 3.0), Vector3.new(0, 4.4, 0.05), C_HIDE2, Enum.Material.Rock)
-    mBall(B, Vector3.new(2.2, 2.6, 1.5), Vector3.new(0, 7.5, -1.85), C_BLACK, Enum.Material.Slate)
-    local core = mBall(B, Vector3.new(1.85, 2.15, 1.4), Vector3.new(0, 7.5, -2.15), C_CORE, Enum.Material.Neon, { Transparency = 0.06 })
-    mBall(B, Vector3.new(0.95, 1.15, 0.85), Vector3.new(0, 7.5, -2.62), Color3.fromRGB(255, 186, 86), Enum.Material.Neon)
-    local cl = Instance.new("PointLight")
-    cl.Color = Color3.fromRGB(255, 64, 34)
-    cl.Range = 14 * S
-    cl.Brightness = 2.6
-    cl.Shadows = false
-    cl.Parent = core
-
-    for _, s in ipairs({ -1, 1 }) do
-        mCyl(B, Vector3.new(s * 0.45, 8.7, -2.0), Vector3.new(s * 2.0, 8.45, -2.2), 0.34, C_BONE, Enum.Material.Limestone)
-        mCyl(B, Vector3.new(s * 0.45, 7.9, -2.0), Vector3.new(s * 2.15, 7.6, -2.05), 0.32, C_BONE, Enum.Material.Limestone)
-        mCyl(B, Vector3.new(s * 0.45, 7.15, -1.9), Vector3.new(s * 1.9, 6.8, -1.85), 0.3, C_BONE, Enum.Material.Limestone)
-        mCyl(B, Vector3.new(s * 1.6, 9.6, 0.0), Vector3.new(s * 3.3, 11.2, 0.4), 0.5, C_BONE_D, Enum.Material.Limestone)
-        mCyl(B, Vector3.new(s * 2.1, 8.6, 1.2), Vector3.new(s * 3.4, 9.8, 2.3), 0.42, C_BONE_D, Enum.Material.Limestone)
-    end
-    for k = 0, 3 do
-        local cf = CFrame.new(0, 9.3 - k * 0.76, 1.55 + k * 0.16) * CFrame.Angles(math.rad(-32), 0, 0)
-        local w = wedge(model, Vector3.new(1.0, 1.4 + (k % 2) * 0.35, 1.6), CFrame.new(), C_BONE_D, Enum.Material.Limestone)
-        ecc(B, w, cf.Position, cf - cf.Position)
-    end
-
-    -- Head
-    local H = rig.head
-    mBall(H, Vector3.new(3.6, 2.9, 3.3), Vector3.new(0, 0.15, -0.5), C_HIDE, Enum.Material.Slate)
-    mBlock(H, Vector3.new(3.2, 1.6, 2.4), Vector3.new(0, -0.05, -1.55), nil, C_HIDE2, Enum.Material.Rock)
-    mBlock(H, Vector3.new(1.5, 0.9, 1.5), Vector3.new(0, 0.8, -1.55), nil, C_BONE_D, Enum.Material.Limestone)
-    for _, s in ipairs({ -1, 1 }) do
-        mBall(H, Vector3.new(0.82, 0.62, 0.62), Vector3.new(s * 1.05, 0.42, -1.5), C_BLACK, Enum.Material.Slate)
-        mBall(H, Vector3.new(0.5, 0.34, 0.4), Vector3.new(s * 1.05, 0.42, -1.72), C_EYE, Enum.Material.Neon)
-        mBall(H, Vector3.new(0.56, 0.4, 0.4), Vector3.new(s * 1.62, 0.15, -0.9), C_BLACK, Enum.Material.Slate)
-        mBall(H, Vector3.new(0.34, 0.24, 0.28), Vector3.new(s * 1.62, 0.15, -1.07), C_EYE, Enum.Material.Neon)
-        mCyl(H, Vector3.new(s * 1.0, 1.15, 0.2), Vector3.new(s * 1.75, 2.6, 1.25), 0.5, C_BONE_D, Enum.Material.Limestone)
-        mCyl(H, Vector3.new(s * 1.75, 2.6, 1.25), Vector3.new(s * 1.55, 3.35, 2.15), 0.26, C_CLAW, Enum.Material.Slate)
-    end
-
-    -- Jaw
-    local J = rig.jaw
-    mBlock(J, Vector3.new(2.8, 0.82, 2.6), Vector3.new(0, -0.3, -0.7), nil, C_HIDE2, Enum.Material.Rock)
-    mBlock(J, Vector3.new(2.0, 0.5, 0.8), Vector3.new(0, -0.45, -1.8), nil, C_BONE_D, Enum.Material.Limestone)
-    mBall(J, Vector3.new(2.0, 0.7, 1.6), Vector3.new(0, 0.0, -0.5), C_FLESH, Enum.Material.SmoothPlastic)
-    for _, s in ipairs({ -1, 1 }) do
-        mBlock(J, Vector3.new(0.32, 1.15, 0.34), Vector3.new(s * 1.0, 0.05, -1.35), CFrame.Angles(0, 0, math.pi * 0.25), C_BONE, Enum.Material.Limestone)
-        mBlock(J, Vector3.new(0.28, 0.95, 0.3), Vector3.new(s * 0.98, 0.05, -0.7), CFrame.Angles(0, 0, math.pi * 0.25), C_BONE, Enum.Material.Limestone)
-        mBlock(J, Vector3.new(0.26, 0.8, 0.28), Vector3.new(s * 0.4, 0.05, -1.45), CFrame.Angles(0, 0, math.pi * 0.25), C_BONE, Enum.Material.Limestone)
-    end
-
-    -- Arms
-    local function buildMinionArm(sign, list)
-        local s = sign
-        mBall(list, Vector3.new(2.4, 2.4, 2.4), Vector3.new(s * 0.15, -0.15, 0), C_HIDE2, Enum.Material.Rock)
-        mBlock(list, Vector3.new(1.7, 2.9, 1.8), Vector3.new(s * 0.1, -1.75, 0), CFrame.Angles(0, 0, s * 0.14), C_HIDE, Enum.Material.Slate)
-        mCyl(list, Vector3.new(s * 0.55, -0.9, 0.1), Vector3.new(s * 1.4, -2.4, 0.8), 0.42, C_BONE_D, Enum.Material.Limestone)
-        mBlock(list, Vector3.new(1.7, 2.7, 1.9), Vector3.new(s * 0.35, -3.8, -0.25), CFrame.Angles(-0.08, 0, 0), C_HIDE, Enum.Material.Slate)
-        mBall(list, Vector3.new(1.9, 1.5, 1.9), Vector3.new(s * 0.4, -5.0, -0.5), C_HIDE2, Enum.Material.Rock)
-        for k = 0, 2 do
-            local fx = s * (0.4 + (k - 1) * 0.55)
-            mCyl(list, Vector3.new(fx, -5.2, -0.9), Vector3.new(fx + (k - 1) * 0.2, -6.0, -2.2), 0.32, C_CLAW, Enum.Material.Slate)
-        end
-    end
-    buildMinionArm(1, rig.armR)
-    buildMinionArm(-1, rig.armL)
-
-    -- Legs
-    local function buildMinionLeg(s, list)
-        mBall(list, Vector3.new(2.2, 2.3, 2.4), Vector3.new(0, -0.7, 0), C_HIDE2, Enum.Material.Rock)
-        mBlock(list, Vector3.new(1.6, 2.0, 1.8), Vector3.new(s * 0.25, -1.9, 0.05), CFrame.Angles(0, 0, s * 0.12), C_HIDE2, Enum.Material.Rock)
-        mBlock(list, Vector3.new(2.2, 0.85, 3.4), Vector3.new(s * 0.3, -2.85, -0.65), nil, C_HIDE, Enum.Material.Slate)
-        for k = -1, 1 do
-            mCyl(list, Vector3.new(s * 0.3 + k * 0.55, -2.8, -2.0), Vector3.new(s * 0.3 + k * 0.62, -3.0, -3.1), 0.34, C_CLAW, Enum.Material.Slate)
-        end
-    end
-    buildMinionLeg(1, rig.legR)
-    buildMinionLeg(-1, rig.legL)
-
-    return model, {
-        rig = rig,
-        all = all,
-        baseTrans = baseTrans,
-    }
-end
-
-local function applyMinionPose(m, time)
-    local g = m.rig
-    local S = m.S
-    local rig = g.rig
-    local rootCF = CFrame.new(m.pos + Vector3.new(0, m.bob or 0, 0))
-        * CFrame.Angles(0, m.yaw or 0, 0)
-        * CFrame.Angles(m.pitch or 0, 0, m.roll or 0)
-
-    applyGroup(rig.body, rootCF)
-
-    local headCF = rootCF * CFrame.new(MINION_HEAD * S)
-        * CFrame.Angles(m.headPitch or 0, m.headYaw or 0, m.headRoll or 0)
-    applyGroup(rig.head, headCF)
-    local jawCF = headCF * CFrame.new(MINION_JAW * S) * CFrame.Angles(-(m.jaw or 0), 0, 0)
-    applyGroup(rig.jaw, jawCF)
-
-    local swing = math.sin(m.walkPhase or 0) * (m.moving and 1 or 0)
-    local swing2 = math.sin((m.walkPhase or 0) + math.pi) * (m.moving and 1 or 0)
-    local aR = rootCF * CFrame.new(MINION_SHOULDER_R * S) * CFrame.Angles((m.armSwing or 0) + swing * 0.55, 0, 0.2)
-    local aL = rootCF * CFrame.new(MINION_SHOULDER_L * S) * CFrame.Angles((m.armSwing or 0) + swing2 * 0.55, 0, -0.2)
-    applyGroup(rig.armR, aR)
-    applyGroup(rig.armL, aL)
-
-    local lR = rootCF * CFrame.new(MINION_HIP_R * S) * CFrame.Angles(swing * 0.6, 0, 0)
-    local lL = rootCF * CFrame.new(MINION_HIP_L * S) * CFrame.Angles(swing2 * 0.6, 0, 0)
-    applyGroup(rig.legR, lR)
-    applyGroup(rig.legL, lL)
-
-    local fade = math.clamp(m.fade or 0, 0, 1)
-    if fade ~= (m._lastFade or 0) then
-        m._lastFade = fade
-        for i = 1, #g.all do
-            local p = g.all[i]
-            local bt = g.baseTrans[p] or 0
-            p.Transparency = math.clamp(bt + fade * (1 - bt), 0, 1)
-        end
-    end
-end
-
-local function makeMinionTelegraph(S)
-    local r = newPart(arenaFolder, {
-        Name = "MinionTelegraph",
-        Shape = Enum.PartType.Cylinder,
-        Size = Vector3.new(0.1, 2, 2),
-        CFrame = CFrame.new(ARENA_CENTER),
-        Color = Color3.fromRGB(255, 64, 38),
-        Material = Enum.Material.Neon,
-        Transparency = 1,
-    })
-    r.CastShadow = false
-    return r
-end
-
-local function updateMinionChip()
-    local small, big = 0, 0
-    for i = 1, #minions do
-        local m = minions[i]
-        if m.state ~= "dying" and m.hp > 0 then
-            if m.kind == "big" then big = big + 1 else small = small + 1 end
-        end
-    end
-    if big > 0 then
-        ui.setMinionChip("GREATER MINION")
-    elseif small > 0 then
-        ui.setMinionChip("MINIONS ×" .. tostring(small))
-    else
-        ui.setMinionChip(nil)
-    end
-end
-
-local function destroyMinionModel(m)
-    if m.model then
-        m.model:Destroy()
-        m.model = nil
-    end
-    if m.tele then
-        m.tele:Destroy()
-        m.tele = nil
-    end
-end
-
-local function removeMinionAt(index)
-    local m = minions[index]
-    destroyMinionModel(m)
-    table.remove(minions, index)
-end
-
-local function clearMinions(withBurst)
-    for i = #minions, 1, -1 do
-        local m = minions[i]
-        if withBurst then
-            impactBurst(m.pos, 7, Color3.fromRGB(255, 90, 42), 18)
-        end
-        destroyMinionModel(m)
-    end
-    table.clear(minions)
-    ui.setMinionChip(nil)
-end
-
-local function killMinion(m)
-    if m.state == "dying" then return end
-    m.hp = 0
-    m.state = "dying"
-    m.stateT = 0
-    m.stateDur = 0.42
-    m.moving = false
-    if m.tele then m.tele.Transparency = 1 end
-    impactBurst(m.pos, m.kind == "big" and 12 or 6, Color3.fromRGB(255, 104, 48), m.kind == "big" and 34 or 18)
-    updateMinionChip()
-end
-
-local function damageMinion(m, amount, hitPos)
-    if not m or m.hp <= 0 or m.state == "dying" then return end
-    if not STATE.combat or STATE.bossDead then return end
-    amount = math.max(1, math.floor(amount + 0.5))
-    amount = math.min(amount, m.hp)
-    m.hp -= amount
-    m.hitFlash = 1
-    if hitPos then hitSpark(hitPos, Color3.fromRGB(255, 150, 70)) end
-    ui.damageNumber(amount, 'minion')
-    if m.hp <= 0 then
-        killMinion(m)
-    end
-end
-
-local function spawnMinion(kind)
-    local cfg = CONFIG.Minions
-    local small = kind ~= "big"
-    local S = small and cfg.SmallScale or cfg.BigScale
-    local model, rig = makeMinionRig(S, kind)
-    local ang = rng:NextNumber(0, math.pi * 2)
-    local root = getRoot()
-    if root then
-        ang = math.atan2(root.Position.Z - boss.pos.Z, root.Position.X - boss.pos.X) + rng:NextNumber(-1.1, 1.1)
-    end
-    local dist = small and rng:NextNumber(9, 15) or 11
-    local p = Vector3.new(boss.pos.X + math.cos(ang) * dist, ARENA_TOP, boss.pos.Z + math.sin(ang) * dist)
-    p = clampToArena(p, CONFIG.Arena.BossClampRadius + 4)
-    p = Vector3.new(p.X, ARENA_TOP, p.Z)
-
-    local m = {
-        kind = kind,
-        model = model,
-        rig = rig,
-        S = S,
-        hp = small and cfg.SmallHP or cfg.BigHP,
-        maxHp = small and cfg.SmallHP or cfg.BigHP,
-        pos = Vector3.new(p.X, ARENA_TOP, p.Z),
-        yaw = 0,
-        state = "chase",
-        stateT = 0,
-        stateDur = 0,
-        target = Vector3.new(p.X, ARENA_TOP, p.Z),
-        cooldown = rng:NextNumber(0.4, 1.2),
-        walkPhase = rng:NextNumber(0, 6.28),
-        moving = false,
-        hitFlash = 0,
-        bob = 0,
-        fade = 0,
-        tele = makeMinionTelegraph(S),
-    }
-    m.speed = small and cfg.SmallSpeed or cfg.BigSpeed
-    m.damage = small and cfg.SmallDamage or cfg.BigDamage
-    m.radius = small and cfg.SmallRadius or cfg.BigRadius
-    m.windup = small and cfg.SmallWindup or cfg.BigWindup
-    m.hitRadius = small and cfg.SmallHitRadius or cfg.BigHitRadius
-    m.hitHeight = small and cfg.SmallHitHeight or cfg.BigHitHeight
-    m.reach = small and 5.2 or 10.5
-
-    table.insert(minions, m)
-    impactBurst(m.pos, small and 6 or 10, Color3.fromRGB(255, 74, 40), small and 16 or 30)
-    updateMinionChip()
-    return m
-end
-
-local function spawnMinionWave(kind, count)
-    for i = 1, count do
-        spawnMinion(kind)
-    end
-end
-
-local function checkMinionTriggers()
-    if STATE.bossDead or boss.hp <= 0 then return end
-    if boss.state == "dormant" or boss.state == "gone" then return end
-    for i = 1, #MINION_TRIGGERS do
-        local tr = MINION_TRIGGERS[i]
-        if not boss.triggers[tr.tag] and boss.hp <= tr.hp then
-            boss.triggers[tr.tag] = true
-            spawnMinionWave(tr.kind, tr.count)
-            if tr.kind == "big" then
-                ui.setCallout("GIANT AWAKENED", Color3.fromRGB(255, 78, 48))
-            else
-                ui.setCallout("MINIONS", Color3.fromRGB(255, 120, 56))
-            end
-            ui.flash(Color3.fromRGB(190, 40, 20), 0.34)
-        end
-    end
-end
-
-local function updateMinions(now, dt, playerPos, active)
-    for i = #minions, 1, -1 do
-        local m = minions[i]
-        m.stateT = m.stateT + dt
-        m.hitFlash = math.max(0, m.hitFlash - dt * 5)
-
-        if m.state == "dying" then
-            local t = math.clamp(m.stateT / m.stateDur, 0, 1)
-            m.fade = math.clamp(t * 1.25, 0, 1)
-            m.pos = m.pos + Vector3.new(0, dt * 1.2, 0)
-            m.roll = math.sin(t * 30) * 0.12 * (1 - t)
-            m.jaw = 1
-            m.armSwing = -0.5
-            if t >= 1 then
-                removeMinionAt(i)
-                updateMinionChip()
-            end
-        else
-            if not active then
-                m.moving = false
-                if m.tele then m.tele.Transparency = 1 end
-            elseif m.state == "chase" then
-                m.moving = false
-                local dx = playerPos.X - m.pos.X
-                local dz = playerPos.Z - m.pos.Z
-                local dist = math.sqrt(dx * dx + dz * dz)
-                if dist > 0.05 then
-                    m.yaw = lerpAngle(m.yaw, math.atan2(-dx, -dz), 1 - math.exp(-6.5 * dt))
-                end
-                m.jaw = 0.2 + 0.12 * math.sin(now * 5 + m.walkPhase)
-                m.armSwing = 0.25
-                if dist > m.reach then
-                    local dir = Vector3.new(dx, 0, dz)
-                    if dir.Magnitude > 0.01 then
-                        dir = dir.Unit
-                        local step = math.min(m.speed * (1 + 0.12 * (boss.phase - 1)) * dt, dist - m.reach)
-                        if step > 0 then
-                            local np = clampToArena(m.pos + dir * step, CONFIG.Arena.BossClampRadius + 6)
-                            m.pos = Vector3.new(np.X, ARENA_TOP, np.Z)
-                            m.walkPhase = m.walkPhase + dt * m.speed * 0.55
-                            m.moving = true
-                        end
-                    end
-                end
-                m.cooldown = m.cooldown - dt
-                if m.cooldown <= 0 and dist <= m.reach + 1.5 then
-                    m.state = "windup"
-                    m.stateT = 0
-                    m.stateDur = m.windup / (1 + 0.1 * (boss.phase - 1))
-                    m.target = clampToArena(Vector3.new(playerPos.X, ARENA_TOP, playerPos.Z), 80)
-                    m.armSwing = 2.5
-                end
-            elseif m.state == "windup" then
-                m.moving = false
-                local t = math.clamp(m.stateT / m.stateDur, 0, 1)
-                m.jaw = 0.5 + 0.5 * t
-                m.armSwing = 2.5 - 0.6 * t
-                if m.tele then
-                    local d = m.radius * 2 * (0.5 + 0.5 * t)
-                    m.tele.Size = Vector3.new(0.1, d, d)
-                    m.tele.CFrame = CFrame.new(m.target.X, ARENA_TOP + 0.26, m.target.Z) * CFrame.Angles(0, 0, math.pi * 0.5)
-                    m.tele.Transparency = 0.72 - 0.45 * t
-                end
-                if t >= 1 then
-                    m.state = "strike"
-                    m.stateT = 0
-                    m.stateDur = 0.20
-                    m.startPos = m.pos
-                    if m.tele then m.tele.Transparency = 1 end
-                end
-            elseif m.state == "strike" then
-                local t = math.clamp(m.stateT / m.stateDur, 0, 1)
-                local u = t * t * (3 - 2 * t)
-                local p = m.startPos:Lerp(m.target, u)
-                m.pos = Vector3.new(p.X, ARENA_TOP, p.Z)
-                m.armSwing = -0.9
-                m.jaw = 1
-                if t >= 1 then
-                    impactBurst(m.pos, m.radius * 0.5, Color3.fromRGB(255, 94, 48), m.kind == "big" and 26 or 12)
-                    spawnDebris(m.pos, m.kind == "big" and 10 or 4, m.kind == "big" and 15 or 9)
-                    if m.kind == "big" then shakeFrom(m.pos, 0.32, 0.35) end
-                tryHitPlayer(m.pos, m.radius, m.damage * phaseDamageScale(), CONFIG.Player.ThrowPower * (m.kind == "big" and 0.9 or 0.6), m.kind == 'big' and 'Giant minion' or 'Minion')
-                    m.state = "recover"
-                    m.stateT = 0
-                    m.stateDur = m.kind == "big" and 0.8 or 0.55
-                end
-            elseif m.state == "recover" then
-                m.moving = false
-                m.armSwing = 0.6
-                if m.stateT >= m.stateDur then
-                    m.state = "chase"
-                    m.stateT = 0
-                    m.cooldown = m.kind == "big" and 1.3 or 0.8
-                end
-            end
-        end
-
-        if m.model then
-            applyMinionPose(m, now)
-        end
-    end
-end
-
---==============================================================
--- Boss fireball
---==============================================================
-local function rotateY(v, a)
-    local c, s = math.cos(a), math.sin(a)
-    return Vector3.new(v.X * c - v.Z * s, v.Y, v.X * s + v.Z * c)
-end
-
-local function spawnFireShard(fb)
-    if #debrisList >= 230 then return end
-    local scale = math.clamp(fb.radius / 14, 0.65, 1.8)
-    local s = rng:NextNumber(0.55, 1.2) * scale
-    local isRock = fb.kind == "rock"
-    local p = newPart(arenaFolder, {
-        Size = Vector3.new(s * rng:NextNumber(0.7, 1.5), s * rng:NextNumber(0.5, 1.2), s * rng:NextNumber(0.7, 1.4)),
-        CFrame = CFrame.new(fb.pos + Vector3.new(rng:NextNumber(-1, 1), rng:NextNumber(-1, 1), rng:NextNumber(-1, 1)) * fb.radius * 0.32)
-            * CFrame.Angles(rng:NextNumber(0, 6.28), rng:NextNumber(0, 6.28), rng:NextNumber(0, 6.28)),
-        Color = isRock and Color3.fromRGB(82, 66, 54) or (rng:NextNumber() < 0.5 and Color3.fromRGB(255, 172, 72) or Color3.fromRGB(255, 96, 32)),
-        Material = isRock and Enum.Material.Rock or Enum.Material.Neon,
-        Transparency = 0.04,
-    })
-    p.CastShadow = false
-    local lateral = Vector3.new(rng:NextNumber(-1, 1), rng:NextNumber(-0.2, 1), rng:NextNumber(-1, 1))
-    debrisList[#debrisList + 1] = {
-        part = p,
-        vel = fb.vel * rng:NextNumber(0.04, 0.26) + lateral * rng:NextNumber(3.5, 11) + Vector3.new(0, rng:NextNumber(-2, 6), 0),
-        spin = Vector3.new(rng:NextNumber(-9, 9), rng:NextNumber(-9, 9), rng:NextNumber(-9, 9)),
-        life = 0,
-        maxLife = rng:NextNumber(0.55, 1.15),
-        rest = false,
-    }
-end
-
-local FIREBALL_AXIS_U = Vector3.new(1, 0, 0)
-local FIREBALL_AXIS_V = Vector3.new(0, 0, 1)
-
-local function fireballBasis(dir)
-    local right = dir:Cross(Vector3.new(0, 1, 0))
-    if right.Magnitude < 0.05 then
-        right = FIREBALL_AXIS_U
-    else
-        right = right.Unit
-    end
-    local up = right:Cross(dir).Unit
-    return right, up
-end
-
-local function launchFireball(fromPos, targetPos, opts)
-    opts = opts or {}
-    local radius = opts.radius or CONFIG.Monster.FireballRadius
-    local damage = (opts.damage or CONFIG.Monster.FireballDamage) * phaseDamageScale()
-    local speed = opts.speed or CONFIG.Monster.FireballSpeed
-    local yawOffset = opts.yaw or 0
-    local center = fromPos
-    local root = getRoot()
-    local aim = Vector3.new(targetPos.X, targetPos.Y, targetPos.Z)
-    local overhead = opts.kind == 'meteor' or opts.kind == 'rain'
-    if overhead then
-        aim = Vector3.new(targetPos.X,ARENA_TOP+0.8,targetPos.Z)
-    elseif root then
-        -- slight lead on player speed
-        local vel = root.AssemblyLinearVelocity
-        local travel = (aim - center).Magnitude / speed
-        aim = aim + Vector3.new(vel.X, 0, vel.Z) * travel * 0.35
-        aim = Vector3.new(aim.X, root.Position.Y + 1.6, aim.Z)
-    end
-    local dir = aim - center
-    if dir.Magnitude < 0.1 then dir = Vector3.new(0, 0, 1) else dir = dir.Unit end
-    if yawOffset ~= 0 then dir = rotateY(dir, yawOffset).Unit end
-
-    local kind = opts.kind or "fire"
-    local isRock = kind == "rock"
-    local outerSize = radius * 0.6
-    local innerSize = math.max(1.4, radius * 0.27)
-    local glowSize = radius * 0.98
-    local outerColor = isRock and Color3.fromRGB(84, 68, 54) or Color3.fromRGB(255, 88, 30)
-    local coreColor = isRock and Color3.fromRGB(52, 42, 34) or Color3.fromRGB(255, 228, 150)
-
-    local glow = ball(arenaFolder, Vector3.new(glowSize, glowSize, glowSize), CFrame.new(center), isRock and Color3.fromRGB(255, 140, 70) or Color3.fromRGB(255, 104, 36), Enum.Material.Neon, {
-        Name = "BossFireballGlow",
-        Transparency = 0.78,
-    })
-    glow.CastShadow = false
-
-    local part = ball(arenaFolder, Vector3.new(outerSize, outerSize, outerSize), CFrame.new(center), outerColor, isRock and Enum.Material.Rock or Enum.Material.Neon, {
-        Name = "BossFireball",
-        Transparency = 0.04,
-    })
-    part.CastShadow = false
-
-    local core = ball(arenaFolder, Vector3.new(innerSize, innerSize, innerSize), CFrame.new(center), coreColor, Enum.Material.Neon, {
-        Name = "BossFireballCore",
-    })
-    core.CastShadow = false
-
-    local light = Instance.new("PointLight")
-    light.Color = isRock and Color3.fromRGB(255, 140, 60) or Color3.fromRGB(255, 96, 40)
-    light.Range = math.min(16 + radius * 1.2, 24)
-    light.Brightness = isRock and 1.2 or 2.4
-    light.Shadows = false
-    light.Parent = part
-
-    -- Orbiting shard satellites
-    local orbit = {}
-    local shardCount = radius >= 18 and 5 or 4
-    for i = 1, shardCount do
-        local ss = radius * rng:NextNumber(0.12, 0.2)
-        local glowShard = i % 2 == 0
-        local sp = newPart(arenaFolder, {
-            Size = Vector3.new(ss * rng:NextNumber(0.8, 1.5), ss * rng:NextNumber(0.5, 1.1), ss * rng:NextNumber(0.8, 1.4)),
-            CFrame = CFrame.new(center) * CFrame.Angles(rng:NextNumber(0, 6.28), rng:NextNumber(0, 6.28), 0),
-            Color = glowShard and coreColor or Color3.fromRGB(56, 40, 34),
-            Material = glowShard and Enum.Material.Neon or Enum.Material.Basalt,
-            Transparency = 0.02,
-        })
-        sp.CastShadow = false
-        orbit[#orbit + 1] = {
-            part = sp,
-            ang = i * (math.pi * 2 / shardCount),
-            radiusMul = rng:NextNumber(0.72, 1.06),
-            along = rng:NextNumber(-0.28, 0.28) * radius,
-            speed = rng:NextNumber(4.2, 7.2) * (i % 2 == 0 and 1 or -1),
-        }
-    end
-
-    local att = Instance.new("Attachment")
-    att.Parent = part
-    local fire = Instance.new("ParticleEmitter")
-    fire.Texture = "rbxasset://textures/particles/fire_main.dds"
-    if isRock then
-        fire.Color = ColorSequence.new({
-            ColorSequenceKeypoint.new(0, Color3.fromRGB(210, 160, 110)),
-            ColorSequenceKeypoint.new(0.5, Color3.fromRGB(120, 92, 68)),
-            ColorSequenceKeypoint.new(1, Color3.fromRGB(40, 32, 26)),
-        })
-    else
-        fire.Color = ColorSequence.new({
-            ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 214, 120)),
-            ColorSequenceKeypoint.new(0.45, Color3.fromRGB(250, 92, 34)),
-            ColorSequenceKeypoint.new(1, Color3.fromRGB(36, 6, 4)),
-        })
-    end
-    fire.Size = NumberSequence.new({
-        NumberSequenceKeypoint.new(0, radius * 0.62),
-        NumberSequenceKeypoint.new(0.5, radius * 0.36),
-        NumberSequenceKeypoint.new(1, radius * 0.08),
-    })
-    fire.Transparency = NumberSequence.new({
-        NumberSequenceKeypoint.new(0, 0.42),
-        NumberSequenceKeypoint.new(0.5, 0.16),
-        NumberSequenceKeypoint.new(1, 1),
-    })
-    fire.Lifetime = NumberRange.new(0.32, 0.68)
-    fire.Rate = 34
-    fire.Speed = NumberRange.new(3, 9)
-    fire.SpreadAngle = Vector2.new(26, 26)
-    fire.EmissionDirection = Enum.NormalId.Back
-    fire.LightEmission = 1
-    fire.Parent = att
-
-    -- Sparks and "shards" falling down along the flight path
-    local sparks = Instance.new("ParticleEmitter")
-    sparks.Name = "FireballSparks"
-    sparks.Texture = "rbxasset://textures/particles/sparkles_main.dds"
-    sparks.Color = ColorSequence.new({
-        ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 232, 160)),
-        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(255, 128, 44)),
-        ColorSequenceKeypoint.new(1, Color3.fromRGB(140, 24, 8)),
-    })
-    sparks.Size = NumberSequence.new({
-        NumberSequenceKeypoint.new(0, math.max(0.9, radius * 0.1)),
-        NumberSequenceKeypoint.new(1, math.max(0.3, radius * 0.03)),
-    })
-    sparks.Transparency = NumberSequence.new({
-        NumberSequenceKeypoint.new(0, 0.05),
-        NumberSequenceKeypoint.new(0.7, 0.35),
-        NumberSequenceKeypoint.new(1, 1),
-    })
-    sparks.Lifetime = NumberRange.new(0.6, 1.25)
-    sparks.Rate = 22
-    sparks.Speed = NumberRange.new(1.5, 6)
-    sparks.SpreadAngle = Vector2.new(38, 38)
-    sparks.Acceleration = Vector3.new(0, -42, 0)
-    sparks.EmissionDirection = Enum.NormalId.Back
-    sparks.LightEmission = 1
-    sparks.Parent = att
-
-    local entry = {
-        part = part,
-        core = core,
-        glow = glow,
-        orbit = orbit,
-        pos = center,
-        vel = dir * speed,
-        life = 0,
-        radius = radius,
-        damage = damage,
-        kind = kind,
-        outerSize = outerSize,
-        innerSize = innerSize,
-        glowSize = glowSize,
-        spin = rng:NextNumber(0, 6.28),
-        shardT = rng:NextNumber(0.02, 0.08),
-        shardGap = radius < 12 and 0.12 or 0.075,
-        seed = rng:NextNumber(0, 100),
-    }
-    entry.cast = opts.cast
-    if overhead then
-        entry.impact = aim
-        entry.marker = newPart(arenaFolder, {
-            Name='IncomingImpact', Shape=Enum.PartType.Cylinder, CastShadow=false,
-            Size=Vector3.new(0.09,2*radius,2*radius),
-            CFrame=CFrame.new(aim.X,ARENA_TOP+0.22,aim.Z)*CFrame.Angles(0,0,math.pi*0.5),
-            Color=Color3.fromRGB(255,83,25), Material=Enum.Material.Neon, Transparency=0.73,
-        })
-    end
-    table.insert(fireballs, entry)
-    -- Initial shard burst flash when the fireball appears
-    for _ = 1, 3 do spawnFireShard(entry) end
-end
-
--- Fan volley of three fireballs (long-range variant)
-local function launchFireballVolley(fromPos, targetPos)
-    local n = CONFIG.Monster.VolleyCount
-    local spread = CONFIG.Monster.VolleySpread
-    for i = 1, n do
-        local off = (i - (n + 1) * 0.5) * spread
-        launchFireball(fromPos, targetPos, {
-            radius = CONFIG.Monster.VolleyRadius,
-            damage = CONFIG.Monster.VolleyDamage,
-            kind = 'volley',
-            speed = CONFIG.Monster.VolleySpeed,
-            yaw = off,
-        })
-    end
-end
-
-local function destroyFireballParts(fb)
-    if fb.marker then fb.marker:Destroy() end
-    if fb.part then fb.part:Destroy() end
-    if fb.core then fb.core:Destroy() end
-    if fb.glow then fb.glow:Destroy() end
-    if fb.orbit then
-        for _, o in ipairs(fb.orbit) do
-            if o.part then o.part:Destroy() end
-        end
-        fb.orbit = nil
-    end
-end
-
-local function explodeFireball(fb)
-    local pos = fb.pos
-    local ground = Vector3.new(pos.X, ARENA_TOP, pos.Z)
-    local col = fb.kind == "rock" and Color3.fromRGB(190, 140, 96) or Color3.fromRGB(255, 108, 44)
-    local shake = 0.55 + fb.radius * 0.012
-    groundImpactFx(ground, fb.radius * 0.8, col, 16 + math.floor(fb.radius), shake, 0.5)
-    -- Extra ring splash at the explosion site
-    local ringSize = math.max(6, fb.radius * 0.5)
-    local ring = newPart(arenaFolder, {
-        Shape = Enum.PartType.Cylinder,
-        Size = Vector3.new(0.3, ringSize, ringSize),
-        CFrame = CFrame.new(pos.X, math.max(pos.Y, ARENA_TOP + 0.4), pos.Z) * CFrame.Angles(0, 0, math.pi * 0.5),
-        Color = fb.kind == "rock" and Color3.fromRGB(255, 170, 96) or Color3.fromRGB(255, 190, 96),
-        Material = Enum.Material.Neon,
-        Transparency = 0.15,
-    })
-    ring.CastShadow = false
-    TweenService:Create(ring, TweenInfo.new(0.42, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
-        Size = Vector3.new(0.3, ringSize * 2.4, ringSize * 2.4),
-        Transparency = 1,
-    }):Play()
-    task.delay(0.5, function()
-        if ring and ring.Parent then ring:Destroy() end
-    end)
-    destroyFireballParts(fb)
-    if fb.cast and fb.cast.hit then return end
-    local hit = tryHitPlayer(ground, fb.radius, fb.damage, CONFIG.Player.ThrowPower * 0.85, fb.kind)
-    if hit and fb.cast then fb.cast.hit = true end
-end
-
-local function clearFireballs()
-    for i = #fireballs, 1, -1 do
-        destroyFireballParts(fireballs[i])
-        table.remove(fireballs, i)
-    end
-end
-
-local function updateFireballs(now, dt, active)
-    local root, hum = getRoot()
-    local chest = nil
-    if active and root and hum and hum.Health > 0 then
-        chest = root.Position + Vector3.new(0, 1.6, 0)
-    end
-    for i = #fireballs, 1, -1 do
-        local fb = fireballs[i]
-        fb.life = fb.life + dt
-        local nextPos = fb.pos + fb.vel * dt
-        local floorHit = nextPos.Y <= ARENA_TOP + 0.8
-        local directHit = not fb.impact and chest and (chest-nextPos).Magnitude <= fb.outerSize*0.5 + 1.6
-        if floorHit or directHit then
-            fb.pos = fb.impact or nextPos
-            table.remove(fireballs, i)
-            explodeFireball(fb)
-        elseif fb.life > 6.5 then
-            table.remove(fireballs,i)
-            destroyFireballParts(fb)
-        else
-            fb.pos = nextPos
-            if fb.marker then
-                local remaining = (nextPos.Y-ARENA_TOP-0.8)/math.max(1,-fb.vel.Y)
-                fb.marker.Transparency = 0.47 + 0.26*math.min(1,remaining)
-            end
-            -- Core animation: pulse, rotation, glowing aura
-            local pulse = 1 + 0.07 * math.sin(fb.life * 18 + fb.seed)
-            local axis = fb.vel.Magnitude > 0.01 and fb.vel.Unit or Vector3.new(0, 0, 1)
-            local right, up = fireballBasis(axis)
-            if fb.part then
-                fb.part.CFrame = CFrame.lookAt(nextPos, nextPos + axis) * CFrame.Angles(0, 0, fb.life * 2.2 + fb.seed)
-            end
-            if fb.core then
-                fb.core.CFrame = CFrame.lookAt(nextPos, nextPos + axis) * CFrame.Angles(0, fb.life * 3.2 + fb.seed, 0)
-                fb.core.Size = Vector3.new(fb.innerSize, fb.innerSize, fb.innerSize) * (pulse * 1.04)
-            end
-            if fb.glow then
-                fb.glow.CFrame = CFrame.new(nextPos)
-                fb.glow.Size = Vector3.new(fb.glowSize, fb.glowSize, fb.glowSize) * (0.94 + (pulse - 1) * 2.2)
-            end
-            -- Rotating shard satellites
-            if fb.orbit then
-                for _, o in ipairs(fb.orbit) do
-                    o.ang = o.ang + o.speed * dt
-                    local dist = fb.radius * o.radiusMul
-                    local off = right * (math.cos(o.ang) * dist) + up * (math.sin(o.ang) * dist * 0.72)
-                        + axis * (o.along + math.sin(fb.life * 5 + o.ang) * fb.radius * 0.16)
-                    o.part.CFrame = CFrame.new(nextPos + off)
-                        * CFrame.Angles(o.ang * 1.3, fb.life * 5.2 + o.ang, o.ang * 0.7)
-                end
-            end
-            -- Shards falling off the fireball
-            fb.shardT = fb.shardT + dt
-            local spd = math.max(fb.vel.Magnitude, 20)
-            local gap = fb.shardGap * (60 / spd)
-            while fb.shardT >= gap do
-                fb.shardT = fb.shardT - gap
-                spawnFireShard(fb)
-            end
-        end
-    end
-end
-local function beginBossSpawn(now)
-    boss.wave = nil
-    STATE.bossDead = false
-    STATE.combat = true
-    clearMinions(false)
-    clearFireballs()
-    hideDeathBeam()
-    clearDebris()
-    boss.hp = boss.maxHp
-    boss.phase = 1
-    boss.state = "spawn"
-    boss.stateT = 0
-    boss.stateDur = 1.8
-    boss.attack = nil
-    boss.pos = Vector3.new(CONFIG.Arena.BossHome.X, ARENA_TOP, CONFIG.Arena.BossHome.Z)
-    boss.yaw = math.pi
-    boss.cooldown = 1.2
-    boss.slamAt = 0
-    boss.lungeAt = 0
-    boss.shockAt = 0
-    boss.fireAt = 0
-    boss.volleyAt = 0
-    boss.chargeAt = 0
-    boss.chargeHit = false
-    boss.stompAt = 0
-    boss.sweepAt = 0
-    boss.frenzyAt = 0
-    boss.doubleAt = 0
-    boss.rockAt = 0
-    boss.ruptureAt = 0
-    boss.meteorAt = 0
-    boss.rainAt = 0
-    boss.diveAt = 0
-    boss.screamAt = 0
-    boss.wave2At = 0
-    boss.wave2T = 0
-    boss.wave2Done = false
-    boss.frenzyT = 0
-    boss.frenzyLeft = 0
-    boss.airLift = 0
-    boss.air = false
-    boss.fireCast = false
-    boss.walkPhase = 0
-    boss.moving = false
-    boss.hitFlash = 0
-    boss.spawnFx = false
-    boss.respawnAt = 0
-    boss.lastCountdown = -1
-    boss.triggers = {}
-    if monsterModel.Parent ~= arenaFolder then
-        monsterModel.Parent = arenaFolder
-    end
-    hideTelegraph()
-    ui.hideBanner()
-    ui.clearChips()
-    ui.resetBossLag()
-    ui.updateBoss(boss.hp, boss.maxHp, PHASE_LABEL[1], false)
-    ui.setBossVisible(true)
-    ui.setCallout("AWAKENING", Color3.fromRGB(255, 78, 48))
-end
-
-local function resetBossDormant()
-    boss.wave = nil
-    STATE.combat = false
-    STATE.bossDead = false
-    clearMinions(false)
-    clearFireballs()
-    hideDeathBeam()
-    clearDebris()
-    boss.hp = boss.maxHp
-    boss.phase = 1
-    boss.state = "dormant"
-    boss.stateT = 0
-    boss.stateDur = 1
-    boss.attack = nil
-    boss.pos = Vector3.new(CONFIG.Arena.BossHome.X, ARENA_TOP, CONFIG.Arena.BossHome.Z)
-    boss.yaw = math.pi
-    boss.cooldown = 0
-    boss.slamAt = 0
-    boss.lungeAt = 0
-    boss.shockAt = 0
-    boss.fireAt = 0
-    boss.volleyAt = 0
-    boss.chargeAt = 0
-    boss.chargeHit = false
-    boss.stompAt = 0
-    boss.sweepAt = 0
-    boss.frenzyAt = 0
-    boss.doubleAt = 0
-    boss.rockAt = 0
-    boss.ruptureAt = 0
-    boss.meteorAt = 0
-    boss.rainAt = 0
-    boss.diveAt = 0
-    boss.screamAt = 0
-    boss.wave2At = 0
-    boss.wave2T = 0
-    boss.wave2Done = false
-    boss.frenzyT = 0
-    boss.frenzyLeft = 0
-    boss.airLift = 0
-    boss.air = false
-    boss.fireCast = false
-    boss.walkPhase = 0
-    boss.moving = false
-    boss.hitFlash = 0
-    boss.spawnFx = false
-    boss.respawnAt = 0
-    boss.lastCountdown = -1
-    boss.triggers = {}
-    if monsterModel.Parent ~= arenaFolder then
-        monsterModel.Parent = arenaFolder
-    end
-    hideTelegraph()
-    ui.clearChips()
-    ui.resetBossLag()
-    ui.updateBoss(boss.hp, boss.maxHp, PHASE_LABEL[1], false)
-    ui.setBossVisible(false)
-    ui.setCallout("")
-end
-
-local function reviveOnArena()
-    if not arenaFolder.Parent or not gui.Parent then return end
-    local root, hum = getRoot()
-    if not root or not hum or not hum.Parent or hum.Health <= 0 then return end
-    STATE.reviveToken = (STATE.reviveToken or 0) + 1
-    STATE.dead = false
-    STATE.playerHP = STATE.playerMaxHP
-    root.CFrame = CFrame.lookAt(SPAWN_PAD, Vector3.new(ARENA_CENTER.X, SPAWN_PAD.Y, ARENA_CENTER.Z))
-    pcall(function() root.AssemblyLinearVelocity = Vector3.zero end)
-    STATE.invulnUntil = os.clock() + 2.4
-    ui.updatePlayer(STATE.playerHP, STATE.playerMaxHP)
-    local now = os.clock()
-    beginBossSpawn(now)
-    ui.setArenaButton("combat", "kills: " .. tostring(STATE.kills))
-    ui.showBanner("RESURRECTION", "The Devourer rises again.", Color3.fromRGB(255, 152, 62), 1.6)
-end
-
-local function enterArena()
-    STATE.inArena = true
-    STATE.dead = false
-    STATE.bossDead = false
-    STATE.reviveToken = (STATE.reviveToken or 0) + 1
-    STATE.playerHP = STATE.playerMaxHP
-    STATE.invulnUntil = os.clock() + 2.6
-
-    local root, hum = getRoot()
-    if root then
-        root.CFrame = CFrame.lookAt(SPAWN_PAD, Vector3.new(ARENA_CENTER.X, SPAWN_PAD.Y, ARENA_CENTER.Z))
-        pcall(function() root.AssemblyLinearVelocity = Vector3.zero end)
-    end
-    ui.updatePlayer(STATE.playerHP, STATE.playerMaxHP)
-    ui.setPlayerVisible(true)
-    beginBossSpawn(os.clock())
-    ui.setArenaButton("combat", "kills: " .. tostring(STATE.kills))
-    ui.showBanner("DEVOURER'S ARENA", "Hold LMB or RMB to attack. Don't stand in red markers.", Color3.fromRGB(255, 78, 48), 2.2)
-end
-
-local function leaveArenaSilent()
-    STATE.inArena = false
-    STATE.combat = false
-    STATE.dead = false
-    STATE.bossDead = false
-    STATE.reviveToken = (STATE.reviveToken or 0) + 1
-    STATE.playerHP = STATE.playerMaxHP
-    resetBossDormant()
-    ui.updatePlayer(STATE.playerHP, STATE.playerMaxHP)
-    ui.setPlayerVisible(false)
-    ui.setBossVisible(false)
-    ui.hideBanner()
-    ui.hideProgress()
-    ui.clearChips()
-    ui.setCallout("")
-    ui.setArenaButton("arena", "teleport to the boss")
-end
---==============================================================
--- Player damage, boss damage (bullets only), boss death
---==============================================================
-onPlayerDeath = function(reason)
-    if STATE.dead then return end
-    STATE.dead = true
-    STATE.combat = false
-    STATE.playerHP = 0
-    STATE.deaths = STATE.deaths + 1
-    STATE.reviveToken = (STATE.reviveToken or 0) + 1
-    local token = STATE.reviveToken
-
-    ui.updatePlayer(0, STATE.playerMaxHP)
-    ui.setCallout("")
-    ui.setArenaButton("combat", "you died")
-    ui.showBanner("YOU DIED", reason or 'Character died outside arena combat', Color3.fromRGB(214, 40, 34), 4.5)
-    ui.flash(Color3.fromRGB(160, 0, 0), 0.88)
-
-    local _, _, deadChar = getRoot()
-
-    task.delay(5.0, function()
-        if STATE.reviveToken ~= token or not STATE.dead or not STATE.inArena then return end
-        local root2, hum2, char2 = getRoot()
-        if char2 == deadChar and root2 and hum2 and hum2.Parent then
-            reviveOnArena()
-        end
-    end)
-end
-
-local function executeSlamHit()
-    local radius = CONFIG.Monster.SlamRadius
-    groundImpactFx(boss.target, radius * 0.55, Color3.fromRGB(255, 84, 40), 20, 0.62, 0.5)
-    tryHitPlayer(boss.target, radius, CONFIG.Monster.SlamDamage * phaseDamageScale(), CONFIG.Player.ThrowPower)
-end
-
-local function executeShockHit()
-    groundImpactFx(boss.pos, 14, Color3.fromRGB(255, 62, 38), 26, 0.72, 0.55)
-    tryHitPlayer(boss.pos, CONFIG.Monster.ShockRadius, CONFIG.Monster.ShockDamage * phaseDamageScale(), CONFIG.Player.ThrowPower * 0.7)
-end
-
-local function executeLungeHit()
-    local radius = CONFIG.Monster.LungeRadius
-    groundImpactFx(boss.endPos, radius * 0.6, Color3.fromRGB(255, 104, 48), 22, 0.68, 0.5)
-    tryHitPlayer(boss.endPos, radius, CONFIG.Monster.LungeDamage * phaseDamageScale(), CONFIG.Player.ThrowPower * 1.08)
-end
-
-local function executeChargeHit()
-    local radius = CONFIG.Monster.ChargeRadius
-    groundImpactFx(boss.endPos, radius * 0.6, Color3.fromRGB(255, 104, 48), 20, 0.62, 0.5)
-    tryHitPlayer(boss.endPos, radius, CONFIG.Monster.ChargeDamage * phaseDamageScale(), CONFIG.Player.ThrowPower * 1.1)
-end
-
-local function bossFacing()
-    return Vector3.new(-math.sin(boss.yaw), 0, -math.cos(boss.yaw))
-end
-
-local function distToSegment2D(p, a, b)
-    local abx, abz = b.X - a.X, b.Z - a.Z
-    local apx, apz = p.X - a.X, p.Z - a.Z
-    local len2 = abx * abx + abz * abz
-    local u = 0
-    if len2 > 1e-4 then
-        u = math.clamp((apx * abx + apz * abz) / len2, 0, 1)
-    end
-    local cx, cz = a.X + abx * u, a.Z + abz * u
-    local dx, dz = p.X - cx, p.Z - cz
-    return math.sqrt(dx * dx + dz * dz)
-end
-
-local function executeStompHit()
-    local radius = CONFIG.Monster.StompRadius
-    groundImpactFx(boss.pos, radius * 0.55, Color3.fromRGB(255, 92, 44), 18, 0.58, 0.45)
-    tryHitPlayer(boss.pos, radius, CONFIG.Monster.StompDamage * phaseDamageScale(), CONFIG.Player.ThrowPower * 0.9)
-end
-
-local function executeSweepHit()
-    local radius = CONFIG.Monster.SweepRadius
-    local half = CONFIG.Monster.SweepAngle * 0.5
-    local fwd = bossFacing()
-    local root = getRoot()
-    if root then
-        local dx = root.Position.X - boss.pos.X
-        local dz = root.Position.Z - boss.pos.Z
-        local d = math.sqrt(dx * dx + dz * dz)
-        if d <= radius and d > 0.01 then
-            local dot = (dx * fwd.X + dz * fwd.Z) / d
-            if dot >= math.cos(half) then
-                applyPlayerDamage(CONFIG.Monster.SweepDamage * phaseDamageScale(), boss.pos, CONFIG.Player.ThrowPower * 1.05)
-            end
-        elseif d <= radius * 0.35 then
-            applyPlayerDamage(CONFIG.Monster.SweepDamage * phaseDamageScale(), boss.pos, CONFIG.Player.ThrowPower * 1.05)
-        end
-    end
-    -- visual fan
-    for i = -2, 2 do
-        local a = boss.yaw + i * (CONFIG.Monster.SweepAngle * 0.22)
-        local fp = boss.pos + Vector3.new(-math.sin(a), 0, -math.cos(a)) * (radius * 0.62)
-        spawnSlash(boss.pos + Vector3.new(0, 12, 0), Vector3.new(fp.X, ARENA_TOP + 0.6, fp.Z), i == 0, true)
-    end
-    groundImpactFx(boss.pos + fwd * (radius * 0.5), radius * 0.3, Color3.fromRGB(255, 112, 50), 12, 0.42, 0.35)
-end
-
-local function executeFrenzyBurst(center)
-    groundImpactFx(center, 7.5, Color3.fromRGB(255, 80, 40), 10, 0.42, 0.32)
-    tryHitPlayer(center, CONFIG.Monster.FrenzyRadius, CONFIG.Monster.FrenzyDamage * phaseDamageScale(), CONFIG.Player.ThrowPower * 0.78)
-end
-
-local function executeDoubleWaveHit(stage)
-    local radius = CONFIG.Monster.DoubleWaveRadius + (stage == 2 and 6 or 0)
-    groundImpactFx(boss.pos, radius * 0.38, stage == 2 and Color3.fromRGB(255, 70, 36) or Color3.fromRGB(255, 120, 56), 22, 0.7, 0.5)
-    tryHitPlayer(boss.pos, radius, CONFIG.Monster.DoubleWaveDamage * phaseDamageScale(), CONFIG.Player.ThrowPower * 0.78)
-end
-
-local function ruptureEnd()
-    local dir = Vector3.new(boss.target.X - boss.pos.X, 0, boss.target.Z - boss.pos.Z)
-    if dir.Magnitude < 0.1 then dir = bossFacing() else dir = dir.Unit end
-    -- Intersect the ray with the arena boundary without bending it sideways.
-    local offset = boss.pos - ARENA_CENTER
-    local along = offset:Dot(dir)
-    local limit = CONFIG.Arena.BossClampRadius + 14
-    local edge = math.sqrt(math.max(0, along*along + limit*limit - offset.X^2 - offset.Z^2)) - along
-    return boss.pos + dir * math.clamp(edge,0,CONFIG.Monster.RuptureLength), dir
-end
-
-local function startRupture()
-    local finish,dir = ruptureEnd()
-    local length = (finish-boss.pos).Magnitude
-    local travel = math.max(0.45,CONFIG.Monster.RuptureTravel * length / CONFIG.Monster.RuptureLength)
-    boss.wave = {origin=boss.pos, finish=finish, dir=dir, front=boss.pos, hit=false,
-        steps=math.max(2,math.ceil(length/10)), emitted=0, travel=travel}
-    boss.state = 'strike'
-    boss.stateDur = 0.18 + travel
-    boss.moving = false
-end
-
-local function advanceRupture(playerPos, done)
-    local wave = boss.wave
-    local u = done and 1 or math.clamp((boss.stateT-0.18)/wave.travel,0,1)
-    if u <= 0 then return end
-    local front = wave.origin:Lerp(wave.finish,u)
-    -- Sweep only the distance covered this frame, once per cast.
-    if not wave.hit and distToSegment2D(playerPos,wave.front,front) <= CONFIG.Monster.RuptureRadius then
-        wave.hit = true
-        applyPlayerDamage(CONFIG.Monster.RuptureDamage * phaseDamageScale(), playerPos-wave.dir*3, CONFIG.Player.ThrowPower*0.95)
-    end
-    wave.front = front
-    while wave.emitted < math.floor(u*wave.steps) do
-        wave.emitted += 1
-        local p = wave.origin:Lerp(wave.finish,wave.emitted/wave.steps)
-        local big = wave.emitted == wave.steps
-        groundImpactFx(p,big and 8 or 5.5,Color3.fromRGB(255,104,48),big and 14 or 6,big and 0.55 or 0.24,0.3)
-    end
-    if done then
-        boss.wave = nil
-        boss.ruptureAt = CONFIG.Monster.RuptureCooldown
-    end
-end
-
-local function executeDiveHit()
-    local radius = CONFIG.Monster.DiveRadius
-    groundImpactFx(boss.endPos, radius * 0.62, Color3.fromRGB(255, 86, 40), 28, 0.82, 0.62)
-    tryHitPlayer(boss.endPos, radius, CONFIG.Monster.DiveDamage * phaseDamageScale(), CONFIG.Player.ThrowPower * 1.15)
-end
-
-local function executeScreamHit()
-    local radius = CONFIG.Monster.ScreamRadius
-    groundImpactFx(boss.pos, 26, Color3.fromRGB(255, 70, 46), 26, 0.85, 0.7)
-    tryHitPlayer(boss.pos, radius, CONFIG.Monster.ScreamDamage * phaseDamageScale(), CONFIG.Player.ThrowPower * 0.65)
-end
-
-local function killBoss(now)
-    boss.wave = nil
-    boss.hp = 0
-    boss.phase = phaseForHP(boss.hp)
-    boss.state = "dead"
-    boss.stateT = 0
-    boss.stateDur = CONFIG.Monster.DeathTime
-    boss.attack = nil
-    boss.moving = false
-    boss.hitFlash = 1
-    boss.spawnFx = false
-    STATE.bossDead = true
-    STATE.combat = false
-    STATE.kills = STATE.kills + 1
-    -- Publish the kill to the shared quest bridge (read by the BysterFX Quests tab).
-    pcall(function()
-        local env = (typeof(getgenv) == "function" and getgenv()) or _G
-        local q = env.BysterQuests
-        if type(q) ~= "table" then q = {}; env.BysterQuests = q end
-        q.bossKills = (tonumber(q.bossKills) or 0) + 1
-        q.bossLastKill = os.time()
-    end)
-    STATE.invulnUntil = now + CONFIG.Monster.DeathTime + 1.2
-    hideTelegraph()
-    clearMinions(true)
-    clearFireballs()
-    shakeFrom(boss.pos, 0.7, 0.7)
-    ui.updateBoss(0, boss.maxHp, PHASE_LABEL[boss.phase], boss.phase > 1)
-    ui.setMinionChip(nil)
-    ui.setRespawnChip(nil)
-    ui.setRageChip(nil)
-    ui.setCallout("")
-    ui.flash(Color3.fromRGB(60, 40, 80), 0.45)
-    ui.showBanner(
-        "DEVOURER SLAIN",
-        "Kills: " .. tostring(STATE.kills) .. "  •  Respawn in " .. tostring(CONFIG.Monster.RespawnTime) .. " s.",
-        Color3.fromRGB(255, 152, 62),
-        4.2
-    )
-    ui.setArenaButton("combat", "kills: " .. tostring(STATE.kills))
-end
-
--- The only source of boss damage: held LMB/RMB hits (20 per hit)
-local function damageBoss(amount, hitPos)
-    if STATE.bossDead or not STATE.combat then return end
-    local st = boss.state
-    if st == "dead" or st == "gone" or st == "dormant" or st == "spawn" then return end
-    amount = math.max(1, math.floor(amount + 0.5))
-    amount = math.min(amount, boss.hp)
-    boss.hp -= amount
-    boss.hitFlash = 1
-    boss.hitSide = rng:NextNumber() < 0.5 and -1 or 1
-    if hitPos then hitSpark(hitPos) end
-    ui.updateBoss(boss.hp, boss.maxHp, PHASE_LABEL[boss.phase], boss.phase > 1)
-    ui.damageNumber(amount, 'boss')
-
-    checkMinionTriggers()
-
-    local newPhase = phaseForHP(boss.hp)
-    if boss.hp > 0 and newPhase > boss.phase then
-        if boss.wave then
-            boss.wave = nil
-            boss.ruptureAt = CONFIG.Monster.RuptureCooldown
-        end
-        boss.phase = newPhase
-        boss.state = "stagger"
-        boss.stateT = 0
-        boss.stateDur = 1.15
-        boss.attack = nil
-        boss.moving = false
-        boss.hitFlash = 1
-        hideTelegraph()
-        ui.updateBoss(boss.hp, boss.maxHp, PHASE_LABEL[newPhase], true)
-        ui.setRageChip(PHASE_RAGE[newPhase])
-        ui.flash(Color3.fromRGB(190, 24, 16), 0.5)
-        impactBurst(boss.pos, 19, Color3.fromRGB(255, 92, 42), 38)
-    end
-
-    if boss.hp <= 0 then
-        killBoss(os.clock())
-    end
-end
-local CD_FIELDS = {
-    "slamAt", "lungeAt", "shockAt", "fireAt", "volleyAt", "chargeAt",
-    "stompAt", "sweepAt", "frenzyAt", "doubleAt", "rockAt", "ruptureAt",
-    "meteorAt", "rainAt", "diveAt", "screamAt",
-}
-
-local function tickCooldowns(dt)
-    for i = 1, #CD_FIELDS do
-        local k = CD_FIELDS[i]
-        boss[k] = math.max(0, (boss[k] or 0) - dt)
-    end
-end
-
-local function facePoint(point)
-    local dx = point.X - boss.pos.X
-    local dz = point.Z - boss.pos.Z
-    if math.abs(dx) + math.abs(dz) > 0.05 then
-        boss.yaw = math.atan2(-dx, -dz)
-    end
-end
-
-local function airUnlocked()
-    return boss.hp <= CONFIG.Monster.AirUnlockHP
-end
-
-local function startWindup(kind, playerPos)
-    local ps = phaseSpeed()
-    boss.attack = kind
-    boss.state = "windup"
-    boss.stateT = 0
-    boss.moving = false
-    local target = clampToArena(Vector3.new(playerPos.X, ARENA_TOP, playerPos.Z), 72)
-
-    if kind == "slam" then
-        boss.stateDur = CONFIG.Monster.SlamWindup / ps
-        boss.target = target
-        boss.slamAt = 4.4 / ps
-        facePoint(boss.target)
-        ui.setCallout("SLAM", Color3.fromRGB(255, 78, 48))
-    elseif kind == "lunge" then
-        boss.stateDur = CONFIG.Monster.LungeWindup / ps
-        boss.target = target
-        boss.startPos = boss.pos
-        boss.endPos = target
-        boss.lungeAt = 7.0 / ps
-        facePoint(boss.target)
-        ui.setCallout("JUMP", Color3.fromRGB(255, 152, 62))
-    elseif kind == "fireball" then
-        boss.stateDur = CONFIG.Monster.FireballWindup / ps
-        boss.target = target
-        facePoint(boss.target)
-        ui.setCallout("FIREBALL", Color3.fromRGB(255, 128, 48))
-    elseif kind == "volley" then
-        boss.stateDur = CONFIG.Monster.VolleyWindup / ps
-        boss.target = target
-        facePoint(boss.target)
-        ui.setCallout("VOLLEY", Color3.fromRGB(255, 108, 44))
-    elseif kind == "charge" then
-        boss.stateDur = CONFIG.Monster.ChargeWindup / ps
-        boss.target = target
-        boss.chargeHit = false
-        facePoint(boss.target)
-        ui.setCallout("CHARGE", Color3.fromRGB(255, 92, 48))
-    elseif kind == "stomp" then
-        boss.stateDur = CONFIG.Monster.StompWindup / ps
-        boss.target = boss.pos
-        ui.setCallout("STOMP", Color3.fromRGB(255, 86, 44))
-    elseif kind == "sweep" then
-        boss.stateDur = CONFIG.Monster.SweepWindup / ps
-        boss.target = target
-        facePoint(boss.target)
-        ui.setCallout("SWIPE", Color3.fromRGB(255, 104, 46))
-    elseif kind == "frenzy" then
-        boss.stateDur = CONFIG.Monster.FrenzyWindup / ps
-        boss.target = target
-        ui.setCallout("RAGE", Color3.fromRGB(255, 66, 40))
-    elseif kind == "doubleWave" then
-        boss.stateDur = CONFIG.Monster.DoubleWaveWindup / ps
-        boss.target = boss.pos
-        ui.setCallout("DOUBLE WAVE", Color3.fromRGB(255, 68, 40))
-    elseif kind == "rock" then
-        boss.stateDur = CONFIG.Monster.RockWindup / ps
-        boss.target = target
-        facePoint(boss.target)
-        ui.setCallout("ROCK", Color3.fromRGB(214, 150, 96))
-    elseif kind == "rupture" then
-        boss.stateDur = CONFIG.Monster.RuptureWindup / ps
-        boss.target = target
-        facePoint(boss.target)
-        ui.setCallout("RUPTURE", Color3.fromRGB(255, 112, 48))
-    elseif kind == "meteor" then
-        boss.stateDur = CONFIG.Monster.MeteorWindup / ps
-        boss.target = target
-        ui.setCallout("METEOR", Color3.fromRGB(255, 130, 52))
-    elseif kind == "rain" then
-        boss.stateDur = CONFIG.Monster.RainWindup / ps
-        boss.target = target
-        ui.setCallout("FIRE RAIN", Color3.fromRGB(255, 148, 64))
-    elseif kind == "dive" then
-        boss.stateDur = CONFIG.Monster.DiveWindup / ps
-        boss.target = target
-        facePoint(boss.target)
-        ui.setCallout("DIVE", Color3.fromRGB(255, 120, 52))
-    elseif kind == "scream" then
-        boss.stateDur = CONFIG.Monster.ScreamWindup / ps
-        boss.target = boss.pos
-        ui.setCallout("SCREAM", Color3.fromRGB(255, 56, 44))
-    else
-        boss.stateDur = CONFIG.Monster.ShockWindup / ps
-        boss.target = boss.pos
-        boss.shockAt = 9.5 / ps
-        ui.setCallout("WAVE", Color3.fromRGB(255, 78, 48))
-    end
-end
-
-local function chooseAttack(dist)
-    local avail = {}
-    local function addAvail(k, ok)
-        if ok then avail[#avail + 1] = k end
-    end
-    local airOK = airUnlocked()
-    if dist > 64 then
-        addAvail("fireball", boss.fireAt <= 0)
-        addAvail("volley", boss.volleyAt <= 0)
-        addAvail("charge", boss.chargeAt <= 0 and dist <= CONFIG.Monster.ChargeRange)
-        addAvail("shock", boss.shockAt <= 0)
-        addAvail("rock", boss.rockAt <= 0)
-        addAvail("rupture", boss.ruptureAt <= 0 and dist <= CONFIG.Monster.RuptureLength)
-        addAvail("scream", boss.screamAt <= 0)
-        addAvail("meteor", airOK and boss.meteorAt <= 0)
-        addAvail("rain", airOK and boss.rainAt <= 0)
-    elseif dist > 24 then
-        addAvail("lunge", boss.lungeAt <= 0)
-        addAvail("charge", boss.chargeAt <= 0)
-        addAvail("volley", boss.volleyAt <= 0)
-        addAvail("shock", boss.shockAt <= 0)
-        addAvail("fireball", boss.fireAt <= 0)
-        addAvail("rock", boss.rockAt <= 0)
-        addAvail("rupture", boss.ruptureAt <= 0 and dist <= CONFIG.Monster.RuptureLength)
-        addAvail("doubleWave", boss.doubleAt <= 0)
-        addAvail("scream", boss.screamAt <= 0)
-        addAvail("meteor", airOK and boss.meteorAt <= 0)
-        addAvail("rain", airOK and boss.rainAt <= 0)
-        addAvail("dive", airOK and boss.diveAt <= 0)
-    else
-        addAvail("slam", boss.slamAt <= 0)
-        addAvail("shock", boss.shockAt <= 0)
-        addAvail("charge", boss.chargeAt <= 0)
-        addAvail("lunge", boss.lungeAt <= 0)
-        addAvail("stomp", boss.stompAt <= 0)
-        addAvail("sweep", boss.sweepAt <= 0)
-        addAvail("frenzy", boss.frenzyAt <= 0)
-        addAvail("doubleWave", boss.doubleAt <= 0)
-        addAvail("rupture", boss.ruptureAt <= 0)
-        addAvail("rock", boss.rockAt <= 0)
-        addAvail("scream", boss.screamAt <= 0)
-        addAvail("dive", airOK and boss.diveAt <= 0)
-        addAvail("rain", airOK and boss.rainAt <= 0)
-    end
-    if #avail == 0 then return nil end
-    return avail[rng:NextInteger(1, #avail)]
-end
-
-local function updateBossState(now, dt, playerPos, active)
-    if boss.wave and not active then return end
-    boss.hitFlash = math.max(0, boss.hitFlash - dt * 5.0)
-    boss.stateT = boss.stateT + dt
-    local st = boss.state
-
-    if st == "dormant" then
-        boss.moving = false
-        boss.airLift = 0
-        return
-    end
-
-    if st == "dead" then
-        boss.moving = false
-        boss.airLift = 0
-        tickCooldowns(dt)
-        if boss.stateT >= boss.stateDur then
-            boss.state = "gone"
-            boss.stateT = 0
-            boss.respawnAt = now + CONFIG.Monster.RespawnTime
-            boss.lastCountdown = -1
-            if monsterModel.Parent then
-                monsterModel.Parent = nil
-            end
-            hideDeathBeam()
-            ui.setRespawnChip("ASH " .. tostring(math.ceil(CONFIG.Monster.RespawnTime)))
-        end
-        return
-    end
-
-    if st == "gone" then
-        boss.moving = false
-        local remain = math.max(0, boss.respawnAt - now)
-        local whole = math.ceil(remain)
-        if whole ~= boss.lastCountdown then
-            boss.lastCountdown = whole
-            ui.setRespawnChip(whole > 0 and ("ASH " .. tostring(whole)) or nil)
-        end
-        if active and now >= boss.respawnAt then
-            beginBossSpawn(now)
-        end
-        return
-    end
-
-    tickCooldowns(dt)
-
-    if not active then
-        boss.moving = false
-        return
-    end
-
-    local ps = phaseSpeed()
-    local t = boss.stateDur > 0 and math.clamp(boss.stateT / boss.stateDur, 0, 1) or 1
-
-    if st == "spawn" then
-        boss.moving = false
-        if not boss.spawnFx and t >= 0.58 then
-            boss.spawnFx = true
-            impactBurst(boss.pos, 13, Color3.fromRGB(255, 96, 42), 28)
-        end
-        if t >= 1 then
-            boss.state = "chase"
-            boss.stateT = 0
-            boss.stateDur = 0
-            boss.cooldown = 0.7
-            boss.moving = false
-            ui.setCallout("")
-        end
-        return
-    end
-
-    if st == "chase" then
-        boss.moving = false
-        boss.airLift = 0
-        local dist = flatDist(boss.pos, playerPos)
-        local targetYaw = math.atan2(-(playerPos.X - boss.pos.X), -(playerPos.Z - boss.pos.Z))
-        boss.yaw = lerpAngle(boss.yaw, targetYaw, 1 - math.exp(-5.5 * dt))
-
-        if dist > 13.5 then
-            local dir = Vector3.new(playerPos.X - boss.pos.X, 0, playerPos.Z - boss.pos.Z)
-            if dir.Magnitude > 0.01 then
-                dir = dir.Unit
-                local stepDist = math.min(CONFIG.Monster.MoveSpeed * ps * dt, dist - 13.0)
-                if stepDist > 0 then
-                    local np = boss.pos + dir * stepDist
-                    boss.pos = clampToArena(Vector3.new(np.X, ARENA_TOP, np.Z), CONFIG.Arena.BossClampRadius)
-                    boss.walkPhase = boss.walkPhase + dt * (CONFIG.Monster.MoveSpeed * ps * 0.55)
-                    boss.moving = true
-                end
-            end
-        end
-
-        if boss.cooldown > 0 then
-            boss.cooldown = boss.cooldown - dt
-        end
-        if boss.cooldown <= 0 then
-            dist = flatDist(boss.pos, playerPos)
-            local kind = chooseAttack(dist)
-            if kind then
-                startWindup(kind, playerPos)
-            else
-                boss.cooldown = 0.15
-            end
-        end
-        return
-    end
-
-    if st == "windup" then
-        boss.moving = false
-        local atk = boss.attack
-        -- Some attacks home in on the player right up to the shot
-        if atk == "sweep" or atk == "rock" or (atk == "rupture" and t < 0.8) or atk == "dive" or atk == "meteor" or atk == "rain" then
-            boss.target = clampToArena(Vector3.new(playerPos.X, ARENA_TOP, playerPos.Z), 72)
-        end
-        if atk == "slam" or atk == "lunge" or atk == "fireball" or atk == "volley" or atk == "charge" or atk == "sweep" or atk == "rock" or atk == "rupture" or atk == "dive" then
-            boss.yaw = lerpAngle(boss.yaw, math.atan2(-(boss.target.X - boss.pos.X), -(boss.target.Z - boss.pos.Z)), 1 - math.exp(-7 * dt))
-        end
-        if t >= 1 then
-            boss.stateT = 0
-            if atk == "slam" then
-                executeSlamHit()
-                boss.state = "strike"
-                boss.stateDur = 0.24
-                boss.moving = false
-            elseif atk == "lunge" then
-                boss.state = "strike"
-                boss.stateDur = 0.30
-                boss.moving = false
-            elseif atk == "fireball" then
-                local fwd = Vector3.new(-math.sin(boss.yaw), 0, -math.cos(boss.yaw))
-                local mouth = boss.pos + fwd * 5.5 + Vector3.new(0, 17.5, 0)
-                launchFireball(mouth, boss.target + Vector3.new(0, 1.6, 0))
-                boss.fireAt = CONFIG.Monster.FireballCooldown / ps
-                boss.state = "strike"
-                boss.stateDur = 0.26
-                boss.moving = false
-            elseif atk == "volley" then
-                local fwd = Vector3.new(-math.sin(boss.yaw), 0, -math.cos(boss.yaw))
-                local mouth = boss.pos + fwd * 5.5 + Vector3.new(0, 17.5, 0)
-                launchFireballVolley(mouth, boss.target + Vector3.new(0, 1.6, 0))
-                boss.volleyAt = CONFIG.Monster.VolleyCooldown / ps
-                boss.state = "strike"
-                boss.stateDur = 0.30
-                boss.moving = false
-            elseif atk == "charge" then
-                boss.startPos = boss.pos
-                local dir = Vector3.new(boss.target.X - boss.pos.X, 0, boss.target.Z - boss.pos.Z)
-                if dir.Magnitude > 0.01 then dir = dir.Unit else dir = Vector3.new(-math.sin(boss.yaw), 0, -math.cos(boss.yaw)) end
-                local endP = clampToArena(boss.pos + dir * CONFIG.Monster.ChargeRange, CONFIG.Arena.BossClampRadius)
-                boss.endPos = Vector3.new(endP.X, ARENA_TOP, endP.Z)
-                local chargeDist = flatDist(boss.pos, boss.endPos)
-                boss.chargeHit = false
-                boss.chargeAt = CONFIG.Monster.ChargeCooldown / ps
-                boss.state = "strike"
-                boss.stateDur = math.max(0.16, chargeDist / (CONFIG.Monster.ChargeSpeed * ps))
-                boss.moving = false
-            elseif atk == "stomp" then
-                executeStompHit()
-                boss.stompAt = CONFIG.Monster.StompCooldown / ps
-                boss.state = "strike"
-                boss.stateDur = 0.22
-            elseif atk == "sweep" then
-                executeSweepHit()
-                boss.sweepAt = CONFIG.Monster.SweepCooldown / ps
-                boss.state = "strike"
-                boss.stateDur = 0.26
-            elseif atk == "frenzy" then
-                boss.frenzyLeft = 4
-                boss.frenzyT = 0
-                boss.frenzyAt = CONFIG.Monster.FrenzyCooldown / ps
-                boss.state = "strike"
-                boss.stateDur = 0.9
-            elseif atk == "doubleWave" then
-                executeDoubleWaveHit(1)
-                boss.wave2T = CONFIG.Monster.DoubleWaveGap / ps
-                boss.wave2Done = false
-                boss.doubleAt = CONFIG.Monster.DoubleWaveCooldown / ps
-                boss.state = "strike"
-                boss.stateDur = CONFIG.Monster.DoubleWaveGap / ps + 0.5
-            elseif atk == "rock" then
-                local fwd = Vector3.new(-math.sin(boss.yaw), 0, -math.cos(boss.yaw))
-                local hand = boss.pos + fwd * 7.5 + Vector3.new(0, 17, 0)
-                launchFireball(hand, boss.target + Vector3.new(0, 1.6, 0), {
-                    radius = CONFIG.Monster.RockRadius,
-                    damage = CONFIG.Monster.RockDamage,
-                    speed = CONFIG.Monster.RockSpeed,
-                    kind = "rock",
-                })
-                boss.rockAt = CONFIG.Monster.RockCooldown / ps
-                boss.state = "strike"
-                boss.stateDur = 0.26
-            elseif atk == "rupture" then
-                startRupture()
-            elseif atk == "meteor" then
-                local tgt = Vector3.new(boss.target.X, ARENA_TOP, boss.target.Z)
-                local from = tgt + Vector3.new(rng:NextNumber(-8, 8), 150, rng:NextNumber(-8, 8))
-                launchFireball(from, tgt + Vector3.new(0, 1.6, 0), {
-                    radius = CONFIG.Monster.MeteorRadius,
-                    kind = 'meteor',
-                    damage = CONFIG.Monster.MeteorDamage,
-                    speed = CONFIG.Monster.MeteorSpeed,
-                })
-                boss.meteorAt = CONFIG.Monster.MeteorCooldown / ps
-                boss.state = "strike"
-                boss.stateDur = 0.45
-            elseif atk == "rain" then
-                local tgt = Vector3.new(boss.target.X, ARENA_TOP, boss.target.Z)
-                local count = CONFIG.Monster.RainCount
-                local rainCast = {hit=false}
-                for i = 1, count do
-                    local ang = rng:NextNumber(0, math.pi * 2)
-                    local rr = rng:NextNumber(4, 26)
-                    local spot = clampToArena(tgt + Vector3.new(math.cos(ang) * rr, 0, math.sin(ang) * rr), 74)
-                    local from = Vector3.new(spot.X, ARENA_TOP + 95 + i * 11, spot.Z) + Vector3.new(rng:NextNumber(-6, 6), 0, rng:NextNumber(-6, 6))
-                    launchFireball(from, Vector3.new(spot.X, ARENA_TOP + 1.6, spot.Z), {
-                        radius = CONFIG.Monster.RainRadius,
-                        kind = 'rain', cast = rainCast,
-                        damage = CONFIG.Monster.RainDamage,
-                        speed = CONFIG.Monster.RainSpeed,
-                    })
-                end
-                boss.rainAt = CONFIG.Monster.RainCooldown / ps
-                boss.state = "strike"
-                boss.stateDur = 0.42
-            elseif atk == "dive" then
-                boss.startPos = boss.pos
-                local endP = clampToArena(Vector3.new(boss.target.X, ARENA_TOP, boss.target.Z), 70)
-                boss.endPos = Vector3.new(endP.X, ARENA_TOP, endP.Z)
-                boss.airLift = 0
-                boss.diveAt = CONFIG.Monster.DiveCooldown / ps
-                boss.state = "strike"
-                boss.stateDur = 0.84 / ps
-                boss.moving = false
-            elseif atk == "scream" then
-                executeScreamHit()
-                boss.screamAt = CONFIG.Monster.ScreamCooldown / ps
-                boss.state = "strike"
-                boss.stateDur = 0.6
-            else
-                executeShockHit()
-                boss.state = "strike"
-                boss.stateDur = 0.42
-                boss.moving = false
-            end
-        end
-        return
-    end
-
-    if st == "strike" then
-        local atk = boss.attack
-        if atk == 'rupture' then
-            advanceRupture(playerPos,t >= 1)
-        end
-        if atk == "lunge" then
-            local u = t * t * (3 - 2 * t)
-            local p = boss.startPos:Lerp(boss.endPos, u)
-            boss.pos = Vector3.new(p.X, ARENA_TOP, p.Z)
-            if t >= 1 then
-                boss.pos = Vector3.new(boss.endPos.X, ARENA_TOP, boss.endPos.Z)
-                executeLungeHit()
-                boss.state = "recover"
-                boss.stateT = 0
-                boss.stateDur = CONFIG.Monster.RecoverTime / (ps * 0.95)
-                boss.moving = false
-                ui.setCallout("VULNERABLE", Color3.fromRGB(255, 214, 92))
-            end
-        elseif atk == "charge" then
-            local p = boss.startPos:Lerp(boss.endPos, t)
-            boss.pos = Vector3.new(p.X, ARENA_TOP, p.Z)
-            shakeFrom(boss.pos, 0.2, 0.14, 62)
-            if not boss.chargeHit and active then
-                local root = getRoot()
-                if root and flatDist(root.Position, boss.pos) <= CONFIG.Monster.ChargeRadius then
-                    boss.chargeHit = true
-                    groundImpactFx(boss.pos, CONFIG.Monster.ChargeRadius * 0.55, Color3.fromRGB(255, 104, 48), 14, 0.55, 0.4)
-                    applyPlayerDamage(CONFIG.Monster.ChargeDamage * phaseDamageScale(), boss.pos, CONFIG.Player.ThrowPower * 1.15)
-                end
-            end
-            if t >= 1 then
-                boss.pos = Vector3.new(boss.endPos.X, ARENA_TOP, boss.endPos.Z)
-                if not boss.chargeHit then
-                    executeChargeHit()
-                else
-                    impactBurst(boss.endPos, CONFIG.Monster.ChargeRadius * 0.45, Color3.fromRGB(255, 96, 44), 20)
-                end
-                boss.state = "recover"
-                boss.stateT = 0
-                boss.stateDur = (CONFIG.Monster.RecoverTime * 1.15) / ps
-                boss.moving = false
-                ui.setCallout("VULNERABLE", Color3.fromRGB(255, 214, 92))
-            end
-        elseif atk == "frenzy" then
-            boss.moving = false
-            boss.frenzyT = boss.frenzyT - dt
-            if boss.frenzyLeft > 0 and boss.frenzyT <= 0 then
-                boss.frenzyLeft = boss.frenzyLeft - 1
-                boss.frenzyT = 0.21
-                local root = getRoot()
-                local center
-                if root then
-                    center = Vector3.new(root.Position.X, ARENA_TOP, root.Position.Z)
-                    if boss.frenzyLeft < 3 then
-                        center = center + Vector3.new(rng:NextNumber(-4.5, 4.5), 0, rng:NextNumber(-4.5, 4.5))
-                    end
-                    center = clampToArena(center, 84)
-                else
-                    center = boss.target
-                end
-                executeFrenzyBurst(center)
-            end
-            if t >= 1 then
-                boss.state = "recover"
-                boss.stateT = 0
-                boss.stateDur = CONFIG.Monster.RecoverTime / ps
-                boss.moving = false
-                ui.setCallout("VULNERABLE", Color3.fromRGB(255, 214, 92))
-            end
-        elseif atk == "doubleWave" then
-            boss.moving = false
-            if not boss.wave2Done then
-                boss.wave2T = boss.wave2T - dt
-                if boss.wave2T <= 0 then
-                    boss.wave2Done = true
-                    executeDoubleWaveHit(2)
-                end
-            end
-            if t >= 1 then
-                boss.state = "recover"
-                boss.stateT = 0
-                boss.stateDur = CONFIG.Monster.RecoverTime / ps
-                boss.moving = false
-                ui.setCallout("VULNERABLE", Color3.fromRGB(255, 214, 92))
-            end
-        elseif atk == "dive" then
-            boss.moving = false
-            if t < 0.42 then
-                local u = t / 0.42
-                boss.pos = boss.startPos
-                boss.airLift = math.sin(u * math.pi * 0.5) * 42
-            else
-                local u = (t - 0.42) / 0.58
-                local p = boss.startPos:Lerp(boss.endPos, u * u)
-                boss.pos = Vector3.new(p.X, ARENA_TOP, p.Z)
-                boss.airLift = 42 * (1 - u * u)
-                if t >= 1 then
-                    boss.airLift = 0
-                    boss.pos = Vector3.new(boss.endPos.X, ARENA_TOP, boss.endPos.Z)
-                    executeDiveHit()
-                    boss.state = "recover"
-                    boss.stateT = 0
-                    boss.stateDur = (CONFIG.Monster.RecoverTime * 1.15) / ps
-                    boss.moving = false
-                    ui.setCallout("VULNERABLE", Color3.fromRGB(255, 214, 92))
-                end
-            end
-        elseif t >= 1 then
-            boss.airLift = 0
-            boss.state = "recover"
-            boss.stateT = 0
-            boss.stateDur = CONFIG.Monster.RecoverTime / ps
-            boss.moving = false
-            ui.setCallout("VULNERABLE", Color3.fromRGB(255, 214, 92))
-        end
-        return
-    end
-
-    if st == "recover" then
-        boss.moving = false
-        boss.airLift = 0
-        if t >= 1 then
-            boss.state = "chase"
-            boss.stateT = 0
-            boss.stateDur = 0
-            boss.attack = nil
-            boss.cooldown = 0.26 / ps
-            ui.setCallout("")
-        end
-        return
-    end
-
-    if st == "stagger" then
-        boss.moving = false
-        boss.airLift = 0
-        if t >= 1 then
-            boss.state = "chase"
-            boss.stateT = 0
-            boss.stateDur = 0
-            boss.attack = nil
-            boss.cooldown = 0.4
-        end
-    end
-end
-
-local function updateTelegraph(now)
-    if ruptureLane.Transparency < 1 and (boss.state ~= 'windup' or boss.attack ~= 'rupture') then
-        ruptureLane.Transparency = 1
-    end
-    local st = boss.state
-    local t = boss.stateDur > 0 and math.clamp(boss.stateT / boss.stateDur, 0, 1) or 1
-    if not STATE.inArena or STATE.dead or boss.state == "dead" or boss.state == "gone" or boss.state == "dormant" then
-        hideTelegraph()
-        return
-    end
-
-    local pulse = 0.5 + 0.5 * math.sin((t + t * t) * math.pi * 3)
-    local transparency = 0.72 - 0.42 * t - 0.1 * pulse
-
-    if st == "windup" then
-        local kind = boss.attack
-        local radius = CONFIG.Monster.SlamRadius
-        local center = boss.target
-        local col = Color3.fromRGB(255, 54, 32)
-        if kind == "lunge" then
-            radius = CONFIG.Monster.LungeRadius
-            center = boss.target
-            col = Color3.fromRGB(255, 122, 42)
-        elseif kind == "shock" then
-            radius = CONFIG.Monster.ShockRadius
-            center = boss.pos
-            col = Color3.fromRGB(255, 44, 38)
-        elseif kind == "fireball" then
-            radius = CONFIG.Monster.FireballRadius + 1.2
-            center = boss.target
-            col = Color3.fromRGB(255, 150, 48)
-        elseif kind == "volley" then
-            radius = CONFIG.Monster.VolleyRadius
-            center = boss.target
-            col = Color3.fromRGB(255, 116, 42)
-        elseif kind == "charge" then
-            radius = CONFIG.Monster.ChargeRadius
-            center = boss.target
-            col = Color3.fromRGB(255, 84, 36)
-        elseif kind == "stomp" then
-            radius = CONFIG.Monster.StompRadius
-            center = boss.pos
-            col = Color3.fromRGB(255, 86, 44)
-        elseif kind == "sweep" then
-            radius = CONFIG.Monster.SweepRadius
-            center = boss.pos
-            col = Color3.fromRGB(255, 104, 46)
-        elseif kind == "frenzy" then
-            radius = CONFIG.Monster.FrenzyRadius + 6
-            center = boss.pos
-            col = Color3.fromRGB(255, 66, 40)
-        elseif kind == "doubleWave" then
-            radius = CONFIG.Monster.DoubleWaveRadius
-            center = boss.pos
-            col = Color3.fromRGB(255, 68, 40)
-        elseif kind == "rock" then
-            radius = CONFIG.Monster.RockRadius
-            center = boss.target
-            col = Color3.fromRGB(214, 150, 96)
-        elseif kind == "rupture" then
-            radius = CONFIG.Monster.RuptureRadius
-            local finish,dir = ruptureEnd()
-            center = finish
-            local mid = (boss.pos + finish)*0.5 + Vector3.new(0,0.17,0)
-            ruptureLane.Size = Vector3.new(radius*2,0.06,math.max(0.1,(finish-boss.pos).Magnitude))
-            ruptureLane.CFrame = CFrame.lookAt(mid,mid+dir)
-            ruptureLane.Transparency = t < 0.8 and 0.86 or 0.68
-            col = Color3.fromRGB(255, 112, 48)
-        elseif kind == "meteor" then
-            radius = CONFIG.Monster.MeteorRadius
-            center = boss.target
-            col = Color3.fromRGB(255, 130, 52)
-        elseif kind == "rain" then
-            radius = 30
-            center = boss.target
-            col = Color3.fromRGB(255, 148, 64)
-        elseif kind == "dive" then
-            radius = CONFIG.Monster.DiveRadius
-            center = boss.target
-            col = Color3.fromRGB(255, 120, 52)
-        elseif kind == "scream" then
-            radius = CONFIG.Monster.ScreamRadius
-            center = boss.pos
-            col = Color3.fromRGB(255, 56, 44)
-        end
-        showTelegraph(center, radius, transparency, col, t)
-    elseif st == 'strike' and boss.wave then
-        showTelegraph(boss.wave.front,CONFIG.Monster.RuptureRadius,0.55,Color3.fromRGB(255,115,38),1)
-    elseif st == "strike" and boss.attack == "shock" then
-        local radius = CONFIG.Monster.ShockRadius
-        local growS = 0.25 + 0.95 * t
-        showTelegraph(boss.pos, radius * growS, 0.12 + 0.7 * t, Color3.fromRGB(255, 128, 52))
-    elseif st == "strike" and boss.attack == "slam" then
-        local radius = CONFIG.Monster.SlamRadius
-        showTelegraph(boss.target, radius * 1.02, 0.1 + 0.8 * t, Color3.fromRGB(255, 160, 76))
-    elseif st == "strike" and boss.attack == "lunge" then
-        showTelegraph(boss.endPos, CONFIG.Monster.LungeRadius * 0.9, 0.35 + 0.5 * t, Color3.fromRGB(255, 140, 62))
-    elseif st == "strike" and boss.attack == "doubleWave" then
-        local radius = CONFIG.Monster.DoubleWaveRadius + (boss.wave2Done and 6 or 0)
-        local growS = 0.25 + 0.95 * t
-        showTelegraph(boss.pos, radius * growS, 0.12 + 0.7 * t, Color3.fromRGB(255, 110, 52))
-    elseif st == "strike" and boss.attack == "dive" then
-        showTelegraph(boss.endPos, CONFIG.Monster.DiveRadius * (0.55 + 0.45 * t), 0.28 + 0.55 * t, Color3.fromRGB(255, 120, 52))
-    elseif st == "strike" and boss.attack == "scream" then
-        local radius = CONFIG.Monster.ScreamRadius
-        local growS = 0.2 + 1.0 * t
-        showTelegraph(boss.pos, radius * growS, 0.1 + 0.72 * t, Color3.fromRGB(255, 86, 56))
-    else
-        hideTelegraph()
-    end
-end
-
-ACTIONS.attack = function() end
---==============================================================
--- Simple player attack: hold LMB or RMB to damage the boss/minions.
--- No weapon, ammo counters, hooks, or GUI scanning.
--- If neither mouse button is held, no damage is dealt.
--- Damage goes to the nearest target crossed by the crosshair ray.
---==============================================================
-local playerAttackUpdate
-local uninstallPlayerAttack
-
-do
-    local ATTACK_INTERVAL = 0.09
-    local lastAttackAt = 0
-
-    local function isAttackHeld()
-        local ok1, lmb = pcall(function()
-            return UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
-        end)
-        if ok1 and lmb then return true end
-        local ok2, rmb = pcall(function()
-            return UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
-        end)
-        return ok2 and rmb == true
-    end
-
-    local function bossCylinderForHit()
-        if not monsterModel.Parent or STATE.bossDead then return nil end
-        local st = boss.state
-        if st == "dead" or st == "gone" or st == "dormant" or st == "spawn" then return nil end
-        return {
-            cx = boss.pos.X,
-            cz = boss.pos.Z,
-            y = ARENA_TOP,
-            radius = CONFIG.Monster.HitRadius + 3.0,
-            height = CONFIG.Monster.HitHeight + 3.0,
-        }
-    end
-
-    -- Entry point (0..1 along segment a->b) of a ray into a vertical cylinder.
-    local function cylinderHitT(a, b, cx, cz, yBase, radius, height)
-        local yMin, yMax = yBase - 0.5, yBase + height + 0.5
-        local lo, hi = 0, 1
-        local dy = b.Y - a.Y
-        if math.abs(dy) < 1e-5 then
-            if a.Y < yMin or a.Y > yMax then return nil end
-        else
-            local t1 = (yMin - a.Y) / dy
-            local t2 = (yMax - a.Y) / dy
-            if t1 > t2 then t1, t2 = t2, t1 end
-            lo = math.max(lo, t1)
-            hi = math.min(hi, t2)
-            if lo > hi then return nil end
-        end
-
-        local ax, az = a.X - cx, a.Z - cz
-        local bx, bz = b.X - cx, b.Z - cz
-        local dx, dz = bx - ax, bz - az
-        local A = dx * dx + dz * dz
-        if A < 1e-6 then
-            if ax * ax + az * az <= radius * radius then return lo end
-            return nil
-        end
-        local B = 2 * (ax * dx + az * dz)
-        local C = ax * ax + az * az - radius * radius
-        local disc = B * B - 4 * A * C
-        if disc < 0 then return nil end
-        local sq = math.sqrt(disc)
-        local r1 = (-B - sq) / (2 * A)
-        local r2 = (-B + sq) / (2 * A)
-        if r1 > r2 then r1, r2 = r2, r1 end
-        local entry = math.max(r1, lo)
-        local exitT = math.min(r2, hi)
-        if entry <= exitT then return entry end
-        return nil
-    end
-
-    playerAttackUpdate = function(now)
-        if not isAttackHeld() then return end
-        if tpState.busy or not STATE.inArena or STATE.dead or not STATE.combat then return end
-        if STATE.bossDead then return end
-        if now - lastAttackAt < ATTACK_INTERVAL then return end
-        lastAttackAt = now
-
-        local cam = Workspace.CurrentCamera
-        local root, hum = getRoot()
-        if not cam or not root or not hum or hum.Health <= 0 then return end
-        local origin = cam.CFrame.Position
-        local look = cam.CFrame.LookVector
-        local far = origin + look * 800
-        local dmg = CONFIG.Player.BulletDamage
-
-        local bestKind, bestTarget, bestT = nil, nil, 2
-
-        local bossTarget = bossCylinderForHit()
-        if bossTarget then
-            local t = cylinderHitT(
-                origin, far,
-                bossTarget.cx, bossTarget.cz,
-                bossTarget.y, bossTarget.radius + 0.5, bossTarget.height
-            )
-            if t and t > 0 and t < bestT then
-                bestKind = "boss"
-                bestT = t
-            end
-        end
-
-        for i = 1, #minions do
-            local m = minions[i]
-            if m.model and m.hp > 0 and m.state ~= "dying" then
-                local t = cylinderHitT(
-                    origin, far,
-                    m.pos.X, m.pos.Z,
-                    ARENA_TOP, m.hitRadius + 1, m.hitHeight + 1
-                )
-                if t and t > 0 and t < bestT then
-                    bestKind = "minion"
-                    bestTarget = m
-                    bestT = t
-                end
-            end
-        end
-
-        if bestKind == "boss" then
-            damageBoss(dmg, origin + look * (bestT * 800))
-        elseif bestKind == "minion" and bestTarget then
-            damageMinion(bestTarget, dmg, origin + look * (bestT * 800))
-        end
-    end
-
-    uninstallPlayerAttack = function()
-        lastAttackAt = 0
-    end
-end
---==============================================================
--- Monster poses and procedural animation
---==============================================================
-local buildPose
-
-do
-
-local function smoothstep(t)
-    t = math.clamp(t, 0, 1)
-    return t * t * (3 - 2 * t)
-end
-
-local function copyPose(p)
-    local out = {}
-    for k, v in pairs(p) do
-        if type(v) == "table" then
-            local t = {}
-            for kk, vv in pairs(v) do t[kk] = vv end
-            out[k] = t
-        else
-            out[k] = v
-        end
-    end
-    return out
-end
-
-local function blendPose(a, b, u)
-    u = math.clamp(u, 0, 1)
-    local out = {}
-    for k, av in pairs(a) do
-        local bv = b[k]
-        if type(av) == "table" and type(bv) == "table" then
-            local t = {}
-            for kk, x in pairs(av) do
-                local y = bv[kk]
-                if type(x) == "number" and type(y) == "number" then
-                    t[kk] = x + (y - x) * u
-                else
-                    t[kk] = (y ~= nil) and y or x
-                end
-            end
-            for kk, y in pairs(bv) do
-                if t[kk] == nil then t[kk] = y end
-            end
-            out[k] = t
-        elseif type(av) == "number" and type(bv) == "number" then
-            out[k] = av + (bv - av) * u
-        else
-            out[k] = (bv ~= nil) and bv or av
-        end
-    end
-    for k, v in pairs(b) do
-        if out[k] == nil then out[k] = v end
-    end
-    return out
-end
-
-local function basePose(now)
-    local phaseIdx = boss.phase - 1
-    local walking = (boss.state == "chase" and boss.moving and STATE.combat and not STATE.dead) and 1 or 0
-    local walk = math.sin(boss.walkPhase)
-    local walk2 = math.cos(boss.walkPhase)
-    local breath = math.sin(now * 1.7)
-
-    return {
-        pos = Vector3.new(boss.pos.X, ARENA_TOP, boss.pos.Z),
-        yaw = boss.yaw,
-        bob = math.abs(walk) * 0.2 * walking + breath * 0.035,
-        pitch = 0,
-        roll = walk * 0.045 * walking,
-        bodyPitch = -0.13 - 0.035 * phaseIdx + breath * 0.02,
-        bodyYaw = walk * 0.055 * walking + math.sin(now * 0.8) * 0.025,
-        bodyRoll = walk2 * 0.04 * walking,
-        headPitch = 0.02 + 0.025 * math.sin(now * 1.3),
-        headYaw = -walk * 0.06 * walking + math.sin(now * 0.65) * 0.05,
-        headRoll = math.sin(now * 1.05) * 0.035,
-        jaw = 0.16 + 0.06 * math.sin(now * 2.1) + 0.05 * phaseIdx,
-        armR = {
-            sx = 0.12 - walk * 0.20 * walking, sy = 0.05, sz = 0.26 + 0.03 * phaseIdx,
-            ex = 0.5 + 0.1 * math.abs(walk) * walking, ey = 0, ez = -0.10,
-        },
-        armL = {
-            sx = 0.12 + walk * 0.20 * walking, sy = -0.05, sz = -0.26 - 0.03 * phaseIdx,
-            ex = 0.5 + 0.1 * math.abs(walk) * walking, ey = 0, ez = 0.10,
-        },
-        legR = { hx = walk * 0.38 * walking, hy = 0, hz = 0.05, kx = -math.max(0, walk) * 0.42 * walking },
-        legL = { hx = -walk * 0.38 * walking, hy = 0, hz = -0.05, kx = -math.max(0, -walk) * 0.42 * walking },
-        tendrilAmp = 1 + 0.12 * phaseIdx,
-        tendrilPhase = now * 0.25 + phaseIdx * 1.3,
-        eyeScale = 0.95 + 0.1 * phaseIdx + 0.04 * math.sin(now * 3.1),
-        eyeBrightness = 2.6 + 0.8 * phaseIdx,
-        coreScale = 1 + 0.05 * math.sin(now * 2.3),
-        coreBrightness = 4 + 1.3 * phaseIdx,
-        coreColorMix = phaseIdx * 0.5,
-        highlight = 0.08 * phaseIdx,
-    }
-end
-
-local function windupTarget(base, kind)
-    local p = copyPose(base)
-    if kind == "slam" then
-        p.pitch = 0
-        p.roll = 0
-        p.bob = 0.4
-        p.bodyPitch = 0.24
-        p.bodyRoll = 0
-        p.headPitch = 0.2
-        p.headYaw = 0
-        p.jaw = 0.65
-        p.armR = { sx = -2.45, sy = 0.1, sz = 0.58, ex = 0.78, ey = 0, ez = -0.1 }
-        p.armL = { sx = -2.45, sy = -0.1, sz = -0.58, ex = 0.78, ey = 0, ez = 0.1 }
-        p.legR = { hx = -0.12, hy = 0, hz = 0.12, kx = 0.16 }
-        p.legL = { hx = -0.12, hy = 0, hz = -0.12, kx = 0.16 }
-        p.eyeScale = base.eyeScale * 1.15
-        p.coreBrightness = base.coreBrightness + 1.8
-        p.coreScale = base.coreScale * 1.12
-        p.highlight = 0.22
-    elseif kind == "lunge" then
-        p.pitch = 0
-        p.roll = 0
-        p.bob = -0.42
-        p.bodyPitch = -0.55
-        p.bodyRoll = 0
-        p.headPitch = 0.24
-        p.headYaw = 0
-        p.jaw = 0.48
-        p.armR = { sx = 0.95, sy = 0.05, sz = 0.5, ex = 1.02, ey = 0, ez = -0.08 }
-        p.armL = { sx = 0.95, sy = -0.05, sz = -0.5, ex = 1.02, ey = 0, ez = 0.08 }
-        p.legR = { hx = -0.36, hy = 0, hz = 0.12, kx = 0.72 }
-        p.legL = { hx = -0.36, hy = 0, hz = -0.12, kx = 0.72 }
-        p.eyeScale = base.eyeScale * 1.14
-        p.coreBrightness = base.coreBrightness + 2.0
-        p.coreScale = base.coreScale * 1.14
-        p.highlight = 0.25
-    elseif kind == "fireball" then
-        p.pitch = 0
-        p.roll = 0
-        p.bob = 0.34
-        p.bodyPitch = 0.3
-        p.bodyRoll = 0
-        p.headPitch = -0.48
-        p.headYaw = 0
-        p.jaw = 0.95
-        p.armR = { sx = 0.35, sy = 0.35, sz = 0.72, ex = 1.35, ey = 0, ez = -0.3 }
-        p.armL = { sx = 0.35, sy = -0.35, sz = -0.72, ex = 1.35, ey = 0, ez = 0.3 }
-        p.legR = { hx = -0.16, hy = 0, hz = 0.22, kx = 0.22 }
-        p.legL = { hx = -0.16, hy = 0, hz = -0.22, kx = 0.22 }
-        p.eyeScale = base.eyeScale * 1.2
-        p.eyeBrightness = base.eyeBrightness + 1.2
-        p.coreBrightness = base.coreBrightness + 2.6
-        p.coreScale = base.coreScale * 1.16
-        p.highlight = 0.3
-    elseif kind == "volley" then
-        p.pitch = 0
-        p.roll = 0
-        p.bob = 0.42
-        p.bodyPitch = 0.34
-        p.bodyRoll = 0
-        p.headPitch = -0.54
-        p.headYaw = 0
-        p.jaw = 1.0
-        p.armR = { sx = 0.1, sy = 0.62, sz = 0.95, ex = 1.5, ey = 0, ez = -0.52 }
-        p.armL = { sx = 0.1, sy = -0.62, sz = -0.95, ex = 1.5, ey = 0, ez = 0.52 }
-        p.legR = { hx = -0.2, hy = 0, hz = 0.28, kx = 0.3 }
-        p.legL = { hx = -0.2, hy = 0, hz = -0.28, kx = 0.3 }
-        p.eyeScale = base.eyeScale * 1.24
-        p.eyeBrightness = base.eyeBrightness + 1.6
-        p.coreBrightness = base.coreBrightness + 3.4
-        p.coreScale = base.coreScale * 1.2
-        p.highlight = 0.34
-    elseif kind == "charge" then
-        -- Shoulder-charge windup: torso turned sideways, right shoulder forward
-        p.pitch = 0
-        p.roll = 0
-        p.bob = -0.5
-        p.bodyPitch = 0.44
-        p.bodyYaw = 0.62
-        p.bodyRoll = 0.28
-        p.headPitch = -0.28
-        p.headYaw = -0.52
-        p.headRoll = -0.16
-        p.jaw = 0.4
-        p.armR = { sx = -0.5, sy = -1.15, sz = 0.5, ex = 1.55, ey = 0, ez = 0.5 }
-        p.armL = { sx = -1.1, sy = 0.35, sz = -0.5, ex = 0.35, ey = 0, ez = 0.2 }
-        p.legR = { hx = -0.3, hy = 0, hz = 0.34, kx = 0.68 }
-        p.legL = { hx = -0.38, hy = 0, hz = -0.12, kx = 0.72 }
-        p.eyeScale = base.eyeScale * 1.2
-        p.eyeBrightness = base.eyeBrightness + 1.4
-        p.coreBrightness = base.coreBrightness + 2.8
-        p.coreScale = base.coreScale * 1.16
-        p.highlight = 0.3
-    elseif kind == "stomp" then
-        p.pitch = 0
-        p.roll = 0.14
-        p.bob = 0.34
-        p.bodyPitch = -0.08
-        p.bodyRoll = 0.16
-        p.headPitch = 0.18
-        p.headYaw = 0
-        p.jaw = 0.55
-        p.armR = { sx = -0.4, sy = 0.35, sz = 0.75, ex = 0.6, ey = 0, ez = -0.1 }
-        p.armL = { sx = -0.4, sy = -0.35, sz = -0.75, ex = 0.6, ey = 0, ez = 0.1 }
-        p.legR = { hx = -1.05, hy = 0, hz = 0.12, kx = 1.45 }
-        p.legL = { hx = -0.08, hy = 0, hz = -0.1, kx = 0.12 }
-        p.eyeScale = base.eyeScale * 1.14
-        p.coreBrightness = base.coreBrightness + 1.8
-        p.coreScale = base.coreScale * 1.1
-        p.highlight = 0.22
-    elseif kind == "sweep" then
-        p.pitch = 0
-        p.roll = 0
-        p.bob = 0.1
-        p.bodyPitch = 0.12
-        p.bodyYaw = 1.05
-        p.bodyRoll = -0.18
-        p.headPitch = 0
-        p.headYaw = -0.8
-        p.jaw = 0.6
-        p.armR = { sx = -0.35, sy = 0.95, sz = 1.35, ex = 0.28, ey = 0, ez = -0.3 }
-        p.armL = { sx = 0.5, sy = -0.4, sz = -0.55, ex = 0.7, ey = 0, ez = 0.12 }
-        p.legR = { hx = -0.22, hy = 0, hz = 0.24, kx = 0.34 }
-        p.legL = { hx = -0.22, hy = 0, hz = -0.24, kx = 0.34 }
-        p.eyeScale = base.eyeScale * 1.16
-        p.coreBrightness = base.coreBrightness + 2.0
-        p.highlight = 0.26
-    elseif kind == "frenzy" then
-        p.pitch = 0
-        p.roll = 0
-        p.bob = -0.36
-        p.bodyPitch = 0.46
-        p.bodyRoll = 0
-        p.headPitch = -0.2
-        p.headYaw = 0
-        p.jaw = 0.95
-        p.armR = { sx = -0.85, sy = 0.55, sz = 0.95, ex = 1.05, ey = 0, ez = -0.35 }
-        p.armL = { sx = -0.85, sy = -0.55, sz = -0.95, ex = 1.05, ey = 0, ez = 0.35 }
-        p.legR = { hx = -0.3, hy = 0, hz = 0.22, kx = 0.62 }
-        p.legL = { hx = -0.3, hy = 0, hz = -0.22, kx = 0.62 }
-        p.eyeScale = base.eyeScale * 1.24
-        p.eyeBrightness = base.eyeBrightness + 1.4
-        p.coreBrightness = base.coreBrightness + 3.0
-        p.highlight = 0.34
-    elseif kind == "doubleWave" then
-        p.pitch = 0
-        p.roll = 0
-        p.bob = 0.44
-        p.bodyPitch = 0.1
-        p.bodyRoll = 0
-        p.headPitch = 0.12
-        p.headYaw = 0
-        p.jaw = 0.9
-        p.armR = { sx = -0.7, sy = 0.85, sz = 0.9, ex = 0.55, ey = 0, ez = -0.3 }
-        p.armL = { sx = -0.7, sy = -0.85, sz = -0.9, ex = 0.55, ey = 0, ez = 0.3 }
-        p.legR = { hx = -0.18, hy = 0, hz = 0.3, kx = 0.32 }
-        p.legL = { hx = -0.18, hy = 0, hz = -0.3, kx = 0.32 }
-        p.eyeScale = base.eyeScale * 1.22
-        p.coreBrightness = base.coreBrightness + 3.2
-        p.coreScale = base.coreScale * 1.22
-        p.highlight = 0.36
-    elseif kind == "rock" then
-        p.pitch = 0
-        p.roll = 0
-        p.bob = 0.26
-        p.bodyPitch = -0.24
-        p.bodyYaw = 0.42
-        p.bodyRoll = -0.1
-        p.headPitch = 0.1
-        p.headYaw = -0.3
-        p.jaw = 0.5
-        p.armR = { sx = -2.85, sy = 0.22, sz = 0.62, ex = 0.92, ey = 0, ez = -0.12 }
-        p.armL = { sx = 0.4, sy = -0.3, sz = -0.72, ex = 0.85, ey = 0, ez = 0.16 }
-        p.legR = { hx = -0.24, hy = 0, hz = 0.26, kx = 0.34 }
-        p.legL = { hx = 0.16, hy = 0, hz = -0.26, kx = 0.28 }
-        p.eyeScale = base.eyeScale * 1.16
-        p.coreBrightness = base.coreBrightness + 2.0
-        p.highlight = 0.26
-    elseif kind == "rupture" then
-        p.pitch = 0
-        p.roll = 0
-        p.bob = 0.3
-        p.bodyPitch = 0.28
-        p.bodyRoll = 0
-        p.headPitch = 0.34
-        p.headYaw = 0
-        p.jaw = 0.85
-        p.armR = { sx = -2.5, sy = 0.28, sz = 0.55, ex = 0.95, ey = 0, ez = -0.14 }
-        p.armL = { sx = -2.5, sy = -0.28, sz = -0.55, ex = 0.95, ey = 0, ez = 0.14 }
-        p.legR = { hx = -0.16, hy = 0, hz = 0.24, kx = 0.24 }
-        p.legL = { hx = -0.16, hy = 0, hz = -0.24, kx = 0.24 }
-        p.eyeScale = base.eyeScale * 1.2
-        p.coreBrightness = base.coreBrightness + 2.6
-        p.coreScale = base.coreScale * 1.16
-        p.highlight = 0.32
-    elseif kind == "meteor" or kind == "rain" then
-        p.pitch = 0
-        p.roll = 0
-        p.bob = 0.4
-        p.bodyPitch = -0.32
-        p.bodyYaw = 0
-        p.bodyRoll = 0
-        p.headPitch = -0.62
-        p.headYaw = 0
-        p.jaw = 1.05
-        p.armR = { sx = -2.95, sy = 0.3, sz = 0.72, ex = 0.35, ey = 0, ez = -0.18 }
-        p.armL = { sx = -2.95, sy = -0.3, sz = -0.72, ex = 0.35, ey = 0, ez = 0.18 }
-        p.legR = { hx = -0.14, hy = 0, hz = 0.26, kx = 0.2 }
-        p.legL = { hx = -0.14, hy = 0, hz = -0.26, kx = 0.2 }
-        p.eyeScale = base.eyeScale * 1.26
-        p.eyeBrightness = base.eyeBrightness + 1.6
-        p.coreBrightness = base.coreBrightness + 3.8
-        p.coreScale = base.coreScale * 1.24
-        p.highlight = 0.38
-    elseif kind == "dive" then
-        p.pitch = 0
-        p.roll = 0
-        p.bob = -0.82
-        p.bodyPitch = 0.58
-        p.bodyYaw = 0
-        p.bodyRoll = 0
-        p.headPitch = -0.35
-        p.headYaw = 0
-        p.jaw = 0.8
-        p.armR = { sx = 0.75, sy = 0.35, sz = 0.85, ex = 1.1, ey = 0, ez = -0.2 }
-        p.armL = { sx = 0.75, sy = -0.35, sz = -0.85, ex = 1.1, ey = 0, ez = 0.2 }
-        p.legR = { hx = -0.62, hy = 0, hz = 0.24, kx = 1.15 }
-        p.legL = { hx = -0.62, hy = 0, hz = -0.24, kx = 1.15 }
-        p.eyeScale = base.eyeScale * 1.24
-        p.eyeBrightness = base.eyeBrightness + 1.5
-        p.coreBrightness = base.coreBrightness + 3.4
-        p.coreScale = base.coreScale * 1.2
-        p.highlight = 0.36
-    elseif kind == "scream" then
-        p.pitch = 0
-        p.roll = 0
-        p.bob = 0.32
-        p.bodyPitch = -0.2
-        p.bodyYaw = 0
-        p.bodyRoll = 0
-        p.headPitch = -0.72
-        p.headYaw = 0
-        p.jaw = 1.15
-        p.armR = { sx = -0.55, sy = 1.05, sz = 1.1, ex = 0.3, ey = 0, ez = -0.42 }
-        p.armL = { sx = -0.55, sy = -1.05, sz = -1.1, ex = 0.3, ey = 0, ez = 0.42 }
-        p.legR = { hx = -0.12, hy = 0, hz = 0.3, kx = 0.2 }
-        p.legL = { hx = -0.12, hy = 0, hz = -0.3, kx = 0.2 }
-        p.eyeScale = base.eyeScale * 1.3
-        p.eyeBrightness = base.eyeBrightness + 2.0
-        p.coreBrightness = base.coreBrightness + 4.2
-        p.coreScale = base.coreScale * 1.26
-        p.highlight = 0.42
-    else
-        p.pitch = 0
-        p.roll = 0
-        p.bob = 0.3
-        p.bodyPitch = 0.27
-        p.bodyRoll = 0
-        p.headPitch = 0.4
-        p.headYaw = 0
-        p.jaw = 0.95
-        p.armR = { sx = -0.55, sy = 0.12, sz = 1.05, ex = 0.28, ey = 0, ez = -0.2 }
-        p.armL = { sx = -0.55, sy = -0.12, sz = -1.05, ex = 0.28, ey = 0, ez = -0.2 }
-        p.legR = { hx = 0.1, hy = 0, hz = 0.24, kx = 0.05 }
-        p.legL = { hx = 0.1, hy = 0, hz = -0.24, kx = 0.05 }
-        p.eyeScale = base.eyeScale * 1.2
-        p.coreBrightness = base.coreBrightness + 2.6
-        p.coreScale = base.coreScale * 1.18
-        p.highlight = 0.32
-    end
-    return p
-end
-
-local function strikeTarget(base, kind)
-    local p = copyPose(base)
-    if kind == "slam" then
-        p.pitch = 0
-        p.roll = 0
-        p.bob = -0.45
-        p.bodyPitch = -0.6
-        p.bodyRoll = 0
-        p.headPitch = -0.26
-        p.headYaw = 0
-        p.jaw = 0.72
-        p.armR = { sx = 1.22, sy = 0.08, sz = 0.44, ex = 0.06, ey = 0, ez = -0.05 }
-        p.armL = { sx = 1.22, sy = -0.08, sz = -0.44, ex = 0.06, ey = 0, ez = 0.05 }
-        p.legR = { hx = -0.18, hy = 0, hz = 0.12, kx = 0.34 }
-        p.legL = { hx = -0.18, hy = 0, hz = -0.12, kx = 0.34 }
-        p.eyeScale = base.eyeScale * 1.15
-        p.coreBrightness = base.coreBrightness + 1.6
-        p.coreScale = base.coreScale * 1.1
-        p.highlight = 0.24
-    elseif kind == "lunge" then
-        p.pitch = -0.06
-        p.roll = 0
-        p.bob = 0
-        p.bodyPitch = -0.32
-        p.bodyRoll = 0
-        p.headPitch = 0.15
-        p.headYaw = 0
-        p.jaw = 0.86
-        p.armR = { sx = 1.12, sy = 0.05, sz = 0.3, ex = 0.16, ey = 0, ez = -0.06 }
-        p.armL = { sx = 1.12, sy = -0.05, sz = -0.3, ex = 0.16, ey = 0, ez = 0.06 }
-        p.legR = { hx = 0.35, hy = 0, hz = 0.14, kx = 0.22 }
-        p.legL = { hx = 0.35, hy = 0, hz = -0.14, kx = 0.22 }
-        p.eyeScale = base.eyeScale * 1.16
-        p.coreBrightness = base.coreBrightness + 2.2
-        p.coreScale = base.coreScale * 1.14
-        p.highlight = 0.28
-    elseif kind == "fireball" then
-        p.pitch = 0
-        p.roll = 0
-        p.bob = -0.12
-        p.bodyPitch = 0.16
-        p.bodyRoll = 0
-        p.headPitch = 0.35
-        p.headYaw = 0
-        p.jaw = 1.0
-        p.armR = { sx = 0.9, sy = 0.2, sz = 0.42, ex = 0.55, ey = 0, ez = -0.14 }
-        p.armL = { sx = 0.9, sy = -0.2, sz = -0.42, ex = 0.55, ey = 0, ez = 0.14 }
-        p.legR = { hx = -0.1, hy = 0, hz = 0.2, kx = 0.14 }
-        p.legL = { hx = -0.1, hy = 0, hz = -0.2, kx = 0.14 }
-        p.eyeScale = base.eyeScale * 1.22
-        p.coreBrightness = base.coreBrightness + 3.2
-        p.coreScale = base.coreScale * 1.2
-        p.highlight = 0.36
-    elseif kind == "volley" then
-        p.pitch = 0
-        p.roll = 0
-        p.bob = -0.22
-        p.bodyPitch = 0.2
-        p.bodyRoll = 0
-        p.headPitch = 0.42
-        p.headYaw = 0
-        p.jaw = 1.0
-        p.armR = { sx = 1.0, sy = 0.75, sz = 0.35, ex = 0.42, ey = 0, ez = -0.36 }
-        p.armL = { sx = 1.0, sy = -0.75, sz = -0.35, ex = 0.42, ey = 0, ez = 0.36 }
-        p.legR = { hx = -0.16, hy = 0, hz = 0.26, kx = 0.2 }
-        p.legL = { hx = -0.16, hy = 0, hz = -0.26, kx = 0.2 }
-        p.eyeScale = base.eyeScale * 1.26
-        p.eyeBrightness = base.eyeBrightness + 1.4
-        p.coreBrightness = base.coreBrightness + 3.8
-        p.coreScale = base.coreScale * 1.24
-        p.highlight = 0.4
-    elseif kind == "charge" then
-        -- Shoulder charge: right shoulder pushed forward, arm pressed to the chest
-        p.pitch = 0.05
-        p.roll = 0
-        p.bob = -0.3
-        p.bodyPitch = 0.74
-        p.bodyYaw = 0.78
-        p.bodyRoll = 0.36
-        p.headPitch = -0.52
-        p.headYaw = -0.66
-        p.headRoll = -0.22
-        p.jaw = 0.62
-        p.armR = { sx = -0.72, sy = -1.3, sz = 0.74, ex = 1.62, ey = 0, ez = 0.52 }
-        p.armL = { sx = -1.42, sy = 0.42, sz = -0.56, ex = 0.26, ey = 0, ez = 0.16 }
-        p.legR = { hx = 0.68, hy = 0, hz = 0.26, kx = 0.24 }
-        p.legL = { hx = -0.62, hy = 0, hz = -0.22, kx = 0.86 }
-        p.eyeScale = base.eyeScale * 1.28
-        p.eyeBrightness = base.eyeBrightness + 2.2
-        p.coreBrightness = base.coreBrightness + 4.4
-        p.coreScale = base.coreScale * 1.26
-        p.highlight = 0.42
-    elseif kind == "stomp" then
-        p.pitch = 0
-        p.roll = -0.08
-        p.bob = -0.4
-        p.bodyPitch = 0.16
-        p.bodyRoll = -0.1
-        p.headPitch = 0.1
-        p.headYaw = 0
-        p.jaw = 0.7
-        p.armR = { sx = -0.2, sy = 0.45, sz = 0.85, ex = 0.55, ey = 0, ez = -0.1 }
-        p.armL = { sx = -0.2, sy = -0.45, sz = -0.85, ex = 0.55, ey = 0, ez = 0.1 }
-        p.legR = { hx = 0.35, hy = 0, hz = 0.14, kx = 0.1 }
-        p.legL = { hx = -0.12, hy = 0, hz = -0.14, kx = 0.3 }
-        p.eyeScale = base.eyeScale * 1.16
-        p.coreBrightness = base.coreBrightness + 1.8
-        p.highlight = 0.24
-    elseif kind == "sweep" then
-        p.pitch = 0
-        p.roll = 0
-        p.bob = -0.28
-        p.bodyPitch = 0.34
-        p.bodyYaw = -0.95
-        p.bodyRoll = 0.2
-        p.headPitch = -0.1
-        p.headYaw = 0.7
-        p.jaw = 0.8
-        p.armR = { sx = 0.95, sy = -0.95, sz = 0.35, ex = 0.22, ey = 0, ez = -0.2 }
-        p.armL = { sx = -0.4, sy = 0.5, sz = -0.8, ex = 0.45, ey = 0, ez = 0.14 }
-        p.legR = { hx = 0.18, hy = 0, hz = 0.2, kx = 0.28 }
-        p.legL = { hx = -0.3, hy = 0, hz = -0.2, kx = 0.42 }
-        p.eyeScale = base.eyeScale * 1.2
-        p.coreBrightness = base.coreBrightness + 2.4
-        p.highlight = 0.3
-    elseif kind == "frenzy" then
-        p.pitch = 0
-        p.roll = 0
-        p.bob = -0.2
-        p.bodyPitch = 0.5
-        p.bodyRoll = 0
-        p.headPitch = -0.18
-        p.headYaw = 0
-        p.jaw = 1.0
-        p.armR = { sx = 1.15, sy = 0.35, sz = 0.5, ex = 0.22, ey = 0, ez = -0.12 }
-        p.armL = { sx = 0.2, sy = -0.6, sz = -0.9, ex = 0.7, ey = 0, ez = 0.25 }
-        p.legR = { hx = 0.12, hy = 0, hz = 0.22, kx = 0.3 }
-        p.legL = { hx = -0.25, hy = 0, hz = -0.22, kx = 0.45 }
-        p.eyeScale = base.eyeScale * 1.26
-        p.eyeBrightness = base.eyeBrightness + 1.4
-        p.coreBrightness = base.coreBrightness + 3.4
-        p.highlight = 0.36
-    elseif kind == "doubleWave" then
-        p.pitch = 0
-        p.roll = 0
-        p.bob = -0.34
-        p.bodyPitch = 0.44
-        p.bodyRoll = 0
-        p.headPitch = -0.12
-        p.headYaw = 0
-        p.jaw = 1.0
-        p.armR = { sx = 0.95, sy = 0.6, sz = 0.35, ex = 0.8, ey = 0, ez = -0.18 }
-        p.armL = { sx = 0.95, sy = -0.6, sz = -0.35, ex = 0.8, ey = 0, ez = 0.18 }
-        p.legR = { hx = -0.28, hy = 0, hz = 0.26, kx = 0.46 }
-        p.legL = { hx = -0.28, hy = 0, hz = -0.26, kx = 0.46 }
-        p.eyeScale = base.eyeScale * 1.28
-        p.eyeBrightness = base.eyeBrightness + 1.8
-        p.coreBrightness = base.coreBrightness + 4.0
-        p.coreScale = base.coreScale * 1.24
-        p.highlight = 0.42
-    elseif kind == "rock" then
-        p.pitch = 0
-        p.roll = 0
-        p.bob = -0.18
-        p.bodyPitch = 0.38
-        p.bodyYaw = -0.35
-        p.bodyRoll = 0
-        p.headPitch = -0.05
-        p.headYaw = 0.25
-        p.jaw = 0.75
-        p.armR = { sx = 1.1, sy = 0.25, sz = 0.45, ex = 0.22, ey = 0, ez = -0.1 }
-        p.armL = { sx = 0.2, sy = -0.35, sz = -0.7, ex = 0.6, ey = 0, ez = 0.1 }
-        p.legR = { hx = 0.2, hy = 0, hz = 0.22, kx = 0.2 }
-        p.legL = { hx = -0.25, hy = 0, hz = -0.22, kx = 0.4 }
-        p.eyeScale = base.eyeScale * 1.18
-        p.coreBrightness = base.coreBrightness + 2.2
-        p.highlight = 0.28
-    elseif kind == "rupture" then
-        p.pitch = 0
-        p.roll = 0
-        p.bob = -0.36
-        p.bodyPitch = 0.72
-        p.bodyRoll = 0
-        p.headPitch = 0.1
-        p.headYaw = 0
-        p.jaw = 0.95
-        p.armR = { sx = 1.25, sy = 0.22, sz = 0.4, ex = 0.18, ey = 0, ez = -0.1 }
-        p.armL = { sx = 1.25, sy = -0.22, sz = -0.4, ex = 0.18, ey = 0, ez = 0.1 }
-        p.legR = { hx = -0.22, hy = 0, hz = 0.24, kx = 0.5 }
-        p.legL = { hx = -0.22, hy = 0, hz = -0.24, kx = 0.5 }
-        p.eyeScale = base.eyeScale * 1.22
-        p.coreBrightness = base.coreBrightness + 2.8
-        p.highlight = 0.34
-    elseif kind == "meteor" or kind == "rain" then
-        p.pitch = 0
-        p.roll = 0
-        p.bob = -0.1
-        p.bodyPitch = 0.3
-        p.bodyRoll = 0
-        p.headPitch = 0.25
-        p.headYaw = 0
-        p.jaw = 1.05
-        p.armR = { sx = 0.95, sy = 0.35, sz = 0.5, ex = 0.3, ey = 0, ez = -0.12 }
-        p.armL = { sx = 0.95, sy = -0.35, sz = -0.5, ex = 0.3, ey = 0, ez = 0.12 }
-        p.legR = { hx = -0.14, hy = 0, hz = 0.26, kx = 0.22 }
-        p.legL = { hx = -0.14, hy = 0, hz = -0.26, kx = 0.22 }
-        p.eyeScale = base.eyeScale * 1.24
-        p.coreBrightness = base.coreBrightness + 3.6
-        p.coreScale = base.coreScale * 1.22
-        p.highlight = 0.4
-    elseif kind == "dive" then
-        p.pitch = 0
-        p.roll = 0
-        p.bob = -0.1
-        p.bodyPitch = 0.62
-        p.bodyRoll = 0
-        p.headPitch = -0.34
-        p.headYaw = 0
-        p.jaw = 0.95
-        p.armR = { sx = 1.2, sy = 0.3, sz = 0.42, ex = 0.18, ey = 0, ez = -0.08 }
-        p.armL = { sx = 1.2, sy = -0.3, sz = -0.42, ex = 0.18, ey = 0, ez = 0.08 }
-        p.legR = { hx = 0.45, hy = 0, hz = 0.2, kx = 0.2 }
-        p.legL = { hx = 0.45, hy = 0, hz = -0.2, kx = 0.2 }
-        p.eyeScale = base.eyeScale * 1.3
-        p.eyeBrightness = base.eyeBrightness + 2.0
-        p.coreBrightness = base.coreBrightness + 4.2
-        p.coreScale = base.coreScale * 1.26
-        p.highlight = 0.42
-    elseif kind == "scream" then
-        p.pitch = 0
-        p.roll = 0
-        p.bob = 0.12
-        p.bodyPitch = -0.08
-        p.bodyRoll = 0
-        p.headPitch = -0.5
-        p.headYaw = 0
-        p.jaw = 1.2
-        p.armR = { sx = -0.35, sy = 1.15, sz = 1.15, ex = 0.15, ey = 0, ez = -0.45 }
-        p.armL = { sx = -0.35, sy = -1.15, sz = -1.15, ex = 0.15, ey = 0, ez = 0.45 }
-        p.legR = { hx = 0.06, hy = 0, hz = 0.3, kx = 0.06 }
-        p.legL = { hx = 0.06, hy = 0, hz = -0.3, kx = 0.06 }
-        p.eyeScale = base.eyeScale * 1.34
-        p.eyeBrightness = base.eyeBrightness + 2.4
-        p.coreBrightness = base.coreBrightness + 4.8
-        p.coreScale = base.coreScale * 1.3
-        p.highlight = 0.48
-    else
-        p.pitch = 0
-        p.roll = 0
-        p.bob = 0.08
-        p.bodyPitch = 0.05
-        p.bodyRoll = 0
-        p.headPitch = 0.28
-        p.headYaw = 0
-        p.jaw = 1.0
-        p.armR = { sx = -0.25, sy = 0.15, sz = 1.24, ex = 0.12, ey = 0, ez = -0.21 }
-        p.armL = { sx = -0.25, sy = -0.15, sz = -1.24, ex = 0.12, ey = 0, ez = 0.21 }
-        p.legR = { hx = 0.06, hy = 0, hz = 0.3, kx = 0.04 }
-        p.legL = { hx = 0.06, hy = 0, hz = -0.3, kx = 0.04 }
-        p.eyeScale = base.eyeScale * 1.25
-        p.coreBrightness = base.coreBrightness + 4.2
-        p.coreScale = base.coreScale * 1.22
-        p.highlight = 0.38
-    end
-    return p
-end
-
-local lastSmoothPose = nil
-
-buildPose = function(now, dt)
-    local base = basePose(now)
-    local st = boss.state
-    local t = boss.stateDur > 0 and math.clamp(boss.stateT / boss.stateDur, 0, 1) or 1
-    local pose
-
-    if st == "dormant" then
-        pose = base
-        pose.eyeScale = 0.72 + 0.04 * math.sin(now * 1.8)
-        pose.eyeBrightness = 1.3
-        pose.coreBrightness = 2.1 + 0.4 * math.sin(now * 2.0)
-        pose.tendrilAmp = 0.65
-        pose.highlight = 0
-        pose.bodyPitch = -0.08
-        pose.jaw = 0.08
-    elseif st == "spawn" then
-        pose = base
-        local e = 1 - (1 - t) ^ 3
-        local rise = math.sin(t * math.pi)
-        pose.pos = Vector3.new(boss.pos.X, ARENA_TOP - (1 - e) * 17, boss.pos.Z)
-        pose.yaw = boss.yaw
-        pose.bob = 0
-        pose.roll = math.sin(t * 26) * (1 - t) * 0.045
-        pose.bodyPitch = base.bodyPitch + 0.14 * rise
-        pose.armR = { sx = base.armR.sx - 0.55 * rise, sy = 0.05, sz = 0.26 + 0.75 * rise, ex = 0.5 + 0.25 * rise, ey = 0, ez = -0.1 }
-        pose.armL = { sx = base.armL.sx - 0.55 * rise, sy = -0.05, sz = -0.26 - 0.75 * rise, ex = 0.5 + 0.25 * rise, ey = 0, ez = 0.1 }
-        pose.jaw = 0.15 + 0.72 * rise
-        pose.headPitch = 0.25 * rise
-        pose.eyeScale = 0.45 + 0.65 * e + (boss.phase - 1) * 0.1
-        pose.eyeBrightness = 1.4 + 1.6 * e
-        pose.coreBrightness = 1.8 + 3.2 * e
-        pose.coreScale = 0.9 + 0.12 * e
-        pose.tendrilAmp = 0.35 + 0.75 * e
-        pose.highlight = 0.25 * rise
-    elseif st == "windup" and boss.attack then
-        local atk = boss.attack
-        pose = blendPose(base, windupTarget(base, atk), 1 - (1 - t) ^ 2)
-        local charge = math.clamp(t, 0, 1)
-        if atk == "charge" then
-            pose.roll = pose.roll + math.sin(t * 40) * 0.022
-            pose.bob = pose.bob + math.abs(math.sin(t * 17)) * 0.14
-            pose.coreBrightness = pose.coreBrightness + 1.4 * charge
-        elseif atk == "slam" then
-            pose.bob = pose.bob + math.sin(t * 22) * 0.05
-            pose.bodyPitch = pose.bodyPitch - 0.05 * charge
-            pose.coreBrightness = pose.coreBrightness + 1.6 * charge
-        elseif atk == "stomp" then
-            pose.legR = { hx = pose.legR.hx - 0.18 * charge, hy = 0, hz = pose.legR.hz, kx = pose.legR.kx + 0.28 * charge }
-            pose.bob = pose.bob + math.sin(t * 26) * 0.05 * charge
-            pose.coreBrightness = pose.coreBrightness + 1.2 * charge
-        elseif atk == "sweep" then
-            pose.bodyYaw = pose.bodyYaw - 0.22 * math.sin(t * 7.5) * charge
-            pose.armR.sx = pose.armR.sx - 0.12 * math.sin(t * 7.5) * charge
-            pose.coreBrightness = pose.coreBrightness + 1.4 * charge
-        elseif atk == "frenzy" then
-            pose.roll = pose.roll + math.sin(t * 54) * 0.04 * charge
-            pose.bob = pose.bob + math.abs(math.sin(t * 30)) * 0.12 * charge
-            pose.jaw = math.min(1.1, pose.jaw + math.abs(math.sin(t * 23)) * 0.14 * charge)
-            pose.coreBrightness = pose.coreBrightness + (1.6 + 1.4 * math.sin(t * 26) ^ 2) * charge
-        elseif atk == "doubleWave" then
-            pose.bob = pose.bob + math.sin(t * 19) * 0.08 * charge
-            pose.armR.sz = pose.armR.sz + math.sin(t * 12) * 0.1 * charge
-            pose.armL.sz = pose.armL.sz - math.sin(t * 12) * 0.1 * charge
-            pose.coreScale = pose.coreScale * (1 + 0.16 * charge * (0.6 + 0.4 * math.sin(t * 18)))
-            pose.coreBrightness = pose.coreBrightness + 2.6 * charge
-        elseif atk == "rock" then
-            pose.armR.sx = pose.armR.sx + math.sin(t * 24) * 0.05 * charge
-            pose.bodyPitch = pose.bodyPitch - 0.1 * charge
-            pose.bob = pose.bob + math.sin(t * 28) * 0.035 * charge
-            pose.coreBrightness = pose.coreBrightness + 1.8 * charge
-        elseif atk == "rupture" then
-            pose.bob = pose.bob + math.sin(t * 32) * 0.045 * charge
-            pose.bodyPitch = pose.bodyPitch + 0.08 * charge
-            pose.armR.sx = pose.armR.sx + math.sin(t * 36) * 0.03 * charge
-            pose.armL.sx = pose.armL.sx + math.sin(t * 36 + 1.2) * 0.03 * charge
-            pose.coreBrightness = pose.coreBrightness + (1.8 + 1.2 * math.sin(t * 24) ^ 2) * charge
-        elseif atk == "meteor" or atk == "rain" then
-            local rate = atk == "rain" and 10 or 15
-            local pulse = 0.5 + 0.5 * math.sin(t * rate)
-            pose.bob = pose.bob + math.sin(t * 17) * 0.07 * charge
-            pose.bodyPitch = pose.bodyPitch - 0.07 * charge * pulse
-            pose.headPitch = pose.headPitch + math.sin(t * 13) * 0.06 * charge
-            pose.armR.sy = pose.armR.sy + math.sin(t * 11) * 0.07 * charge
-            pose.armL.sy = pose.armL.sy - math.sin(t * 11) * 0.07 * charge
-            pose.eyeScale = pose.eyeScale * (1 + 0.14 * charge * pulse)
-            pose.eyeBrightness = pose.eyeBrightness + 1.6 * charge
-            pose.coreScale = pose.coreScale * (1 + 0.24 * charge + 0.12 * charge * pulse)
-            pose.coreBrightness = pose.coreBrightness + (2.2 + 2.6 * pulse) * charge
-            pose.highlight = math.max(pose.highlight, 0.22 * charge + 0.16 * charge * pulse)
-        elseif atk == "dive" then
-            pose.bob = pose.bob + math.sin(t * 38) * 0.06 * charge
-            pose.roll = pose.roll + math.sin(t * 44) * 0.028 * charge
-            pose.bodyPitch = pose.bodyPitch + 0.1 * charge
-            pose.coreBrightness = pose.coreBrightness + 2.0 * charge
-        elseif atk == "scream" then
-            local inhale = math.clamp(t / 0.75, 0, 1)
-            pose.headPitch = pose.headPitch + 0.22 * inhale * (1 - t)
-            pose.jaw = math.clamp(pose.jaw + 0.18 * math.sin(t * 16) * (0.4 + 0.6 * t), 0, 1.15)
-            pose.bob = pose.bob + math.sin(t * 28) * 0.05 * charge
-            pose.eyeScale = pose.eyeScale * (1 + 0.16 * charge)
-            pose.coreScale = pose.coreScale * (1 + 0.2 * charge)
-            pose.coreBrightness = pose.coreBrightness + (2.4 + 2.0 * charge) * charge
-        elseif atk == "fireball" or atk == "volley" then
-            pose.armR.sx = pose.armR.sx + math.sin(t * 20) * 0.05 * charge
-            pose.coreBrightness = pose.coreBrightness + 1.2 * charge
-        end
-    elseif st == "strike" and boss.attack then
-        local w = windupTarget(base, boss.attack)
-        local s = strikeTarget(base, boss.attack)
-        local swing = boss.attack == 'rupture' and math.min(1,boss.stateT/0.18) or t
-        pose = blendPose(w, s, 1 - (1 - swing) ^ 2)
-        if boss.attack == "lunge" then
-            pose.pitch = pose.pitch - 0.12 * math.sin(t * math.pi)
-            pose.bob = pose.bob + math.sin(t * math.pi) * 7.2
-        elseif boss.attack == "charge" then
-            pose.roll = pose.roll + math.sin(t * 42) * 0.04
-            pose.bob = pose.bob + math.abs(math.sin(t * 21)) * 0.3
-            pose.yaw = (pose.yaw or 0) + math.sin(t * 21) * 0.03
-        elseif boss.attack == "volley" then
-            pose.bob = pose.bob + math.sin(t * 18) * 0.1
-        end
-    elseif st == "recover" and boss.attack then
-        pose = blendPose(strikeTarget(base, boss.attack), base, smoothstep(t))
-    elseif st == "stagger" then
-        local u = math.sin(math.clamp(t, 0, 1) * math.pi)
-        local target = copyPose(base)
-        target.pitch = 0
-        target.roll = math.sin(t * 46) * 0.04 * (0.4 + t * 0.6)
-        target.bob = base.bob + 0.3 * u
-        target.bodyPitch = base.bodyPitch + 0.34 * u
-        target.headPitch = base.headPitch + 0.34 * u
-        target.jaw = base.jaw + (1.0 - base.jaw) * u
-        target.armR = { sx = 0.12 - 0.65 * u, sy = 0.12 * u, sz = 0.26 + 0.85 * u, ex = 0.5 - 0.28 * u, ey = 0, ez = -0.1 - 0.12 * u }
-        target.armL = { sx = 0.12 - 0.65 * u, sy = -0.12 * u, sz = -0.26 - 0.85 * u, ex = 0.5 - 0.28 * u, ey = 0, ez = 0.1 + 0.12 * u }
-        target.eyeScale = base.eyeScale * (1 + 0.18 * u)
-        target.eyeBrightness = base.eyeBrightness + 1.5 * u
-        target.coreBrightness = base.coreBrightness + 3.6 * u
-        target.coreScale = base.coreScale * (1 + 0.26 * u)
-        target.tendrilAmp = base.tendrilAmp + 0.85 * u
-        target.highlight = 0.35 * u
-        pose = target
-    elseif st == "dead" then
-        -- Death: black beam from the sky pierces the Devourer, it dissolves
-        local lift = math.sin(math.clamp(t / 0.2, 0, 1) * math.pi) * 1.2
-        local quake = (1 - t) * 0.055
-        local fade = math.clamp((t - 0.22) / 0.38, 0, 1)
-        local flare = 1 + 0.9 * math.clamp(t / 0.16, 0, 1)
-        pose = copyPose(base)
-        pose.pos = Vector3.new(boss.pos.X, ARENA_TOP + lift, boss.pos.Z)
-        pose.yaw = boss.yaw
-        pose.pitch = math.sin(t * 52) * 0.028 * (1 - t)
-        pose.roll = math.sin(t * 44) * quake * 1.6
-        pose.bob = 0
-        pose.bodyPitch = base.bodyPitch + 0.12 * math.sin(t * 30) * (1 - t)
-        pose.headPitch = -0.42 * math.clamp(t / 0.24, 0, 1)
-        pose.headYaw = math.sin(t * 36) * 0.06 * (1 - t)
-        pose.jaw = 0.95
-        pose.armR = { sx = -0.25, sy = 0.15, sz = 1.24 + 0.2 * fade, ex = 0.12, ey = 0, ez = -0.21 }
-        pose.armL = { sx = -0.25, sy = -0.15, sz = -1.24 - 0.2 * fade, ex = 0.12, ey = 0, ez = 0.21 }
-        pose.legR = { hx = 0.06, hy = 0, hz = 0.3, kx = 0.04 }
-        pose.legL = { hx = 0.06, hy = 0, hz = -0.3, kx = 0.04 }
-        pose.eyeScale = base.eyeScale * (1.12 + 0.25 * (1 - fade))
-        pose.eyeBrightness = base.eyeBrightness * (1.6 + 1.2 * (1 - fade))
-        pose.coreScale = base.coreScale * (1.15 + 0.3 * (1 - fade))
-        pose.coreBrightness = base.coreBrightness * (1.5 + 1.6 * (1 - fade))
-        pose.coreColorMix = 1
-        pose.tendrilAmp = base.tendrilAmp * (1.2 + 0.9 * (1 - fade))
-        pose.highlight = math.max((1 - t) * 0.7, math.sin(t * 26) * (1 - t) * 0.3) * flare
-        pose.fade = fade
-        updateDeathBeam(boss.pos, t)
-    else
-        pose = base
-    end
-
-    if (boss.airLift or 0) > 0 then
-        pose.bob = pose.bob + boss.airLift
-    end
-    if st == "windup" and boss.attack == "dive" then
-        pose.roll = pose.roll + math.sin(t * 44) * 0.028
-    end
-
-    if boss.hitFlash > 0 and st ~= "dead" and st ~= "dormant" and st ~= "spawn" then
-        local f = boss.hitFlash
-        pose.bodyPitch = pose.bodyPitch + f * 0.085
-        pose.headPitch = pose.headPitch + f * 0.14
-        pose.roll = pose.roll + (boss.hitSide or 1) * f * 0.04
-        pose.bob = pose.bob + f * 0.12
-        pose.highlight = math.max(pose.highlight, f * 0.55)
-    end
-
-    -- Smooth pose blending between frames: smooths state transitions,
-    -- attacks and return to stance. Position, world rotation and tentacle phase are exact.
-    if dt and dt > 0 and st ~= "spawn" and st ~= "dead" and st ~= "dormant" and lastSmoothPose then
-        local alpha = 1 - math.exp(-dt * 18)
-        local out = copyPose(pose)
-        local prev = lastSmoothPose
-        for k, tv in pairs(pose) do
-            if k ~= "pos" and k ~= "yaw" and k ~= "tendrilPhase" then
-                local pv = prev[k]
-                if type(pv) == "number" and type(tv) == "number" then
-                    out[k] = pv + (tv - pv) * alpha
-                elseif type(pv) == "table" and type(tv) == "table" then
-                    local tbl = {}
-                    for kk, x in pairs(tv) do
-                        local px = pv[kk]
-                        if type(px) == "number" and type(x) == "number" then
-                            tbl[kk] = px + (x - px) * alpha
-                        else
-                            tbl[kk] = x
-                        end
-                    end
-                    for kk, px in pairs(pv) do
-                        if tbl[kk] == nil and type(px) == "number" then tbl[kk] = px end
-                    end
-                    out[k] = tbl
-                end
-            end
-        end
-        lastSmoothPose = out
-        return out
-    end
-    lastSmoothPose = pose
-    return pose
-end
-
-end
-
---==============================================================
--- Button/F6: teleport there and back
---==============================================================
-ACTIONS.toggleArena = function()
-    if tpState.busy then return end
-    if not arenaFolder.Parent or not gui.Parent then return end
-
-    if STATE.inArena then
-        if STATE.dead then return end
-        local target = savedReturnPos or Vector3.new(-98, 2.8, -598)
-        leaveArenaSilent()
-        runTeleport(target, "RETURN TO MAP", function(ok)
-            if ok then
-                ui.setArenaButton("arena", "teleport to the boss")
-                ui.hideBanner()
-            else
-                ui.setArenaButton("arena", "teleport failed — try again")
-            end
-        end)
-    else
-        local root, hum = getRoot()
-        if not root or not hum or hum.Health <= 0 then
-            ui.setArenaButton("arena", "character not ready")
-            return
-        end
-        savedReturnPos = root.Position
-        runTeleport(SPAWN_PAD, "ROUTE TO ARENA", function(ok)
-            if ok then
-                enterArena()
-            elseif not STATE.inArena then
-                ui.setArenaButton("arena", "teleport failed — try again")
-            end
-        end)
-    end
-end
-
---==============================================================
--- Character respawn
---==============================================================
-local charAddedConn = LP.CharacterAdded:Connect(function(char)
-    task.spawn(function()
-        pcall(function() char:WaitForChild("HumanoidRootPart", 8) end)
-        pcall(function() char:WaitForChild("Humanoid", 5) end)
-        if not arenaFolder.Parent or not gui.Parent then return end
-        if STATE.inArena then
-            leaveArenaSilent()
-            ui.showBanner(
-                "YOU DIED",
-                "You woke up on the map. F6 — back to the arena.",
-                Color3.fromRGB(190, 170, 166),
-                2.8
-            )
-        else
-            STATE.dead = false
-            STATE.playerHP = STATE.playerMaxHP
-            STATE.reviveToken = (STATE.reviveToken or 0) + 1
-            ui.updatePlayer(STATE.playerHP, STATE.playerMaxHP)
-        end
-    end)
-end)
-
---==============================================================
--- Input: F6 — teleport. Damage comes from holding LMB or RMB.
---==============================================================
-local inputConn = UserInputService.InputBegan:Connect(function(input, gpe)
-    if not arenaFolder.Parent or not gui.Parent then return end
-    if gpe then return end
-    if input.KeyCode == CONFIG.KeyToggle then
-        local focused = UserInputService:GetFocusedTextBox()
-        if focused then return end
-        pcall(ACTIONS.toggleArena)
-    end
-end)
-
---==============================================================
--- Main loop
---==============================================================
-local renderConn = nil
-renderConn = RunService.RenderStepped:Connect(function(dt)
-    if not arenaFolder.Parent or not gui.Parent then
-        if renderConn then renderConn:Disconnect() end
-        if charAddedConn then charAddedConn:Disconnect() end
-        if inputConn then inputConn:Disconnect() end
-        if telegraph and telegraph.Parent then telegraph:Destroy() end
-        pcall(uninstallPlayerAttack)
-        pcall(function()
-            if RunService.UnbindFromRenderStep then RunService:UnbindFromRenderStep("SCPBossArenaShake") end
-        end)
-        return
-    end
-    dt = math.min(dt, 0.08)
-    local now = os.clock()
-    local root, hum = getRoot()
-    local playerPos = root and root.Position or nil
-
-    if STATE.inArena and not tpState.busy then
-        if root and hum and not STATE.dead and hum.Health <= 0 then
-            onPlayerDeath()
-        end
-        if root and hum and not STATE.dead then
-            local p = root.Position
-            if p.Y < CONFIG.Arena.SafeFloorY or flatDist(p, ARENA_CENTER) > 132 then
-                root.CFrame = CFrame.lookAt(SPAWN_PAD, Vector3.new(ARENA_CENTER.X, SPAWN_PAD.Y, ARENA_CENTER.Z))
-                pcall(function() root.AssemblyLinearVelocity = Vector3.zero end)
-            end
-        end
-    end
-
-    local playerAlive = root ~= nil and hum ~= nil and hum.Health > 0 and not STATE.dead
-    local active = STATE.inArena and not STATE.dead and not tpState.busy and playerAlive
-
-    if STATE.inArena then
-        updateBossState(now, dt, playerPos or boss.pos, active)
-        updateMinions(now, dt, playerPos or boss.pos, active)
-        updateFireballs(now, dt, active)
-        if active and STATE.combat then
-            playerAttackUpdate(now)
-        end
-    end
-    updateDebris(dt)
-    if STATE.inArena then updateArenaFx(now) end
-
-    if STATE.inArena and monsterModel.Parent then
-        local pose = buildPose(now, dt)
-        applyMonsterPose(pose, now)
-    end
-
-    if STATE.inArena then
-        updateTelegraph(now)
-    else
-        hideTelegraph()
-    end
-
-    ui.updateBossLag(dt)
-end)
-
--- Camera shake after camera update (does not accumulate between frames)
-pcall(function()
-    RunService:BindToRenderStep("SCPBossArenaShake", Enum.RenderPriority.Camera.Value + 10, applyCameraShake)
-end)
-
-resetBossDormant()
-applyMonsterPose(buildPose(os.clock(), 0), os.clock())
-ui.setArenaButton("arena", "teleport to the boss")
-
--- Publish lifecycle handles for the BysterFX Quests tab.
-pcall(function()
-    local env = (typeof(getgenv) == "function" and getgenv()) or _G
-    local q = env.BysterQuests
-    if type(q) ~= "table" then q = {}; env.BysterQuests = q end
-    q.bossFolder = arenaFolder
-    q.bossGui = gui
-    q.bossActive = true
-    q.stopBoss = function()
-        q.bossActive = false
-        q.stopBoss = nil
-        pcall(function() arenaFolder:Destroy() end)
-        pcall(function() gui:Destroy() end)
-        if q.bossFolder == arenaFolder then q.bossFolder = nil end
-        if q.bossGui == gui then q.bossGui = nil end
-        pcall(function()
-            for _, child in ipairs(Workspace:GetChildren()) do
-                if type(child.Name) == "string" and (child.Name == "BossArenaPath" or string.sub(child.Name, 1, 14) == "BossArenaPath_") then
-                    child:Destroy()
-                end
-            end
-        end)
-    end
-end)
-
-]=]
---==============================================================
-local QUEST_COINS_SOURCE = [=[
---[[
-    SCP: Roleplay — визуальные квесты: охота за монетами
-    ------------------------------------------------------------
-    Отдельный LocalScript / executor-скрипт.
-    Монеты парят вверх-вниз, крутятся, светятся и собираются при подходе.
-    После сбора монета исчезает (эффект + звук), счётчик в HUD обновляется.
-
-    Спавн полностью случайный при каждом запуске:
-      • сид генерируется заново из времени, таймера, UserId и серверного времени;
-      • порядок обхода зон и количество монет в каждой зоне — случайные
-        (countMin..countMax в CONFIG.Zones);
-      • MAP_POOLS — проходимые области из сканов карты (SCPFS и SCPCD);
-      • openRuns — комнаты/открытые места, corridorRuns — коридоры;
-      • в зоне со сканом берётся случайная клетка + джиттер, затем findSpot
-        проверяет пол, потолок и стены;
-      • corridorChance — вероятность, что монета выбирается из коридорной
-        части (остальные — из открытой);
-      • зоны без сканов (Sector 1, Helipad, Medical Center, Administration,
-        Control Room, Outside MTF Base, Biohazard Sector) — случайная полярная
-        выборка с проверкой пола и стен;
-      • общий список занятых мест не даёт монетам из разных зон слипаться;
-      • монеты компактные — размер задаёт CONFIG.CoinScale.
-
-    Если авторасстановка не нравится — поменяй countMin / countMax / minSpacing /
-    corridorChance у зоны или задай zone.spots (мировые координаты при absolute = true).
-]]
-
-local MAP_POOLS = {
-    -- Class D: свободные клетки (шаг 4) по 8 лучам SCPCD (open 2528 / corridor 1055)
-    classd = { x0 = 196, z0 = -404, step = 4,
-        openRuns = {
-            2, 19, 7,  3, 11, 16,  4, 10, 17,  5, 10, 17,  6, 10, 17,  7, 10, 17,  8, 10, 17,  9, 10, 17,  10, 10, 17,
-            11, 9, 18,  12, 9, 18,  13, 9, 18,  14, 9, 18,  15, 8, 20,  16, 8, 20,  16, 59, 9,  17, 9, 19,  17, 59, 9,
-            18, 9, 19,  18, 59, 9,  19, 10, 17,  19, 59, 9,  19, 80, 20,  20, 11, 16,  20, 59, 9,  20, 79, 21,  21, 12, 15,
-            21, 59, 9,  21, 79, 21,  22, 12, 15,  22, 59, 9,  22, 79, 21,  23, 12, 15,  23, 34, 15,  23, 59, 10,  23, 79, 10,
-            23, 93, 7,  24, 12, 15,  24, 33, 17,  24, 59, 10,  24, 79, 7,  24, 95, 5,  25, 12, 15,  25, 33, 17,  25, 59, 11,
-            25, 79, 7,  25, 96, 4,  26, 12, 15,  26, 33, 17,  26, 59, 12,  26, 79, 6,  26, 96, 4,  27, 12, 15,  27, 33, 16,
-            27, 59, 13,  27, 79, 6,  27, 97, 3,  28, 12, 15,  28, 34, 14,  28, 59, 14,  28, 79, 6,  28, 97, 3,  29, 12, 15,
-            29, 34, 14,  29, 59, 14,  29, 79, 6,  29, 97, 3,  30, 13, 15,  30, 34, 5,  30, 41, 7,  30, 59, 14,  30, 79, 6,
-            30, 97, 3,  31, 14, 14,  31, 34, 14,  31, 59, 14,  31, 79, 6,  31, 97, 3,  32, 14, 15,  32, 34, 15,  32, 58, 16,
-            32, 78, 7,  32, 97, 3,  33, 15, 15,  33, 32, 20,  33, 54, 31,  33, 97, 3,  34, 15, 70,  34, 97, 3,  35, 15, 70,
-            35, 97, 3,  36, 15, 70,  36, 97, 3,  37, 15, 70,  37, 97, 3,  38, 15, 25,  38, 47, 14,  38, 75, 10,  38, 97, 3,
-            39, 15, 14,  39, 78, 7,  39, 97, 3,  40, 14, 14,  40, 78, 7,  40, 97, 3,  41, 14, 14,  41, 79, 6,  41, 97, 3,
-            42, 14, 13,  42, 79, 6,  42, 97, 3,  43, 13, 14,  43, 79, 6,  43, 97, 3,  44, 13, 14,  44, 79, 6,  44, 97, 3,
-            45, 13, 14,  45, 79, 6,  45, 97, 3,  46, 13, 14,  46, 79, 7,  46, 96, 4,  47, 13, 14,  47, 79, 7,  47, 96, 4,
-            48, 13, 14,  48, 79, 10,  48, 93, 7,  49, 12, 15,  49, 79, 21,  50, 12, 15,  50, 79, 21,  51, 11, 16,  51, 79, 21,
-            52, 11, 16,  52, 80, 20,  53, 10, 17,  53, 80, 20,  54, 10, 18,  55, 9, 19,  56, 9, 19,  57, 9, 19,  58, 9, 18,
-            59, 9, 18,  60, 9, 18,  61, 10, 17,  62, 10, 17,  63, 10, 17,  64, 10, 17,  65, 10, 17,  66, 10, 17,  67, 10, 17,
-            68, 10, 17,  69, 10, 17,  70, 11, 15,  71, 12, 14,  72, 12, 14,  73, 12, 14,  74, 13, 14,  75, 3, 25,  76, 3, 28,
-            77, 6, 25,  78, 8, 23,  79, 9, 22,  80, 10, 18,  81, 10, 17,  82, 10, 16,  83, 10, 16,  84, 9, 19,  85, 8, 22,
-            86, 5, 25,  87, 3, 27,  88, 3, 20,
-        },
-        corridorRuns = {
-            0, 21, 7,  1, 10, 18,  2, 8, 11,  2, 26, 3,  3, 8, 3,  3, 27, 2,  4, 8, 2,  4, 27, 2,  5, 8, 2,
-            5, 27, 2,  6, 8, 2,  6, 27, 2,  7, 8, 2,  7, 27, 2,  8, 8, 2,  8, 27, 2,  9, 8, 2,  9, 27, 2,
-            10, 8, 2,  10, 27, 2,  11, 8, 1,  11, 27, 2,  12, 8, 1,  12, 27, 2,  13, 7, 2,  13, 27, 2,  14, 7, 2,
-            14, 27, 2,  14, 58, 11,  15, 6, 2,  15, 28, 2,  15, 57, 13,  16, 6, 2,  16, 28, 2,  16, 57, 2,  16, 68, 2,
-            17, 6, 3,  17, 28, 2,  17, 57, 2,  17, 68, 2,  17, 79, 23,  18, 7, 2,  18, 28, 1,  18, 57, 2,  18, 68, 2,
-            18, 78, 24,  19, 8, 2,  19, 27, 2,  19, 57, 2,  19, 68, 2,  19, 77, 3,  19, 100, 2,  20, 9, 2,  20, 27, 2,
-            20, 57, 2,  20, 68, 2,  20, 77, 2,  20, 100, 2,  21, 9, 3,  21, 27, 2,  21, 32, 17,  21, 57, 2,  21, 68, 2,
-            21, 77, 2,  21, 100, 2,  22, 10, 2,  22, 27, 2,  22, 32, 19,  22, 57, 2,  22, 68, 2,  22, 77, 2,  22, 100, 2,
-            23, 11, 1,  23, 27, 2,  23, 31, 3,  23, 49, 2,  23, 57, 2,  23, 69, 1,  23, 77, 2,  23, 89, 4,  23, 100, 2,
-            24, 10, 2,  24, 27, 2,  24, 31, 2,  24, 50, 2,  24, 57, 2,  24, 69, 1,  24, 77, 2,  24, 86, 9,  24, 100, 2,
-            25, 10, 2,  25, 27, 2,  25, 31, 2,  25, 50, 2,  25, 57, 2,  25, 70, 3,  25, 77, 2,  25, 86, 1,  25, 95, 1,
-            25, 100, 2,  26, 10, 2,  26, 27, 1,  26, 31, 2,  26, 50, 2,  26, 57, 2,  26, 71, 3,  26, 77, 2,  26, 85, 2,
-            26, 95, 1,  26, 100, 2,  27, 10, 2,  27, 27, 1,  27, 31, 2,  27, 49, 3,  27, 57, 2,  27, 72, 2,  27, 77, 2,
-            27, 85, 2,  27, 95, 2,  27, 100, 2,  28, 10, 2,  28, 27, 2,  28, 32, 2,  28, 48, 3,  28, 57, 2,  28, 73, 2,
-            28, 77, 2,  28, 85, 2,  28, 95, 2,  28, 100, 2,  29, 10, 2,  29, 27, 2,  29, 32, 2,  29, 48, 2,  29, 58, 1,
-            29, 73, 2,  29, 77, 2,  29, 85, 2,  29, 95, 2,  29, 100, 2,  30, 11, 2,  30, 28, 2,  30, 33, 1,  30, 48, 1,
-            30, 58, 1,  30, 73, 2,  30, 77, 2,  30, 85, 2,  30, 95, 2,  30, 100, 2,  31, 12, 2,  31, 28, 1,  31, 33, 1,
-            31, 48, 2,  31, 56, 3,  31, 73, 2,  31, 77, 2,  31, 85, 2,  31, 95, 2,  31, 100, 2,  32, 13, 1,  32, 29, 5,
-            32, 49, 9,  32, 74, 4,  32, 85, 2,  32, 95, 2,  32, 100, 2,  33, 13, 2,  33, 30, 2,  33, 52, 2,  33, 85, 2,
-            33, 95, 2,  33, 100, 2,  34, 13, 2,  34, 85, 2,  34, 95, 2,  34, 100, 2,  35, 13, 2,  35, 85, 2,  35, 95, 2,
-            35, 100, 2,  36, 13, 2,  36, 85, 2,  36, 95, 2,  36, 100, 2,  37, 13, 2,  37, 85, 2,  37, 95, 2,  37, 100, 2,
-            38, 13, 2,  38, 40, 7,  38, 61, 14,  38, 85, 2,  38, 95, 2,  38, 100, 2,  39, 13, 2,  39, 29, 49,  39, 85, 2,
-            39, 95, 2,  39, 100, 2,  40, 12, 2,  40, 28, 2,  40, 33, 6,  40, 48, 11,  40, 77, 1,  40, 85, 2,  40, 95, 2,
-            40, 100, 2,  41, 12, 2,  41, 28, 1,  41, 77, 2,  41, 85, 2,  41, 95, 2,  41, 100, 2,  42, 12, 2,  42, 27, 2,
-            42, 77, 2,  42, 85, 2,  42, 95, 2,  42, 100, 2,  43, 12, 1,  43, 27, 2,  43, 77, 2,  43, 85, 2,  43, 95, 2,
-            43, 100, 2,  44, 12, 1,  44, 27, 2,  44, 77, 2,  44, 85, 2,  44, 95, 2,  44, 100, 2,  45, 11, 2,  45, 27, 2,
-            45, 77, 2,  45, 85, 2,  45, 95, 2,  45, 100, 2,  46, 11, 2,  46, 27, 2,  46, 77, 2,  46, 86, 1,  46, 95, 1,
-            46, 100, 2,  47, 12, 1,  47, 27, 2,  47, 77, 2,  47, 86, 10,  47, 100, 2,  48, 11, 2,  48, 27, 2,  48, 77, 2,
-            48, 89, 4,  48, 100, 1,  49, 10, 2,  49, 27, 1,  49, 77, 2,  49, 100, 2,  50, 10, 2,  50, 27, 2,  50, 77, 2,
-            50, 100, 2,  51, 10, 1,  51, 27, 2,  51, 77, 2,  51, 100, 2,  52, 9, 2,  52, 27, 2,  52, 77, 3,  52, 100, 2,
-            53, 8, 2,  53, 27, 2,  53, 78, 2,  53, 100, 2,  54, 7, 3,  54, 28, 3,  54, 78, 24,  55, 7, 2,  55, 28, 3,
-            55, 80, 22,  56, 7, 2,  56, 28, 3,  57, 7, 2,  57, 28, 2,  58, 7, 2,  58, 27, 2,  59, 8, 1,  59, 27, 2,
-            60, 8, 1,  60, 27, 2,  61, 8, 2,  61, 27, 2,  62, 8, 2,  62, 27, 2,  63, 8, 2,  63, 27, 2,  64, 8, 2,
-            64, 27, 2,  65, 8, 2,  65, 27, 2,  66, 8, 2,  66, 27, 2,  67, 8, 2,  67, 27, 2,  68, 8, 2,  68, 27, 2,
-            69, 8, 2,  69, 27, 2,  70, 8, 3,  70, 26, 2,  71, 9, 3,  71, 26, 2,  72, 10, 2,  72, 26, 1,  73, 2, 9,
-            74, 1, 11,  74, 27, 5,  75, 1, 2,  75, 28, 5,  76, 1, 2,  76, 31, 2,  77, 1, 5,  77, 31, 2,  78, 1, 7,
-            78, 31, 2,  79, 8, 1,  79, 31, 2,  80, 8, 2,  80, 28, 5,  81, 8, 2,  81, 27, 1,  81, 30, 3,  82, 8, 2,
-            82, 26, 2,  82, 30, 2,  83, 8, 2,  83, 26, 2,  83, 29, 3,  84, 7, 2,  84, 29, 3,  85, 1, 7,  85, 30, 2,
-            86, 1, 4,  86, 30, 2,  87, 1, 2,  87, 30, 2,  88, 1, 2,  88, 23, 9,  89, 1, 29,  90, 2, 9,  90, 13, 11,
-        },
-    },
-    -- Facility: SCPFS, основной уровень (floor ≈ -0.3) (open 2025 / corridor 817)
-    facility = { x0 = -446, z0 = -982, step = 4,
-        openRuns = {
-            0, 60, 1,  0, 62, 4,  0, 75, 11,  0, 87, 4,  0, 95, 16,  0, 121, 8,  1, 60, 6,  1, 75, 16,  1, 95, 16,
-            1, 121, 12,  2, 60, 31,  2, 95, 3,  2, 101, 13,  2, 120, 13,  3, 61, 19,  3, 84, 2,  3, 89, 2,  3, 95, 3,
-            3, 101, 23,  3, 126, 7,  4, 127, 6,  5, 128, 5,  6, 129, 4,  7, 129, 4,  8, 129, 4,  9, 130, 2,  10, 130, 1,
-            11, 131, 1,  12, 131, 1,  13, 131, 1,  14, 130, 2,  15, 129, 3,  16, 129, 2,  17, 129, 1,  18, 129, 2,  19, 129, 2,
-            20, 130, 2,  21, 130, 3,  22, 130, 2,  23, 130, 3,  24, 129, 4,  25, 129, 4,  26, 129, 4,  30, 129, 4,  31, 129, 4,
-            32, 129, 4,  33, 129, 4,  34, 131, 2,  35, 132, 1,  36, 131, 2,  37, 129, 4,  38, 129, 4,  39, 129, 4,  40, 129, 4,
-            41, 130, 3,  42, 130, 3,  43, 130, 3,  44, 130, 3,  45, 129, 4,  46, 129, 4,  47, 130, 1,  48, 129, 1,  48, 132, 1,
-            49, 129, 1,  49, 132, 1,  50, 129, 1,  50, 132, 1,  51, 129, 1,  51, 132, 1,  52, 129, 1,  52, 132, 1,  53, 129, 1,
-            53, 132, 1,  54, 129, 1,  55, 129, 1,  56, 129, 2,  57, 129, 2,  58, 129, 4,  59, 131, 2,  60, 131, 2,  61, 131, 2,
-            62, 129, 4,  63, 129, 4,  64, 129, 4,  65, 129, 4,  66, 129, 4,  67, 129, 4,  68, 129, 4,  69, 129, 4,  70, 129, 4,
-            71, 129, 4,  72, 92, 3,  72, 130, 2,  73, 91, 4,  73, 129, 4,  74, 91, 4,  74, 129, 4,  75, 90, 6,  75, 128, 5,
-            76, 87, 14,  76, 103, 11,  76, 125, 8,  77, 87, 28,  77, 124, 9,  78, 86, 14,  78, 108, 25,  79, 86, 14,  79, 111, 13,
-            79, 127, 5,  80, 90, 6,  81, 91, 4,  82, 91, 4,  83, 91, 4,  84, 91, 4,  85, 91, 4,  86, 92, 2,  87, 92, 2,
-            88, 91, 3,  89, 89, 9,  90, 89, 9,  94, 90, 6,  95, 90, 6,  96, 87, 1,  96, 89, 8,  97, 89, 9,  98, 88, 12,
-            99, 87, 6,  99, 94, 5,  100, 87, 4,  100, 95, 1,  100, 97, 1,  101, 87, 3,  101, 95, 2,  101, 98, 1,  102, 86, 2,
-            102, 98, 2,  103, 86, 1,  103, 97, 2,  103, 100, 1,  104, 90, 5,  104, 97, 1,  105, 91, 7,  106, 88, 1,  106, 90, 8,
-            107, 90, 8,  107, 99, 1,  108, 90, 8,  109, 90, 8,  109, 99, 1,  110, 90, 8,  110, 99, 1,  111, 89, 9,  111, 99, 1,
-            112, 90, 8,  113, 90, 2,  113, 94, 3,  117, 74, 2,  117, 91, 3,  118, 73, 3,  118, 92, 2,  119, 71, 6,  119, 93, 1,
-            120, 71, 6,  120, 84, 2,  120, 93, 1,  121, 70, 7,  121, 82, 4,  121, 93, 1,  122, 70, 7,  122, 81, 5,  122, 93, 1,
-            123, 69, 8,  123, 81, 5,  123, 93, 1,  124, 74, 3,  124, 81, 5,  124, 93, 1,  125, 75, 2,  125, 81, 5,  125, 93, 1,
-            126, 75, 2,  126, 82, 4,  126, 93, 1,  127, 75, 2,  127, 82, 4,  127, 93, 1,  128, 93, 1,  129, 91, 4,  130, 90, 6,
-            131, 63, 6,  131, 75, 11,  131, 89, 10,  132, 63, 6,  132, 70, 29,  133, 63, 5,  133, 71, 16,  133, 89, 4,  133, 94, 4,
-            134, 63, 4,  135, 50, 1,  135, 58, 2,  135, 63, 3,  136, 46, 9,  136, 58, 2,  136, 63, 3,  137, 46, 9,  137, 58, 2,
-            137, 63, 3,  138, 46, 9,  138, 56, 1,  138, 58, 2,  138, 63, 3,  139, 48, 1,  139, 53, 2,  139, 56, 1,  139, 58, 2,
-            139, 63, 3,  140, 46, 1,  140, 61, 5,  141, 62, 4,  142, 63, 2,  143, 63, 2,  144, 61, 4,  145, 56, 1,  145, 58, 2,
-            145, 63, 3,  146, 47, 2,  146, 50, 1,  146, 52, 3,  146, 56, 1,  146, 58, 2,  146, 63, 3,  147, 46, 9,  147, 56, 1,
-            147, 58, 2,  147, 63, 3,  148, 46, 9,  148, 58, 2,  148, 64, 2,  149, 46, 9,  149, 58, 2,  149, 64, 2,  150, 63, 3,
-            151, 63, 3,  152, 63, 3,  153, 63, 3,  157, 63, 3,  158, 63, 3,  159, 63, 3,  160, 63, 3,  161, 63, 3,  162, 63, 3,
-            163, 63, 3,  164, 64, 2,  165, 64, 2,  166, 63, 3,  167, 63, 3,  168, 15, 1,  168, 63, 3,  169, 13, 6,  169, 20, 1,
-            169, 63, 3,  170, 2, 4,  170, 7, 3,  170, 14, 10,  170, 25, 1,  170, 65, 1,  171, 1, 2,  171, 9, 1,  171, 13, 13,
-            172, 9, 1,  172, 13, 1,  172, 16, 10,  172, 63, 2,  173, 9, 1,  173, 16, 10,  173, 63, 2,  174, 8, 2,  174, 16, 10,
-            174, 63, 2,  175, 9, 1,  175, 15, 11,  175, 63, 3,  176, 8, 2,  176, 14, 12,  176, 54, 4,  176, 63, 3,  177, 8, 3,
-            177, 12, 14,  177, 32, 4,  177, 47, 1,  177, 63, 3,  178, 8, 18,  178, 29, 7,  178, 46, 2,  178, 54, 6,  178, 63, 4,
-            179, 8, 19,  179, 28, 20,  179, 54, 6,  179, 63, 9,  180, 8, 40,  180, 51, 9,  180, 63, 8,  181, 8, 40,  181, 51, 9,
-            181, 63, 8,  182, 8, 18,  182, 29, 16,  182, 47, 1,  182, 51, 4,  182, 58, 2,  182, 63, 5,  183, 8, 3,  183, 12, 14,
-            183, 32, 5,  183, 63, 3,  184, 8, 2,  184, 14, 12,  184, 47, 1,  184, 63, 3,  185, 8, 2,  185, 15, 11,  185, 63, 3,
-            186, 8, 2,  186, 16, 10,  186, 63, 2,  187, 9, 1,  187, 16, 10,  187, 63, 2,  188, 8, 2,  188, 16, 10,  188, 63, 2,
-            189, 5, 1,  189, 9, 1,  189, 13, 13,  189, 63, 2,  190, 3, 3,  190, 7, 3,  190, 13, 13,  190, 63, 3,  191, 13, 11,
-            191, 63, 3,  192, 21, 3,  192, 63, 3,  193, 63, 3,  194, 64, 2,  195, 64, 2,  196, 64, 2,  197, 64, 2,  198, 63, 3,
-            199, 63, 3,  200, 63, 3,  201, 63, 3,  202, 63, 3,  203, 63, 3,  207, 63, 3,  208, 63, 3,  209, 63, 3,  210, 63, 3,
-            211, 64, 2,  212, 53, 1,  212, 56, 3,  212, 64, 2,  213, 53, 7,  213, 64, 2,  214, 53, 7,  214, 63, 3,  215, 53, 7,
-            215, 63, 3,  216, 53, 7,  216, 63, 3,  217, 53, 7,  217, 63, 3,  218, 53, 7,  218, 63, 2,  219, 52, 6,  219, 63, 2,
-            220, 52, 6,  220, 63, 2,  221, 56, 2,  221, 63, 3,  222, 56, 2,  222, 63, 3,  223, 56, 2,  223, 63, 2,  224, 56, 2,
-            224, 63, 3,  225, 56, 2,  225, 63, 3,  226, 56, 2,  226, 63, 3,  227, 56, 3,  227, 63, 4,  228, 56, 2,  228, 63, 5,
-            228, 81, 5,  229, 63, 17,  229, 81, 5,  229, 94, 1,  230, 63, 23,  230, 93, 1,  231, 93, 1,  233, 93, 1,  234, 67, 14,
-            234, 93, 2,  235, 65, 15,  236, 65, 15,  237, 64, 16,  238, 64, 15,  239, 65, 4,  239, 76, 3,  240, 65, 2,  240, 77, 2,
-        },
-        corridorRuns = {
-            0, 61, 1,  0, 74, 1,  0, 86, 1,  0, 91, 1,  0, 94, 1,  0, 129, 1,  1, 66, 1,  1, 74, 1,  1, 91, 1,
-            1, 94, 1,  1, 111, 1,  1, 133, 1,  2, 91, 1,  2, 94, 1,  2, 98, 3,  2, 114, 6,  2, 133, 2,  3, 60, 1,
-            3, 80, 1,  3, 83, 1,  3, 86, 1,  3, 88, 1,  3, 91, 1,  3, 94, 1,  3, 98, 1,  3, 133, 2,  4, 62, 11,
-            4, 75, 5,  4, 85, 1,  4, 90, 2,  4, 94, 4,  4, 101, 10,  4, 112, 11,  4, 126, 1,  4, 133, 1,  5, 133, 2,
-            6, 128, 1,  6, 133, 1,  7, 128, 1,  8, 128, 1,  9, 129, 1,  9, 132, 1,  10, 131, 1,  11, 130, 1,  12, 130, 1,
-            12, 132, 1,  13, 130, 1,  13, 132, 1,  14, 132, 1,  15, 128, 1,  15, 132, 1,  16, 128, 1,  16, 131, 1,  17, 128, 1,
-            17, 130, 1,  18, 128, 1,  19, 128, 1,  19, 131, 1,  20, 128, 2,  20, 132, 1,  22, 132, 1,  23, 129, 1,  24, 128, 1,
-            25, 128, 1,  26, 128, 1,  29, 129, 4,  30, 128, 1,  31, 128, 1,  32, 128, 1,  33, 128, 1,  34, 129, 2,  35, 131, 1,
-            36, 130, 1,  37, 128, 1,  38, 128, 1,  38, 133, 1,  39, 128, 1,  39, 133, 2,  40, 128, 1,  40, 133, 2,  41, 128, 2,
-            41, 133, 1,  42, 129, 1,  42, 133, 2,  43, 129, 1,  43, 133, 1,  44, 129, 1,  45, 128, 1,  46, 128, 1,  47, 129, 1,
-            48, 128, 1,  48, 130, 1,  49, 128, 1,  49, 130, 1,  50, 128, 1,  50, 130, 1,  51, 128, 1,  51, 130, 1,  52, 128, 1,
-            52, 130, 1,  53, 128, 1,  53, 130, 1,  54, 128, 1,  54, 130, 1,  54, 132, 1,  55, 128, 1,  55, 130, 1,  56, 128, 1,
-            57, 128, 1,  57, 131, 2,  58, 128, 1,  59, 129, 2,  60, 130, 1,  61, 128, 3,  62, 128, 1,  63, 128, 1,  64, 128, 1,
-            65, 128, 1,  66, 128, 1,  67, 128, 1,  68, 128, 1,  69, 128, 1,  69, 133, 1,  70, 128, 1,  71, 94, 1,  71, 128, 1,
-            72, 129, 1,  72, 132, 1,  73, 90, 1,  73, 128, 1,  74, 90, 1,  74, 95, 1,  74, 128, 1,  75, 89, 1,  75, 96, 1,
-            75, 127, 1,  76, 101, 2,  76, 114, 1,  77, 115, 9,  78, 100, 1,  78, 103, 2,  78, 107, 1,  79, 100, 1,  79, 109, 2,
-            79, 126, 1,  80, 88, 2,  80, 96, 1,  80, 111, 1,  80, 114, 10,  80, 126, 5,  81, 90, 1,  81, 95, 1,  82, 90, 1,
-            82, 95, 1,  83, 90, 1,  84, 90, 1,  85, 90, 1,  86, 91, 1,  88, 88, 3,  88, 94, 5,  89, 98, 1,  90, 98, 1,
-            91, 88, 11,  95, 89, 1,  95, 96, 1,  96, 88, 1,  96, 97, 1,  97, 88, 1,  97, 98, 1,  98, 85, 1,  98, 87, 1,
-            99, 85, 1,  99, 93, 1,  100, 86, 1,  101, 90, 1,  102, 90, 1,  103, 94, 1,  103, 99, 1,  104, 88, 2,  104, 95, 2,
-            104, 98, 1,  105, 89, 2,  106, 89, 1,  106, 99, 1,  108, 89, 1,  109, 86, 1,  109, 89, 1,  110, 87, 1,  110, 89, 1,
-            111, 88, 1,  112, 89, 1,  113, 93, 1,  113, 97, 2,  113, 100, 1,  116, 76, 1,  116, 91, 4,  117, 76, 1,  117, 94, 1,
-            118, 76, 1,  118, 91, 1,  118, 94, 1,  119, 92, 1,  119, 94, 1,  120, 77, 1,  120, 81, 3,  120, 86, 1,  120, 94, 1,
-            121, 77, 1,  121, 81, 1,  121, 86, 1,  121, 94, 1,  122, 77, 1,  122, 86, 1,  122, 92, 1,  122, 94, 1,  123, 77, 1,
-            123, 86, 1,  123, 92, 1,  123, 94, 1,  124, 69, 2,  124, 73, 1,  124, 77, 1,  124, 86, 1,  124, 92, 1,  124, 94, 1,
-            125, 74, 1,  125, 77, 1,  125, 86, 1,  125, 92, 1,  125, 94, 1,  126, 74, 1,  126, 77, 1,  126, 81, 1,  126, 86, 1,
-            126, 92, 1,  126, 94, 1,  127, 74, 1,  127, 77, 1,  127, 81, 1,  127, 86, 1,  127, 92, 1,  127, 94, 1,  128, 74, 4,
-            128, 81, 6,  128, 91, 2,  128, 94, 1,  129, 90, 1,  129, 95, 1,  130, 62, 6,  130, 69, 1,  130, 74, 5,  130, 80, 6,
-            130, 89, 1,  130, 96, 1,  130, 98, 1,  131, 62, 1,  131, 69, 1,  131, 74, 1,  131, 86, 1,  131, 88, 1,  132, 62, 1,
-            132, 69, 1,  133, 62, 1,  133, 68, 1,  133, 70, 1,  134, 62, 1,  134, 67, 1,  134, 70, 17,  134, 89, 2,  134, 93, 4,
-            135, 45, 5,  135, 51, 5,  135, 57, 1,  135, 62, 1,  135, 66, 1,  136, 45, 1,  136, 55, 1,  136, 57, 1,  136, 62, 1,
-            136, 66, 1,  137, 45, 1,  137, 55, 3,  137, 62, 1,  137, 66, 1,  138, 45, 1,  138, 55, 1,  138, 57, 1,  138, 62, 1,
-            139, 46, 2,  139, 49, 4,  139, 55, 1,  139, 57, 1,  139, 62, 1,  139, 66, 1,  140, 57, 4,  140, 66, 1,  141, 57, 1,
-            141, 60, 2,  141, 66, 1,  142, 62, 1,  142, 65, 1,  143, 62, 1,  144, 57, 1,  144, 60, 1,  144, 65, 1,  145, 50, 1,
-            145, 55, 1,  145, 57, 1,  145, 62, 1,  146, 45, 2,  146, 49, 1,  146, 51, 1,  146, 55, 1,  146, 57, 1,  146, 62, 1,
-            146, 66, 1,  147, 45, 1,  147, 55, 1,  147, 57, 1,  147, 62, 1,  147, 66, 1,  148, 45, 1,  148, 55, 3,  148, 66, 1,
-            149, 45, 1,  149, 55, 1,  149, 57, 1,  149, 66, 1,  150, 45, 11,  150, 57, 3,  150, 66, 1,  151, 62, 1,  151, 66, 1,
-            152, 62, 1,  152, 66, 1,  153, 62, 1,  153, 66, 1,  154, 62, 5,  157, 62, 1,  157, 66, 1,  158, 62, 1,  158, 66, 1,
-            159, 62, 1,  159, 66, 1,  160, 62, 1,  160, 66, 1,  161, 62, 1,  161, 66, 1,  162, 62, 1,  162, 66, 1,  163, 62, 1,
-            163, 66, 1,  166, 62, 1,  166, 66, 1,  167, 62, 1,  167, 66, 1,  168, 13, 2,  168, 16, 1,  168, 62, 1,  168, 66, 1,
-            169, 22, 2,  169, 25, 1,  169, 62, 1,  169, 66, 1,  170, 24, 1,  170, 62, 1,  170, 66, 1,  171, 0, 1,  171, 7, 2,
-            171, 62, 1,  172, 14, 1,  172, 62, 1,  173, 7, 2,  173, 62, 1,  174, 15, 1,  174, 62, 1,  174, 65, 1,  175, 8, 1,
-            175, 14, 1,  175, 29, 1,  175, 62, 1,  175, 66, 1,  176, 10, 1,  176, 13, 1,  176, 29, 1,  176, 32, 5,  176, 47, 1,
-            176, 53, 1,  176, 62, 1,  176, 66, 1,  177, 11, 1,  177, 29, 1,  177, 36, 1,  177, 54, 6,  177, 62, 1,  177, 66, 1,
-            178, 26, 1,  178, 36, 10,  178, 50, 2,  178, 62, 1,  178, 67, 1,  179, 27, 1,  179, 49, 5,  179, 62, 1,  180, 50, 1,
-            180, 62, 1,  181, 49, 2,  181, 62, 1,  182, 26, 1,  182, 50, 1,  182, 55, 3,  182, 62, 1,  182, 68, 1,  183, 11, 1,
-            183, 29, 1,  183, 39, 3,  183, 43, 2,  183, 47, 1,  183, 50, 10,  183, 62, 1,  183, 66, 1,  184, 10, 1,  184, 13, 1,
-            184, 29, 1,  184, 32, 5,  184, 39, 6,  184, 62, 1,  184, 66, 1,  185, 14, 1,  185, 62, 1,  185, 66, 1,  186, 15, 1,
-            186, 62, 1,  186, 65, 2,  187, 8, 1,  187, 62, 1,  188, 13, 1,  188, 62, 1,  189, 8, 1,  189, 62, 1,  189, 65, 1,
-            191, 24, 2,  191, 62, 1,  192, 13, 3,  192, 17, 4,  192, 62, 1,  193, 21, 1,  193, 62, 1,  194, 63, 1,  195, 63, 1,
-            195, 66, 1,  196, 66, 1,  197, 66, 1,  198, 62, 1,  198, 66, 1,  199, 62, 1,  199, 66, 1,  200, 62, 1,  200, 66, 1,
-            201, 62, 1,  201, 66, 1,  202, 62, 1,  202, 66, 1,  203, 62, 1,  203, 66, 1,  204, 62, 5,  207, 62, 1,  207, 66, 1,
-            208, 62, 1,  208, 66, 1,  209, 62, 1,  209, 66, 1,  210, 62, 1,  210, 66, 1,  211, 53, 1,  211, 57, 1,  211, 62, 2,
-            211, 66, 1,  212, 54, 2,  212, 59, 1,  213, 66, 1,  214, 62, 1,  214, 66, 1,  215, 62, 1,  215, 66, 1,  216, 62, 1,
-            216, 66, 1,  217, 62, 1,  217, 66, 1,  218, 62, 1,  218, 65, 2,  219, 58, 1,  219, 62, 1,  220, 62, 1,  221, 52, 1,
-            221, 62, 1,  222, 62, 1,  223, 62, 1,  223, 65, 1,  224, 62, 1,  224, 66, 1,  225, 66, 1,  226, 58, 1,  226, 66, 1,
-            227, 62, 1,  227, 67, 2,  227, 81, 5,  228, 62, 1,  228, 68, 1,  228, 71, 1,  229, 62, 1,  229, 80, 1,  230, 62, 1,
-            231, 64, 22,  235, 64, 1,  235, 80, 1,  235, 94, 1,  236, 64, 1,  236, 80, 1,  237, 80, 2,  238, 79, 2,  239, 69, 4,
-            239, 74, 2,  239, 79, 1,  240, 67, 1,  240, 76, 1,  240, 80, 1,  241, 66, 1,  241, 78, 1,
-        },
-    },
-    -- Bunker: SCPFS, нижний уровень, отдельная область Bunker (open 93 / corridor 56)
-    bunker = { x0 = -494, z0 = -290, step = 4,
-        openRuns = {
-            0, 2, 11,  1, 2, 11,  2, 2, 2,  2, 7, 3,  2, 13, 1,  2, 15, 1,  3, 2, 1,  3, 8, 1,  3, 14, 2,
-            4, 8, 1,  5, 8, 1,  6, 8, 1,  7, 8, 1,  7, 14, 3,  8, 2, 1,  8, 8, 1,  8, 16, 3,  9, 3, 1,
-            9, 7, 3,  9, 13, 1,  9, 16, 3,  10, 8, 1,  10, 15, 4,  11, 8, 1,  11, 14, 5,  12, 8, 1,  12, 14, 5,
-            13, 4, 10,  13, 16, 3,  14, 3, 10,
-        },
-        corridorRuns = {
-            0, 1, 1,  0, 13, 1,  1, 1, 1,  1, 13, 1,  2, 1, 1,  2, 4, 3,  2, 10, 3,  3, 1, 1,  3, 7, 1,
-            4, 1, 2,  4, 7, 1,  5, 1, 1,  5, 4, 4,  5, 9, 3,  6, 1, 1,  6, 7, 1,  6, 9, 1,  7, 2, 1,
-            7, 7, 1,  8, 1, 1,  8, 7, 1,  9, 1, 1,  9, 4, 3,  9, 10, 3,  10, 0, 1,  10, 7, 1,  11, 2, 1,
-            11, 7, 1,  12, 1, 7,  12, 9, 5,  13, 3, 1,  14, 13, 1,
-        },
-    },
-    -- Transformers: SCPFS, нижний уровень (floor ≈ -12.2) (open 413 / corridor 61)
-    transformers = { x0 = -494, z0 = -290, step = 4,
-        openRuns = {
-            39, 51, 9,  40, 52, 8,  40, 62, 7,  41, 53, 8,  41, 70, 1,  42, 53, 18,  43, 53, 19,  44, 53, 19,  45, 53, 19,
-            46, 53, 19,  47, 46, 25,  48, 45, 2,  48, 49, 23,  49, 53, 19,  50, 53, 19,  51, 53, 10,  51, 67, 5,  52, 53, 9,
-            52, 67, 4,  53, 53, 10,  53, 67, 5,  54, 53, 19,  55, 52, 12,  55, 68, 4,  56, 48, 16,  56, 69, 3,  57, 51, 13,
-            57, 70, 1,  58, 53, 11,  58, 70, 2,  59, 53, 11,  59, 70, 1,  60, 53, 11,  60, 65, 1,  61, 53, 11,  62, 53, 11,
-            63, 53, 11,  64, 54, 10,  65, 56, 7,
-        },
-        corridorRuns = {
-            38, 50, 10,  39, 50, 1,  39, 60, 1,  39, 71, 1,  40, 50, 2,  40, 60, 1,  40, 70, 1,  41, 52, 1,  41, 61, 9,
-            42, 71, 1,  45, 52, 1,  46, 46, 1,  46, 52, 1,  47, 71, 1,  49, 51, 2,  50, 52, 1,  51, 63, 1,  51, 66, 1,
-            52, 62, 1,  52, 66, 1,  52, 71, 1,  53, 63, 1,  53, 66, 1,  54, 52, 1,  55, 51, 1,  55, 64, 1,  56, 64, 1,
-            56, 68, 1,  57, 49, 2,  57, 64, 1,  57, 68, 2,  57, 71, 1,  58, 52, 1,  58, 64, 1,  59, 52, 1,  59, 64, 3,
-            59, 69, 1,  62, 52, 1,
-        },
-    },
-}
-
-local CONFIG = {
-    PerZone       = 8,      -- монет в зоне без countMin/countMax/count
-    SpawnRadius   = 15,     -- радиус разброса без скана (студии)
-    CollectRadius = 5.2,    -- радиус подбора
-    HoverHeight   = 2.3,    -- высота монеты над полом
-    BobAmplitude  = 0.3,    -- амплитуда парения вверх-вниз
-    SpinSpeed     = 2.1,    -- скорость вращения вокруг оси Y
-    ShowHud       = true,   -- показывать HUD квеста
-    Jitter        = 2.0,    -- случайный сдвиг внутри клетки скана, студии
-    CoinScale     = 0.55,   -- масштаб модели монеты (1.0 = старый размер)
-    GlobalSpacing = 4.5,    -- минимальная дистанция между монетами разных зон
-    Zones = {
-        -- Основные зоны (со сканами проходимых клеток)
-        { id = "classd",       name = "Class D",          center = Vector3.new(364.5, 2, -261.3), radius = 220, countMin = 28, countMax = 40, minSpacing = 20, pool = "classd",       corridorChance = 0.32 },
-        { id = "facility",     name = "Facility",         center = Vector3.new(-98, 2, -598),     radius = 260, countMin = 28, countMax = 40, minSpacing = 18, pool = "facility",     corridorChance = 0.30 },
-        { id = "sector2",      name = "Sector 2",         center = Vector3.new(-113, 2, -531),    radius = 85,  countMin = 6,  countMax = 10, minSpacing = 10, pool = "facility",     poolRadius = 85, corridorChance = 0.30 },
-        { id = "sector3",      name = "Sector 3",         center = Vector3.new(-42, 2, -973),     radius = 85,  countMin = 6,  countMax = 10, minSpacing = 10, pool = "facility",     poolRadius = 85, corridorChance = 0.30 },
-        { id = "bunker",       name = "Bunker",           center = Vector3.new(-462, -10, -262),  radius = 100, countMin = 6,  countMax = 10, minSpacing = 8,  pool = "bunker",       corridorChance = 0.35 },
-        { id = "transformers", name = "Transformers",     center = Vector3.new(-258, -10, -138),  radius = 100, countMin = 6,  countMax = 10, minSpacing = 12, pool = "transformers", corridorChance = 0.28 },
-        -- Зоны без сканов (случайная выборка с проверкой пола, потолка и стен)
-        { id = "sector1",      name = "Sector 1",         center = Vector3.new(-71, 2, 96),       radius = 22,  countMin = 6,  countMax = 10, minSpacing = 4.5 },
-        { id = "helipad",      name = "Helipad",          center = Vector3.new(-80, -9, 963),     radius = 26,  countMin = 6,  countMax = 10, minSpacing = 5 },
-        { id = "biohazard",    name = "Biohazard Sector", center = Vector3.new(113, 2, -966),     radius = 55,  countMin = 4,  countMax = 8,  minSpacing = 9 },
-        { id = "medical",      name = "Medical Center",   center = Vector3.new(24, 2, 16),        radius = 34,  countMin = 4,  countMax = 7,  minSpacing = 7 },
-        { id = "admin",        name = "Administration",   center = Vector3.new(-144, 24, 498),    radius = 38,  countMin = 4,  countMax = 8,  minSpacing = 8 },
-        { id = "control",      name = "Control Room",     center = Vector3.new(-75, 24, 449),     radius = 28,  countMin = 3,  countMax = 6,  minSpacing = 6 },
-        { id = "outside_mtf",  name = "Outside MTF Base", center = Vector3.new(-477, 0, 708),     radius = 55,  countMin = 4,  countMax = 8,  minSpacing = 9 },
-    },
-}
-
-local Players = game:GetService("Players")
-local RunService = game:GetService("RunService")
-local TweenService = game:GetService("TweenService")
-local SoundService = game:GetService("SoundService")
-
-local LP = Players.LocalPlayer
-if not LP then return end
-
-local COLORS = {
-    gold       = Color3.fromRGB(255, 198, 72),
-    goldLight  = Color3.fromRGB(255, 230, 148),
-    goldCore   = Color3.fromRGB(255, 242, 190),
-    goldDark   = Color3.fromRGB(190, 124, 32),
-    goldRing   = Color3.fromRGB(232, 168, 48),
-    text       = Color3.fromRGB(246, 242, 232),
-    muted      = Color3.fromRGB(164, 166, 176),
-    good       = Color3.fromRGB(146, 236, 176),
-    panel      = Color3.fromRGB(12, 14, 19),
-    track      = Color3.fromRGB(32, 35, 44),
-}
-
--- Очистка предыдущего запуска
-local function getGuiParent()
-    local ok, hidden = pcall(function()
-        if type(gethui) == "function" then return gethui() end
-        return nil
-    end)
-    if ok and typeof(hidden) == "Instance" then return hidden end
-    local ok2, pg = pcall(function() return LP:FindFirstChildOfClass("PlayerGui") end)
-    if ok2 and pg then return pg end
-    return LP:WaitForChild("PlayerGui")
-end
-
-local guiParent = getGuiParent()
-for _, parent in ipairs({ guiParent, LP:FindFirstChildOfClass("PlayerGui") }) do
-    if parent then
-        local old = parent:FindFirstChild("SCP_CoinQuest_HUD")
-        if old then pcall(function() old:Destroy() end) end
-    end
-end
-local absOld = workspace:FindFirstChild("SCP_QuestCoins")
-if absOld then pcall(function() absOld:Destroy() end) end
-
-local folder = Instance.new("Folder")
-folder.Name = "SCP_QuestCoins"
-folder.Parent = workspace
-
---==============================================================
--- HUD
---==============================================================
-local hudApi = nil
-if CONFIG.ShowHud then
-    local hudZones = CONFIG.Zones
-    local totalRows = #hudZones
-    local ROW_H = 23
-    local gui = Instance.new("ScreenGui")
-    gui.Name = "SCP_CoinQuest_HUD"
-    gui.ResetOnSpawn = false
-    gui.IgnoreGuiInset = true
-    gui.DisplayOrder = 60
-    pcall(function() gui.Parent = guiParent end)
-    pcall(function()
-        local protect = rawget(_G, "protect_gui") or rawget(_G, "protectgui")
-        if type(protect) == "function" then pcall(protect, gui) end
-        local syn = rawget(_G, "syn")
-        if type(syn) == "table" and type(syn.protect_gui) == "function" then pcall(syn.protect_gui, gui) end
-    end)
-    pcall(function()
-        local env = (typeof(getgenv) == "function" and getgenv()) or _G
-        local q = env.BysterQuests
-        if type(q) ~= "table" then q = {}; env.BysterQuests = q end
-        q.coinsGui = gui
-    end)
-
-    local function mk(class, props, parent)
-        local obj = Instance.new(class)
-        for k, v in pairs(props) do obj[k] = v end
-        if parent then obj.Parent = parent end
-        return obj
-    end
-
-    local hud = mk("Frame", {
-        Name = "Hud",
-        AnchorPoint = Vector2.new(1, 0),
-        Position = UDim2.new(1, -18, 0, 64),
-        Size = UDim2.fromOffset(246, 62 + totalRows * ROW_H + 10),
-        BackgroundColor3 = COLORS.panel,
-        BackgroundTransparency = 0.12,
-        BorderSizePixel = 0,
-    }, gui)
-    mk("UICorner", { CornerRadius = UDim.new(0, 12) }, hud)
-    mk("UIStroke", { Color = COLORS.gold, Transparency = 0.55, Thickness = 1 }, hud)
-
-    local topLine = mk("Frame", {
-        Position = UDim2.fromOffset(16, 0),
-        Size = UDim2.new(1, -32, 0, 2),
-        BackgroundColor3 = COLORS.gold,
-        BorderSizePixel = 0,
-    }, hud)
-    mk("UIGradient", {
-        Transparency = NumberSequence.new({
-            NumberSequenceKeypoint.new(0, 1),
-            NumberSequenceKeypoint.new(0.5, 0),
-            NumberSequenceKeypoint.new(1, 1),
-        }),
-    }, topLine)
-
-    local title = mk("TextLabel", {
-        Position = UDim2.fromOffset(14, 12),
-        Size = UDim2.new(1, -120, 0, 14),
-        BackgroundTransparency = 1,
-        Text = "SCP COIN HUNT",
-        TextColor3 = COLORS.gold,
-        TextSize = 11,
-        Font = Enum.Font.GothamBold,
-        TextXAlignment = Enum.TextXAlignment.Left,
-    }, hud)
-
-    local totalLabel = mk("TextLabel", {
-        AnchorPoint = Vector2.new(1, 0),
-        Position = UDim2.new(1, -14, 0, 6),
-        Size = UDim2.fromOffset(120, 24),
-        BackgroundTransparency = 1,
-        Text = "0 / 0",
-        TextColor3 = COLORS.text,
-        TextSize = 18,
-        Font = Enum.Font.GothamBold,
-        TextXAlignment = Enum.TextXAlignment.Right,
-    }, hud)
-
-    local track = mk("Frame", {
-        Position = UDim2.fromOffset(14, 39),
-        Size = UDim2.new(1, -28, 0, 6),
-        BackgroundColor3 = COLORS.track,
-        BorderSizePixel = 0,
-    }, hud)
-    mk("UICorner", { CornerRadius = UDim.new(1, 0) }, track)
-    local fill = mk("Frame", {
-        Size = UDim2.new(0, 0, 1, 0),
-        BackgroundColor3 = COLORS.gold,
-        BorderSizePixel = 0,
-    }, track)
-    mk("UICorner", { CornerRadius = UDim.new(1, 0) }, fill)
-    mk("UIGradient", {
-        Color = ColorSequence.new(COLORS.goldLight, COLORS.gold),
-    }, fill)
-
-    mk("Frame", {
-        Position = UDim2.fromOffset(14, 54),
-        Size = UDim2.new(1, -28, 0, 1),
-        BackgroundColor3 = Color3.fromRGB(60, 56, 48),
-        BackgroundTransparency = 0.45,
-        BorderSizePixel = 0,
-    }, hud)
-
-    local rows = {}
-    local function addRow(key, index, label)
-        local y = 60 + index * ROW_H
-        local dot = mk("Frame", {
-            Position = UDim2.fromOffset(15, y + 7),
-            Size = UDim2.fromOffset(7, 7),
-            BackgroundColor3 = COLORS.gold,
-            BorderSizePixel = 0,
-        }, hud)
-        mk("UICorner", { CornerRadius = UDim.new(1, 0) }, dot)
-        local name = mk("TextLabel", {
-            Position = UDim2.fromOffset(30, y),
-            Size = UDim2.new(1, -104, 0, 21),
-            BackgroundTransparency = 1,
-            Text = label,
-            TextColor3 = COLORS.text,
-            TextSize = 10,
-            Font = Enum.Font.GothamBold,
-            TextXAlignment = Enum.TextXAlignment.Left,
-        }, hud)
-        local count = mk("TextLabel", {
-            AnchorPoint = Vector2.new(1, 0),
-            Position = UDim2.new(1, -14, y, 0),
-            Size = UDim2.fromOffset(64, 21),
-            BackgroundTransparency = 1,
-            Text = "0/0",
-            TextColor3 = COLORS.muted,
-            TextSize = 10,
-            Font = Enum.Font.GothamBold,
-            TextXAlignment = Enum.TextXAlignment.Right,
-        }, hud)
-        rows[key] = { dot = dot, name = name, count = count }
-    end
-    for i, zone in ipairs(hudZones) do
-        addRow(zone.id, i - 1, string.upper(zone.name))
-    end
-
-    local toast = mk("TextLabel", {
-        Name = "Toast",
-        AnchorPoint = Vector2.new(1, 0),
-        Position = UDim2.new(1, -18, 0, 64 + 62 + totalRows * ROW_H + 14),
-        Size = UDim2.fromOffset(246, 22),
-        BackgroundTransparency = 1,
-        Text = "",
-        TextColor3 = COLORS.goldLight,
-        TextTransparency = 1,
-        TextSize = 13,
-        Font = Enum.Font.GothamBold,
-        TextXAlignment = Enum.TextXAlignment.Right,
-    }, gui)
-
-    local toastSeq = 0
-    local function showToast(message, color)
-        toastSeq += 1
-        local my = toastSeq
-        toast.Text = message
-        toast.TextColor3 = color or COLORS.goldLight
-        toast.TextTransparency = 0
-        task.delay(1.15, function()
-            if my ~= toastSeq or not toast.Parent then return end
-            local tw = TweenService:Create(toast, TweenInfo.new(0.35), { TextTransparency = 1 })
-            tw:Play()
-        end)
-    end
-
-    local function paintRow(row, zc, zt)
-        local done = zt > 0 and zc >= zt
-        row.count.Text = string.format("%d/%d", zc, zt)
-        row.count.TextColor3 = done and COLORS.good or COLORS.muted
-        row.dot.BackgroundColor3 = done and COLORS.good or COLORS.gold
-        row.name.TextColor3 = done and COLORS.good or COLORS.text
-    end
-
-    local function update()
-        local total, got = 0, 0
-        for _, zone in ipairs(CONFIG.Zones) do
-            total += zone.total or 0
-            got += zone.collected or 0
-        end
-        totalLabel.Text = string.format("%d / %d", got, total)
-        fill.Size = UDim2.new(total > 0 and got / total or 0, 0, 1, 0)
-        for _, zone in ipairs(hudZones) do
-            local row = rows[zone.id]
-            if row then paintRow(row, zone.collected or 0, zone.total or 0) end
-        end
-    end
-
-    local function complete()
-        title.Text = "QUEST COMPLETE"
-        title.TextColor3 = COLORS.goldLight
-        totalLabel.TextColor3 = COLORS.goldLight
-        showToast("ALL COINS COLLECTED!", COLORS.goldLight)
-    end
-
-    hudApi = { update = update, toast = showToast, complete = complete }
-end
-
---==============================================================
--- Raycast + расстановка по полу
---==============================================================
-local function makeRayParams(extra)
-    local params = RaycastParams.new()
-    local ok = pcall(function() params.FilterType = Enum.RaycastFilterType.Exclude end)
-    if not ok then pcall(function() params.FilterType = Enum.RaycastFilterType.Blacklist end) end
-    local list = { folder }
-    if extra then
-        for _, item in ipairs(extra) do
-            if item then list[#list + 1] = item end
-        end
-    end
-    pcall(function() params.FilterDescendantsInstances = list end)
-    return params
-end
-
-local function isSolid(part)
-    if not part or not part:IsA("BasePart") then return false end
-    if not part.CanCollide then return false end
-    if part.Transparency >= 0.95 then return false end
-    if part.Material == Enum.Material.Water then return false end
-    return true
-end
-
--- Ищет первый реально твёрдый хит, пропуская декор/триггеры.
-local function solidRay(origin, direction, extraIgnore)
-    local ignored = {}
-    local baseList = { folder }
-    if extraIgnore then
-        for _, item in ipairs(extraIgnore) do baseList[#baseList + 1] = item end
-    end
-    for _ = 1, 4 do
-        local params = RaycastParams.new()
-        local ok = pcall(function() params.FilterType = Enum.RaycastFilterType.Exclude end)
-        if not ok then pcall(function() params.FilterType = Enum.RaycastFilterType.Blacklist end) end
-        local list = { table.unpack(baseList) }
-        for _, item in ipairs(ignored) do list[#list + 1] = item end
-        pcall(function() params.FilterDescendantsInstances = list end)
-        local hit = workspace:Raycast(origin, direction, params)
-        if not hit then return nil end
-        if isSolid(hit.Instance) then return hit end
-        ignored[#ignored + 1] = hit.Instance
-    end
-    return nil
-end
-
--- Проверка, что в точке (wx, wz) есть пол, потолок не мешает и стены не впритык.
-local function findSpot(zone, wx, wz)
-    local cx = wx
-    local cz = wz
-    local startY = zone.center.Y + 6
-    local down = solidRay(Vector3.new(cx, startY, cz), Vector3.new(0, -(6 + 22), 0))
-    if not down then return nil, nil end
-    if down.Normal.Y < 0.72 then return nil, nil end
-    local floorY = down.Position.Y
-    if math.abs(floorY - zone.center.Y) > 10 then return nil, nil end
-
-    local hover = Vector3.new(cx, floorY + CONFIG.HoverHeight, cz)
-    local upDist = CONFIG.HoverHeight + 3.2
-    if solidRay(Vector3.new(cx, floorY + 0.4, cz), Vector3.new(0, upDist, 0)) then
-        return nil, nil
-    end
-    for i = 0, 7 do
-        local a = i * math.pi / 4
-        local dir = Vector3.new(math.cos(a), 0, math.sin(a)) * 1.8
-        if solidRay(hover, dir) then return nil, nil end
-    end
-    return Vector3.new(cx, floorY, cz), hover
-end
-
--- Пол есть, если он найден в центре зоны или рядом (зоны бывают смещены от центра комнаты).
-local function hasFloor(zone)
-    local y = zone.center.Y
-    local r = math.min(zone.radius or CONFIG.SpawnRadius, 10)
-    local probes = { { 0, 0 } }
-    for i = 0, 7 do
-        local a = i * math.pi / 4
-        probes[#probes + 1] = { math.cos(a) * r, math.sin(a) * r }
-    end
-    for _, p in ipairs(probes) do
-        local down = solidRay(
-            Vector3.new(zone.center.X + p[1], y + 6, zone.center.Z + p[2]),
-            Vector3.new(0, -28, 0)
-        )
-        if down and down.Normal.Y >= 0.5 and math.abs(down.Position.Y - y) <= 10 then
-            return true
-        end
-    end
-    return false
-end
-
-local function makeOffsets(zone, count, rng)
-    local out = {}
-    if zone.spots and #zone.spots > 0 then
-        local baseX = zone.absolute and 0 or zone.center.X
-        local baseZ = zone.absolute and 0 or zone.center.Z
-        for i = 1, count do
-            local s = zone.spots[(i - 1) % #zone.spots + 1]
-            out[i] = { x = baseX + s.X, z = baseZ + s.Z }
-        end
-        return out
-    end
-    local radius = zone.radius or CONFIG.SpawnRadius
-    for i = 1, count do
-        local a = rng:NextNumber() * math.pi * 2
-        local r = radius * math.sqrt(rng:NextNumber())
-        out[i] = {
-            x = zone.center.X + math.cos(a) * r,
-            z = zone.center.Z + math.sin(a) * r,
-        }
-    end
-    return out
-end
-
-local function tooClose(ox, oz, placed, minDist)
-    local min2 = minDist * minDist
-    for _, p in ipairs(placed) do
-        local dx, dz = ox - p.x, oz - p.z
-        if dx * dx + dz * dz < min2 then return true end
-    end
-    return false
-end
-
--- Общая проверка: не ближе spacing к своим и не ближе GlobalSpacing к чужим.
-local function canPlace(x, z, zonePlaced, globalPlaced, spacing)
-    if globalPlaced and tooClose(x, z, globalPlaced, CONFIG.GlobalSpacing) then
-        return false
-    end
-    if zonePlaced and tooClose(x, z, zonePlaced, spacing) then
-        return false
-    end
-    return true
-end
-
-local function placeCandidate(zone, off, placed)
-    local tries = { { x = off.x, z = off.z } }
-    for k = 1, 10 do
-        local a = k * 2.399963229728653
-        local r = 3.0 + (k % 4) * 1.6
-        tries[#tries + 1] = {
-            x = off.x + math.cos(a) * r,
-            z = off.z + math.sin(a) * r,
-        }
-    end
-    for _, cand in ipairs(tries) do
-        if not tooClose(cand.x, cand.z, placed, 4.0) then
-            local floorPos = findSpot(zone, cand.x, cand.z)
-            if floorPos then return cand, floorPos end
-        end
-    end
-    return off, nil
-end
-
---==============================================================
--- Случайная выборка из областей сканов
---==============================================================
-local function decodeRuns(x0, z0, step, runs)
-    local cells = {}
-    for i = 1, #runs, 3 do
-        local iz, ixStart, len = runs[i], runs[i + 1], runs[i + 2]
-        local z = z0 + iz * step
-        for k = 0, len - 1 do
-            cells[#cells + 1] = { x = x0 + (ixStart + k) * step, z = z }
-        end
-    end
-    return cells
-end
-
-local function newRng()
-    local seed = 0
-    local function mix(v)
-        seed = (seed * 31 + math.floor(v)) % 2147483647
-    end
-    mix(os.time())
-    mix((os.clock() % 10) * 1000000000)
-    mix(LP.UserId or 0)
-    pcall(function()
-        local t = tick()
-        if type(t) == "number" then mix((t % 10) * 1000000000) end
-    end)
-    pcall(function()
-        local srv = workspace:GetServerTimeNow()
-        if type(srv) == "number" then mix((srv % 10) * 1000000000) end
-    end)
-    seed = math.floor(seed)
-    if seed <= 0 then seed = 1 end
-    local ok, rng = pcall(function() return Random.new(seed) end)
-    if ok and rng then return rng end
-    math.randomseed(seed)
-    return {
-        NextNumber = function() return math.random() end,
-        NextInteger = function(_, a, b) return math.random(a, b) end,
-    }
-end
-
--- Оставляет клетки пула в пределах poolRadius от центра зоны.
-local function filterCellsByRadius(cells, cx, cz, radius)
-    if not radius or radius <= 0 then return cells end
-    local out = {}
-    local r2 = radius * radius
-    for i = 1, #cells do
-        local c = cells[i]
-        local dx, dz = c.x - cx, c.z - cz
-        if dx * dx + dz * dz <= r2 then
-            out[#out + 1] = c
-        end
-    end
-    return out
-end
-
-local function tryPoolCells(zone, rng, zonePlaced, globalPlaced, cells, spacing)
-    local phases = {
-        { tries = 160, sp = spacing },
-        { tries = 240, sp = spacing * 0.7 },
-        { tries = 320, sp = spacing * 0.45 },
-    }
-    local j = CONFIG.Jitter
-    for _, phase in ipairs(phases) do
-        for _ = 1, phase.tries do
-            local cell = cells[rng:NextInteger(1, #cells)]
-            local x = cell.x + (rng:NextNumber() * 2 - 1) * j
-            local z = cell.z + (rng:NextNumber() * 2 - 1) * j
-            if canPlace(x, z, zonePlaced, globalPlaced, phase.sp) then
-                local floorPos = findSpot(zone, x, z)
-                if floorPos then
-                    return { x = x, z = z }, floorPos
-                end
-            end
-        end
-    end
-    return nil, nil
-end
-
-local function samplePoolSpot(zone, rng, zonePlaced, globalPlaced)
-    local spacing = zone.minSpacing or 14
-    local corridor = zone.corridorCells
-    if corridor and #corridor > 0 and rng:NextNumber() < (zone.corridorChance or 0) then
-        local off, floorPos = tryPoolCells(zone, rng, zonePlaced, globalPlaced, corridor, spacing)
-        if off then return off, floorPos end
-    end
-    local off, floorPos = tryPoolCells(zone, rng, zonePlaced, globalPlaced, zone.cells, spacing)
-    if off then return off, floorPos end
-    if corridor and #corridor > 0 then
-        return tryPoolCells(zone, rng, zonePlaced, globalPlaced, corridor, spacing)
-    end
-    return nil, nil
-end
-
-local function sampleAreaSpot(zone, rng, zonePlaced, globalPlaced)
-    local radius = zone.radius or CONFIG.SpawnRadius
-    local spacing = zone.minSpacing or 5
-    for attempt = 1, 140 do
-        local sp = attempt > 70 and spacing * 0.6 or spacing
-        local a = rng:NextNumber() * math.pi * 2
-        local r = radius * math.sqrt(rng:NextNumber())
-        local x = zone.center.X + math.cos(a) * r
-        local z = zone.center.Z + math.sin(a) * r
-        if canPlace(x, z, zonePlaced, globalPlaced, sp) then
-            local floorPos = findSpot(zone, x, z)
-            if floorPos then
-                return { x = x, z = z }, floorPos
-            end
-        end
-    end
-    return nil, nil
-end
-
---==============================================================
--- Визуал монеты
---==============================================================
-local function addCoinPart(model, props)
-    local part = Instance.new("Part")
-    part.Anchored = true
-    part.CanCollide = false
-    part.CanTouch = false
-    part.CanQuery = false
-    part.CastShadow = false
-    part.TopSurface = Enum.SurfaceType.Smooth
-    part.BottomSurface = Enum.SurfaceType.Smooth
-    part.Material = Enum.Material.Metal
-    for k, v in pairs(props) do part[k] = v end
-    part.Parent = model
-    return part
-end
-
-local function buildCoin(zone, index, x, z, groundY, offset)
-    local s = CONFIG.CoinScale or 0.55
-    local model = Instance.new("Model")
-    model.Name = string.format("Coin_%s_%02d", zone.id, index)
-    model:SetAttribute("CoinScale", s)
-
-    local rim = addCoinPart(model, {
-        Name = "Rim",
-        Shape = Enum.PartType.Cylinder,
-        Size = Vector3.new(0.46, 3.3, 3.3) * s,
-        Color = COLORS.gold,
-        Reflectance = 0.32,
-    })
-    local body = addCoinPart(model, {
-        Name = "Body",
-        Shape = Enum.PartType.Cylinder,
-        Size = Vector3.new(0.34, 3.0, 3.0) * s,
-        Color = COLORS.goldDark,
-        Reflectance = 0.18,
-    })
-    local parts = { rim, body }
-
-    for _, side in ipairs({ -1, 1 }) do
-        parts[#parts + 1] = addCoinPart(model, {
-            Name = "Face",
-            Shape = Enum.PartType.Cylinder,
-            Size = Vector3.new(0.06, 2.52, 2.52) * s,
-            CFrame = CFrame.new(side * 0.22 * s, 0, 0),
-            Color = COLORS.goldLight,
-            Reflectance = 0.4,
-        })
-        parts[#parts + 1] = addCoinPart(model, {
-            Name = "Ring",
-            Shape = Enum.PartType.Cylinder,
-            Size = Vector3.new(0.05, 1.16, 1.16) * s,
-            CFrame = CFrame.new(side * 0.255 * s, 0, 0),
-            Color = COLORS.goldRing,
-            Reflectance = 0.28,
-        })
-        parts[#parts + 1] = addCoinPart(model, {
-            Name = "Boss",
-            Shape = Enum.PartType.Ball,
-            Size = Vector3.new(0.36, 0.36, 0.36) * s,
-            CFrame = CFrame.new(side * 0.25 * s, 0, 0),
-            Color = COLORS.goldCore,
-            Material = Enum.Material.Neon,
-        })
-    end
-
-    model.PrimaryPart = body
-
-    local light = Instance.new("PointLight")
-    light.Name = "CoinGlow"
-    light.Color = Color3.fromRGB(255, 205, 110)
-    light.Brightness = 0.5
-    light.Range = 4 + 3 * s
-    light.Shadows = false
-    light.Parent = body
-
-    local emitter = Instance.new("ParticleEmitter")
-    emitter.Name = "Sparkles"
-    emitter.Texture = "rbxasset://textures/particles/sparkles_main.dds"
-    emitter.Color = ColorSequence.new(COLORS.goldLight, COLORS.gold)
-    emitter.LightEmission = 1
-    emitter.Size = NumberSequence.new({
-        NumberSequenceKeypoint.new(0, 0),
-        NumberSequenceKeypoint.new(0.3, 0.17 * s),
-        NumberSequenceKeypoint.new(1, 0),
-    })
-    emitter.Transparency = NumberSequence.new({
-        NumberSequenceKeypoint.new(0, 0.15),
-        NumberSequenceKeypoint.new(1, 1),
-    })
-    emitter.Lifetime = NumberRange.new(0.8, 1.6)
-    emitter.Speed = NumberRange.new(0.2, 0.7)
-    emitter.SpreadAngle = Vector2.new(180, 180)
-    emitter.Rotation = NumberRange.new(0, 360)
-    emitter.RotSpeed = NumberRange.new(-120, 120)
-    emitter.Rate = 3
-    emitter.ZOffset = 1
-    emitter.Parent = body
-
-    model.Parent = folder
-
-    local phase = index * 1.73 + (zone.seed or 0) * 1.9
-    local coin = {
-        zone = zone,
-        index = index,
-        model = model,
-        parts = parts,
-        light = light,
-        emitter = emitter,
-        offset = offset,
-        baseX = x,
-        baseZ = z,
-        groundY = groundY,
-        snapped = offset.snapped == true,
-        phase = phase,
-        bobSpeed = 1.45 + (index % 3) * 0.13,
-        spinSpeed = CONFIG.SpinSpeed * (0.88 + (index % 3) * 0.09),
-        active = true,
-        pos = Vector3.new(x, groundY + CONFIG.HoverHeight, z),
-    }
-    model:PivotTo(CFrame.new(coin.pos))
-    return coin
-end
-
---==============================================================
--- Сбор, эффекты, звук
---==============================================================
-local active = {}
-local collecting = {}
-local totalCoins, totalCollected = 0, 0
-
-local function playPickupSound()
-    pcall(function()
-        local sound = Instance.new("Sound")
-        sound.SoundId = "rbxasset://sounds/electronicpingshort.wav"
-        sound.Volume = 0.6
-        sound.PlaybackSpeed = 1.15 + math.random() * 0.2
-        sound.Parent = SoundService
-        sound:Play()
-        task.delay(1.5, function()
-            if sound then pcall(function() sound:Destroy() end) end
-        end)
-    end)
-end
-
-local function burst(pos)
-    local s = CONFIG.CoinScale or 0.55
-    local anchor = Instance.new("Part")
-    anchor.Name = "CoinBurst"
-    anchor.Anchored = true
-    anchor.CanCollide = false
-    anchor.CanQuery = false
-    anchor.CanTouch = false
-    anchor.Transparency = 1
-    anchor.Size = Vector3.new(0.2, 0.2, 0.2) * s
-    anchor.Position = pos
-    anchor.Parent = folder
-
-    local emitter = Instance.new("ParticleEmitter")
-    emitter.Texture = "rbxasset://textures/particles/sparkles_main.dds"
-    emitter.Color = ColorSequence.new(COLORS.goldCore, COLORS.gold)
-    emitter.LightEmission = 1
-    emitter.Size = NumberSequence.new({
-        NumberSequenceKeypoint.new(0, 0.32 * s),
-        NumberSequenceKeypoint.new(1, 0),
-    })
-    emitter.Transparency = NumberSequence.new({
-        NumberSequenceKeypoint.new(0, 0),
-        NumberSequenceKeypoint.new(1, 1),
-    })
-    emitter.Lifetime = NumberRange.new(0.35, 0.75)
-    emitter.Speed = NumberRange.new(3.5, 8)
-    emitter.SpreadAngle = Vector2.new(180, 180)
-    emitter.Rotation = NumberRange.new(0, 360)
-    emitter.RotSpeed = NumberRange.new(-180, 180)
-    emitter.Rate = 0
-    emitter.Parent = anchor
-    emitter:Emit(18)
-
-    local ring = Instance.new("Part")
-    ring.Name = "CoinBurstRing"
-    ring.Shape = Enum.PartType.Ball
-    ring.Anchored = true
-    ring.CanCollide = false
-    ring.CanQuery = false
-    ring.CanTouch = false
-    ring.Material = Enum.Material.Neon
-    ring.Color = COLORS.goldLight
-    ring.Size = Vector3.new(0.6, 0.6, 0.6) * s
-    ring.Transparency = 0.12
-    ring.Position = pos
-    ring.Parent = folder
-
-    TweenService:Create(ring, TweenInfo.new(0.28, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
-        Size = Vector3.new(3.8, 3.8, 3.8) * s,
-        Transparency = 1,
-    }):Play()
-
-    task.delay(1.3, function()
-        if anchor then pcall(function() anchor:Destroy() end) end
-        if ring then pcall(function() ring:Destroy() end) end
-    end)
-end
-
-local function collectCoin(coin)
-    if not coin.active then return end
-    coin.active = false
-
-    local zone = coin.zone
-    zone.collected = (zone.collected or 0) + 1
-    totalCollected += 1
-
-    -- Publish the picked coin to the shared quest bridge (read by the BysterFX Quests tab).
-    pcall(function()
-        local env = (typeof(getgenv) == "function" and getgenv()) or _G
-        local q = env.BysterQuests
-        if type(q) ~= "table" then q = {}; env.BysterQuests = q end
-        q.coins = (tonumber(q.coins) or 0) + 1
-        q.coinsCollected = totalCollected
-        q.coinsTotal = totalCoins
-    end)
-
-    if coin.light then coin.light.Enabled = false end
-    if coin.emitter then coin.emitter.Enabled = false end
-
-    burst(coin.pos)
-    playPickupSound()
-
-    collecting[#collecting + 1] = {
-        coin = coin,
-        start = nil,
-        startPos = coin.pos,
-        startYaw = (coin.phase * 1.7) % (math.pi * 2),
-    }
-
-    if hudApi then
-        hudApi.update()
-        if totalCollected >= totalCoins then
-            hudApi.complete()
-        else
-            local zc, zt = zone.collected or 0, zone.total or 0
-            local label = string.upper(zone.name)
-            if zc >= zt then
-                hudApi.toast(string.format("%s COMPLETE  ·  %d/%d", label, zc, zt), COLORS.good)
-            else
-                hudApi.toast(string.format("+1 COIN  ·  %s  %d/%d", label, zc, zt), COLORS.goldLight)
-            end
-        end
-    end
-end
-
---==============================================================
--- Первичный спавн монет (полностью случайный по всем зонам)
---==============================================================
-local rng = newRng()
-local ALL_PLACED = {}
-
-local function shuffle(list)
-    for i = #list, 2, -1 do
-        local j = rng:NextInteger(1, i)
-        list[i], list[j] = list[j], list[i]
-    end
-    return list
-end
-
-for _, zone in ipairs(CONFIG.Zones) do
-    local def = zone.pool and MAP_POOLS[zone.pool]
-    if def then
-        local open = decodeRuns(def.x0, def.z0, def.step, def.openRuns)
-        local corr = decodeRuns(def.x0, def.z0, def.step, def.corridorRuns)
-        if zone.poolRadius then
-            open = filterCellsByRadius(open, zone.center.X, zone.center.Z, zone.poolRadius)
-            corr = filterCellsByRadius(corr, zone.center.X, zone.center.Z, zone.poolRadius)
-        end
-        zone.cells = open
-        zone.corridorCells = corr
-    end
-    zone.seed = rng:NextNumber() * 10
-end
-
-local spawnOrder = {}
-for i, zone in ipairs(CONFIG.Zones) do spawnOrder[i] = zone end
-shuffle(spawnOrder)
-
-for _, zone in ipairs(spawnOrder) do
-    zone.collected = 0
-    zone.total = 0
-    zone.placed = {}
-
-    local count
-    if zone.countMin and zone.countMax then
-        count = rng:NextInteger(zone.countMin, zone.countMax)
-    elseif zone.count then
-        local spread = math.max(1, math.floor(zone.count * 0.35))
-        count = math.max(1, zone.count + rng:NextInteger(-spread, spread))
-    else
-        count = CONFIG.PerZone
-    end
-
-    local fallback = makeOffsets(zone, count, rng)
-    local legacySpots = zone.spots and #zone.spots > 0
-    local usePool = zone.cells and #zone.cells > 0
-    local ready = hasFloor(zone)
-
-    for i = 1, count do
-        local off, floorPos = nil, nil
-        if ready then
-            if usePool then
-                off, floorPos = samplePoolSpot(zone, rng, zone.placed, ALL_PLACED)
-            elseif legacySpots then
-                off, floorPos = placeCandidate(zone, fallback[i], zone.placed)
-            else
-                off, floorPos = sampleAreaSpot(zone, rng, zone.placed, ALL_PLACED)
-            end
-        end
-
-        -- Если валидное место не найдено, монета не создаётся (никаких висящих в воздухе).
-        if off then
-            floorPos = floorPos or findSpot(zone, off.x, off.z)
-            if floorPos then
-                off.snapped = true
-                zone.placed[#zone.placed + 1] = { x = off.x, z = off.z }
-                ALL_PLACED[#ALL_PLACED + 1] = { x = floorPos.X, z = floorPos.Z }
-                local coin = buildCoin(zone, i, floorPos.X, floorPos.Z, floorPos.Y, off)
-                zone.total += 1
-                totalCoins += 1
-                active[#active + 1] = coin
-            end
-        end
-    end
-end
-
-pcall(function()
-    local env = (typeof(getgenv) == "function" and getgenv()) or _G
-    local q = env.BysterQuests
-    if type(q) ~= "table" then q = {}; env.BysterQuests = q end
-    q.coinsCollected = totalCollected
-    q.coinsTotal = totalCoins
-end)
-
-if hudApi then hudApi.update() end
-
---==============================================================
--- Анимация и подбор
---==============================================================
-local elapsed = 0
-local snapTimer = 0
-local connection = nil
-
-local function getCharacterRoot()
-    local char = LP.Character
-    if not char then return nil end
-    local hum = char:FindFirstChildOfClass("Humanoid")
-    if hum and hum.Health <= 0 then return nil end
-    return char:FindFirstChild("HumanoidRootPart")
-end
-
-local function updateCoinVisual(coin, t)
-    local bob = math.sin(t * coin.bobSpeed + coin.phase) * CONFIG.BobAmplitude
-    local x = coin.baseX + math.sin(t * 0.55 + coin.phase) * 0.06
-    local z = coin.baseZ + math.cos(t * 0.47 + coin.phase) * 0.06
-    local y = coin.groundY + CONFIG.HoverHeight + bob
-    local yaw = t * coin.spinSpeed + coin.phase * 1.7
-    local tiltX = math.rad(6) * math.sin(t * 0.9 + coin.phase)
-    local tiltZ = math.rad(4) * math.cos(t * 0.7 + coin.phase)
-    local cf = CFrame.new(x, y, z) * CFrame.Angles(tiltX, yaw, tiltZ)
-    coin.model:PivotTo(cf)
-    coin.pos = cf.Position
-end
-
-local function retrySnap(coin, zone)
-    local off = coin.offset
-    if not hasFloor(zone) then return false end
-    local chosen, floorPos = placeCandidate(zone, off, zone.placed or {})
-    if not floorPos then return false end
-    coin.offset = chosen
-    coin.baseX = floorPos.X
-    coin.baseZ = floorPos.Z
-    coin.groundY = floorPos.Y
-    coin.snapped = true
-    zone.placed = zone.placed or {}
-    zone.placed[#zone.placed + 1] = { x = chosen.x, z = chosen.z }
-    return true
-end
-
-local function hasLineOfSight(rootPos, targetPos, char)
-    local delta = targetPos - rootPos
-    local dist = delta.Magnitude
-    if dist < 0.1 then return true end
-    local hit = solidRay(rootPos, delta, { char })
-    if not hit then return true end
-    return hit.Distance >= dist - 0.8
-end
-
-connection = RunService.RenderStepped:Connect(function(dt)
-    if not folder.Parent then
-        if connection then connection:Disconnect() end
-        return
-    end
-    dt = math.min(dt, 0.1)
-    elapsed += dt
-
-    -- Доводка непосаженных монет (если карта догрузилась позже).
-    snapTimer += dt
-    if snapTimer >= 0.6 then
-        snapTimer = 0
-        for _, coin in ipairs(active) do
-            if coin.active and not coin.snapped then
-                pcall(retrySnap, coin, coin.zone)
-            end
-        end
-    end
-
-    local root = getCharacterRoot()
-    local rootPos = root and root.Position or nil
-    local char = root and root.Parent or nil
-
-    -- Анимация парения/вращения + проверка подбора.
-    for i = #active, 1, -1 do
-        local coin = active[i]
-        if not coin.active then
-            table.remove(active, i)
-        else
-            updateCoinVisual(coin, elapsed)
-            local distToPlayer = rootPos and (coin.pos - rootPos).Magnitude or math.huge
-            if coin.light then coin.light.Enabled = distToPlayer < 45 end
-            if coin.emitter then coin.emitter.Enabled = distToPlayer < 70 end
-
-            if rootPos and distToPlayer <= CONFIG.CollectRadius then
-                local visible = true
-                if distToPlayer > 1.5 then
-                    visible = hasLineOfSight(rootPos, coin.pos, char)
-                end
-                if visible then
-                    table.remove(active, i)
-                    collectCoin(coin)
-                end
-            end
-        end
-    end
-
-    -- Анимация исчезновения собранных монет.
-    for i = #collecting, 1, -1 do
-        local c = collecting[i]
-        if c.start == nil then c.start = elapsed end
-        local p = math.clamp((elapsed - c.start) / 0.28, 0, 1)
-        local ease = 1 - (1 - p) ^ 3
-        local pos = c.startPos + Vector3.new(0, 1.7 * ease, 0)
-        local cf = CFrame.new(pos) * CFrame.Angles(0, c.startYaw + p * 16, 0)
-        pcall(function() c.coin.model:PivotTo(cf) end)
-        for _, part in ipairs(c.coin.parts) do
-            part.Transparency = p
-        end
-        if p >= 1 then
-            pcall(function() c.coin.model:Destroy() end)
-            table.remove(collecting, i)
-        end
-    end
-end)
-
--- Publish lifecycle handles for the BysterFX Quests tab.
-pcall(function()
-    local env = (typeof(getgenv) == "function" and getgenv()) or _G
-    local q = env.BysterQuests
-    if type(q) ~= "table" then q = {}; env.BysterQuests = q end
-    q.coinsFolder = folder
-    q.coinsActive = true
-    q.stopCoins = function()
-        q.coinsActive = false
-        q.stopCoins = nil
-        pcall(function() folder:Destroy() end)
-        if q.coinsFolder == folder then q.coinsFolder = nil end
-        if q.coinsGui then
-            pcall(function() q.coinsGui:Destroy() end)
-            q.coinsGui = nil
-        end
-        pcall(function()
-            local pg = LP and LP:FindFirstChildOfClass("PlayerGui")
-            local g = pg and pg:FindFirstChild("SCP_CoinQuest_HUD")
-            if g then g:Destroy() end
-        end)
-    end
-end)
-
-]=]
--- END EMBEDDED QUEST SCRIPTS
-
---==============================================================
--- Quests (Quests tab + overlay HUD + persistent progress)
--- Bridge: getgenv().BysterQuests is written by the embedded
--- boss arena / coin hunt scripts (bossKills, coins). Team kill
--- quests are tracked locally from player kills. Progress and
--- completion live in BysterFX\quests.json so they survive restarts.
---==============================================================
-local Quests = (function()
-    local DIR = "BysterFX"
-    local FILE = "BysterFX\\quests.json"
-    local QUEST_WEBHOOK_URL = "https://discord.com/api/webhooks/1586705839564259430/_BsfmGdwPN8Er_Tp7sjjgTwvT24wbjkJXXumtMcRs_xnQBIyF0NiJw3I62A26MSi3KPw"
-    local WEBHOOK_NAME = "BysterHub Quests"
-    local ACCENT = Color3.fromRGB(255, 144, 179)
-    local DONE = Color3.fromRGB(150, 235, 170)
-    local MUTED = Color3.fromRGB(172, 148, 158)
-    local CARD_TEXT = Color3.fromRGB(250, 242, 246)
-
-    local QUEST_ORDER = { "boss", "coins", "ci", "mtf", "manager", "classd", "internal" }
-    local DEFS = {
-        boss = {
-            title = "Devourer on a Diet",
-            target = 1,
-            enabled = "bossEnabled",
-            value = "bossKills",
-            done = "bossDone",
-            reported = "bossReported",
-            bridge = "bossKills",
-        },
-        coins = {
-            title = "96 Coins, Still Broke",
-            target = 96,
-            enabled = "coinsEnabled",
-            value = "coins",
-            done = "coinsDone",
-            reported = "coinsReported",
-            bridge = "coins",
-        },
-        ci = {
-            title = "Chaos on Mute",
-            target = 12,
-            enabled = "ciEnabled",
-            value = "killsCI",
-            done = "ciDone",
-            reported = "ciReported",
-        },
-        mtf = {
-            title = "MTF: Missed the Bus",
-            target = 17,
-            enabled = "mtfEnabled",
-            value = "killsMTF",
-            done = "mtfDone",
-            reported = "mtfReported",
-        },
-        manager = {
-            title = "Boss, You’re Fired!",
-            target = 10,
-            enabled = "managerEnabled",
-            value = "killsManager",
-            done = "managerDone",
-            reported = "managerReported",
-        },
-        classd = {
-            title = "D Is for Detention",
-            target = 5,
-            enabled = "classdEnabled",
-            value = "killsClassD",
-            done = "classdDone",
-            reported = "classdReported",
-        },
-        internal = {
-            title = "Spy vs. Wi-Fi",
-            target = 5,
-            enabled = "internalEnabled",
-            value = "killsInternal",
-            done = "internalDone",
-            reported = "internalReported",
-        },
-    }
-
-    local env = (type(getgenv) == "function" and getgenv()) or _G
-    local bridge = env.BysterQuests
-    if type(bridge) ~= "table" then
-        bridge = {}
-        env.BysterQuests = bridge
-    end
-
-    local function qlog(msg)
-        pcall(function() print("[Quests] " .. tostring(msg)) end)
-    end
-
-    local directGetters = {
-        writefile = function() return writefile end,
-        readfile = function() return readfile end,
-        isfile = function() return isfile end,
-        isfolder = function() return isfolder end,
-        makefolder = function() return makefolder end,
-        loadstring = function() return loadstring end,
-        request = function() return request end,
-        http_request = function() return http_request end,
-    }
-    local function resolveFn(name)
-        local ok, fn = pcall(function() return env[name] end)
-        if ok and type(fn) == "function" then return fn end
-        ok, fn = pcall(function() return _G[name] end)
-        if ok and type(fn) == "function" then return fn end
-        local getter = directGetters[name]
-        if getter then
-            ok, fn = pcall(getter)
-            if ok and type(fn) == "function" then return fn end
-        end
-        return nil
-    end
-
-    local fileApi = {
-        writefile = resolveFn("writefile"),
-        readfile = resolveFn("readfile"),
-        isfile = resolveFn("isfile"),
-        isfolder = resolveFn("isfolder"),
-        makefolder = resolveFn("makefolder"),
-    }
-    local HAS_FILES_API = type(fileApi.writefile) == "function"
-        and type(fileApi.readfile) == "function"
-        and type(fileApi.isfile) == "function"
-        and type(fileApi.isfolder) == "function"
-        and type(fileApi.makefolder) == "function"
-
-    local state = {
-        bossEnabled = false,
-        coinsEnabled = false,
-        ciEnabled = false,
-        mtfEnabled = false,
-        managerEnabled = false,
-        classdEnabled = false,
-        internalEnabled = false,
-        bossKills = 0,
-        coins = 0,
-        killsCI = 0,
-        killsMTF = 0,
-        killsManager = 0,
-        killsClassD = 0,
-        killsInternal = 0,
-        bossDone = false,
-        coinsDone = false,
-        ciDone = false,
-        mtfDone = false,
-        managerDone = false,
-        classdDone = false,
-        internalDone = false,
-        bossReported = false,
-        coinsReported = false,
-        ciReported = false,
-        mtfReported = false,
-        managerReported = false,
-        classdReported = false,
-        internalReported = false,
-    }
-    local gui, hud = nil, nil
-    local menuLabels = {}
-    local changeListeners = {}
-    local conn = nil
-    local loaded = false
-    local dirty = false
-    local lastFlush = 0
-    local stopped = false
-    local buildGui, renderHud, renderMenu
-
-    local function num(v)
-        v = tonumber(v)
-        if not v or v ~= v or v < 0 then return 0 end
-        return v
-    end
-
-    local function loadState()
-        if loaded then return end
-        loaded = true
-        if not HAS_FILES_API then return end
-        pcall(function()
-            if not fileApi.isfolder(DIR) then fileApi.makefolder(DIR) end
-            if fileApi.isfile(FILE) then
-                local raw = fileApi.readfile(FILE)
-                if type(raw) == "string" and #raw > 0 then
-                    local data = HttpService:JSONDecode(raw)
-                    if type(data) == "table" then
-                        local legacyOn = data.enabled == true
-                        if data.bossEnabled == nil then
-                            state.bossEnabled = legacyOn
-                        else
-                            state.bossEnabled = data.bossEnabled == true
-                        end
-                        if data.coinsEnabled == nil then
-                            state.coinsEnabled = legacyOn
-                        else
-                            state.coinsEnabled = data.coinsEnabled == true
-                        end
-                        state.ciEnabled = data.ciEnabled == true
-                        state.mtfEnabled = data.mtfEnabled == true
-                        state.managerEnabled = data.managerEnabled == true
-                        state.classdEnabled = data.classdEnabled == true
-                        state.internalEnabled = data.internalEnabled == true
-                        state.bossKills = math.min(num(data.bossKills), DEFS.boss.target)
-                        state.coins = math.min(num(data.coins), DEFS.coins.target)
-                        state.killsCI = math.min(num(data.killsCI), DEFS.ci.target)
-                        state.killsMTF = math.min(num(data.killsMTF), DEFS.mtf.target)
-                        state.killsManager = math.min(num(data.killsManager), DEFS.manager.target)
-                        state.killsClassD = math.min(num(data.killsClassD), DEFS.classd.target)
-                        state.killsInternal = math.min(num(data.killsInternal), DEFS.internal.target)
-                        state.bossDone = data.bossDone == true
-                        state.coinsDone = data.coinsDone == true
-                        state.ciDone = data.ciDone == true
-                        state.mtfDone = data.mtfDone == true
-                        state.managerDone = data.managerDone == true
-                        state.classdDone = data.classdDone == true
-                        state.internalDone = data.internalDone == true
-                        -- Old saves without report flags count as already reported, so updates don't spam the channel.
-                        if data.bossReported == nil then
-                            state.bossReported = state.bossDone == true
-                        else
-                            state.bossReported = data.bossReported == true
-                        end
-                        if data.coinsReported == nil then
-                            state.coinsReported = state.coinsDone == true
-                        else
-                            state.coinsReported = data.coinsReported == true
-                        end
-                        if data.ciReported == nil then
-                            state.ciReported = state.ciDone == true
-                        else
-                            state.ciReported = data.ciReported == true
-                        end
-                        if data.mtfReported == nil then
-                            state.mtfReported = state.mtfDone == true
-                        else
-                            state.mtfReported = data.mtfReported == true
-                        end
-                        if data.managerReported == nil then
-                            state.managerReported = state.managerDone == true
-                        else
-                            state.managerReported = data.managerReported == true
-                        end
-                        if data.classdReported == nil then
-                            state.classdReported = state.classdDone == true
-                        else
-                            state.classdReported = data.classdReported == true
-                        end
-                        if data.internalReported == nil then
-                            state.internalReported = state.internalDone == true
-                        else
-                            state.internalReported = data.internalReported == true
-                        end
-                    end
-                end
-            end
-        end)
-        -- Restore progress/completion, never persisted run switches.
-        for _, key in ipairs(QUEST_ORDER) do
-            state[DEFS[key].enabled] = false
-        end
-    end
-
-    local function saveState(force)
-        if not HAS_FILES_API then return end
-        local now = os.clock()
-        if not force and now - lastFlush < 0.5 then
-            dirty = true
-            return
-        end
-        dirty = false
-        lastFlush = now
-        pcall(function()
-            if not fileApi.isfolder(DIR) then fileApi.makefolder(DIR) end
-            fileApi.writefile(FILE, HttpService:JSONEncode({
-                enabled = (state.bossEnabled or state.coinsEnabled or state.ciEnabled or state.mtfEnabled
-                    or state.managerEnabled or state.classdEnabled or state.internalEnabled) == true,
-                bossEnabled = state.bossEnabled == true,
-                coinsEnabled = state.coinsEnabled == true,
-                ciEnabled = state.ciEnabled == true,
-                mtfEnabled = state.mtfEnabled == true,
-                managerEnabled = state.managerEnabled == true,
-                classdEnabled = state.classdEnabled == true,
-                internalEnabled = state.internalEnabled == true,
-                bossKills = state.bossKills,
-                coins = state.coins,
-                killsCI = state.killsCI,
-                killsMTF = state.killsMTF,
-                killsManager = state.killsManager,
-                killsClassD = state.killsClassD,
-                killsInternal = state.killsInternal,
-                bossDone = state.bossDone == true,
-                coinsDone = state.coinsDone == true,
-                ciDone = state.ciDone == true,
-                mtfDone = state.mtfDone == true,
-                managerDone = state.managerDone == true,
-                classdDone = state.classdDone == true,
-                internalDone = state.internalDone == true,
-                bossReported = state.bossReported == true,
-                coinsReported = state.coinsReported == true,
-                ciReported = state.ciReported == true,
-                mtfReported = state.mtfReported == true,
-                managerReported = state.managerReported == true,
-                classdReported = state.classdReported == true,
-                internalReported = state.internalReported == true,
-            }))
-        end)
-    end
-
-    local function mergeFromBridge()
-        local changed = false
-        local bk = num(bridge.bossKills)
-        local bc = num(bridge.coins)
-        if bk > state.bossKills then state.bossKills = math.min(bk, DEFS.boss.target); changed = true end
-        if bc > state.coins then state.coins = math.min(bc, DEFS.coins.target); changed = true end
-        if not state.bossDone and state.bossKills >= DEFS.boss.target then
-            state.bossDone = true
-            state.bossReported = false
-            changed = true
-        end
-        if not state.coinsDone and state.coins >= DEFS.coins.target then
-            state.coinsDone = true
-            state.coinsReported = false
-            changed = true
-        end
-        -- Keep the bridge canonical: scripts only ever add to these totals.
-        if num(bridge.bossKills) < state.bossKills then bridge.bossKills = state.bossKills end
-        if num(bridge.coins) < state.coins then bridge.coins = state.coins end
-        if state.bossDone then bridge.bossDone = true end
-        if state.coinsDone then bridge.coinsDone = true end
-        return changed
-    end
-
-    --================ Embedded quest scripts ================
-    local function startBossScript()
-        if bridge.bossActive or bridge.bossLaunching then return end
-        bridge.bossLaunching = true
-        task.spawn(function()
-            local ok, err = pcall(function()
-                if type(QUEST_BOSS_SOURCE) ~= "string" or #QUEST_BOSS_SOURCE == 0 then
-                    error("embedded boss source is empty")
-                end
-                local ls = resolveFn("loadstring") or resolveFn("load")
-                if not ls then error("loadstring is not available in this executor") end
-                local fn, compErr = ls(QUEST_BOSS_SOURCE, "BysterQuestBoss")
-                if type(fn) ~= "function" then error("compile failed: " .. tostring(compErr)) end
-                fn()
-            end)
-            bridge.bossLaunching = false
-            if not ok then qlog("boss script: " .. tostring(err)) end
-        end)
-    end
-
-    local function stopBossScript()
-        if type(bridge.stopBoss) == "function" then pcall(bridge.stopBoss) end
-        if bridge.bossFolder then pcall(function() bridge.bossFolder:Destroy() end) end
-        if bridge.bossGui then pcall(function() bridge.bossGui:Destroy() end) end
-        bridge.bossFolder = nil
-        bridge.bossGui = nil
-        bridge.stopBoss = nil
-        bridge.bossActive = false
-        bridge.bossLaunching = false
-        pcall(function()
-            local ws = game:GetService("Workspace")
-            for _, child in ipairs(ws:GetChildren()) do
-                if type(child.Name) == "string" and (child.Name == "BossArenaPath" or string.sub(child.Name, 1, 14) == "BossArenaPath_") then
-                    child:Destroy()
-                end
-            end
-        end)
-    end
-
-    local function startCoinsScript()
-        if bridge.coinsActive or bridge.coinsLaunching then return end
-        bridge.coinsLaunching = true
-        task.spawn(function()
-            local ok, err = pcall(function()
-                if type(QUEST_COINS_SOURCE) ~= "string" or #QUEST_COINS_SOURCE == 0 then
-                    error("embedded coins source is empty")
-                end
-                local ls = resolveFn("loadstring") or resolveFn("load")
-                if not ls then error("loadstring is not available in this executor") end
-                local fn, compErr = ls(QUEST_COINS_SOURCE, "BysterQuestCoins")
-                if type(fn) ~= "function" then error("compile failed: " .. tostring(compErr)) end
-                fn()
-            end)
-            bridge.coinsLaunching = false
-            if not ok then qlog("coins script: " .. tostring(err)) end
-        end)
-    end
-
-    local function stopCoinsScript()
-        if type(bridge.stopCoins) == "function" then pcall(bridge.stopCoins) end
-        if bridge.coinsFolder then pcall(function() bridge.coinsFolder:Destroy() end) end
-        if bridge.coinsGui then pcall(function() bridge.coinsGui:Destroy() end) end
-        bridge.coinsFolder = nil
-        bridge.coinsGui = nil
-        bridge.stopCoins = nil
-        bridge.coinsActive = false
-        bridge.coinsLaunching = false
-    end
-
-    --================ Team kill tracking (shared kill-credit hook) ================
-    -- The main HUD kill watcher confirms the local player's hit (gun FireServer
-    -- hitPart, silent-aim shot records, or melee swing), then calls teamKillHook
-    -- with every team/rank hint it can find on the victim. Classify those hints
-    -- here so one credited kill only advances the matching quest.
-    local function normalizeTeam(name)
-        local s = tostring(name or ""):lower()
-        s = s:gsub("_", " ")
-        s = s:gsub("%s+", " ")
-        s = s:gsub("^%s+", ""):gsub("%s+$", "")
-        return s
-    end
-
-    local function classifyHint(text)
-        local n = normalizeTeam(text)
-        if n == "" then return nil end
-        if string.find(n, "intelligence", 1, true) then return "internal" end
-        if n == "manager" or string.find(n, "administrative", 1, true) then return "manager" end
-        if string.find(n, "class[%s%-]*d") then return "classd" end
-        if string.find(n, "chaos", 1, true) or string.find(n, "insurgen", 1, true) then return "ci" end
-        if string.find(n, "task force", 1, true) or string.find(n, "mtf", 1, true) then return "mtf" end
-        return nil
-    end
-
-    local function classifyTeam(hints)
-        if type(hints) == "table" then
-            for _, h in ipairs(hints) do
-                local kind = classifyHint(h)
-                if kind then return kind end
-            end
-            return nil
-        end
-        return classifyHint(hints)
-    end
-
-    local function questEnabledFor(kind)
-        local def = DEFS[kind]
-        if not def or not def.enabled then return false end
-        return state[def.enabled] == true
-    end
-
-    local function completeTeamQuest(kind)
-        local def = DEFS[kind]
-        if not def then return false end
-        local changed = false
-        local v = math.min(state[def.value] + 1, def.target)
-        if v ~= state[def.value] then
-            state[def.value] = v
-            changed = true
-        end
-        if not state[def.done] and state[def.value] >= def.target then
-            state[def.done] = true
-            state[def.reported] = false
-            changed = true
-        end
-        if changed then
-            bridge[def.value] = state[def.value]
-        end
-        return changed
-    end
-
-    local function handleTeamKill(hints)
-        local kind = classifyTeam(hints)
-        if not kind or not questEnabledFor(kind) then return end
-        if completeTeamQuest(kind) then
-            saveState(false)
-            renderHud()
-            renderMenu()
-        end
-    end
-
-    local killHookInstalled = false
-    local prevTeamKillHook = nil
-
-    local function startKillWatchers()
-        if killHookInstalled then return end
-        killHookInstalled = true
-        prevTeamKillHook = teamKillHook
-        teamKillHook = handleTeamKill
-    end
-
-    local function stopKillWatchers()
-        if not killHookInstalled then return end
-        killHookInstalled = false
-        if teamKillHook == handleTeamKill then
-            teamKillHook = prevTeamKillHook
-        end
-        prevTeamKillHook = nil
-    end
-
-    local function updateWatchers()
-        local anyTeamQuest = state.ciEnabled or state.mtfEnabled or state.managerEnabled
-            or state.classdEnabled or state.internalEnabled
-        if anyTeamQuest then
-            startKillWatchers()
-        else
-            stopKillWatchers()
-        end
-    end
-    --================ HUD ================
-    function buildGui()
-        if gui and gui.Parent then return gui end
-        local g = newScreenGui(2147483600)
-        if not g then return nil end
-        gui = g
-        local function mk(className, props, parent)
-            local inst = Instance.new(className)
-            for k, v in pairs(props or {}) do inst[k] = v end
-            inst.Parent = parent
-            return inst
-        end
-        local root = mk("Frame", {
-            Name = "BysterQuestsHUD",
-            AnchorPoint = Vector2.new(1, 0),
-            Position = UDim2.new(1, -16, 0, 16),
-            Size = UDim2.new(0, 320, 0, 77),
-            BackgroundColor3 = Color3.fromRGB(24, 16, 27),
-            BackgroundTransparency = 0.12,
-            BorderSizePixel = 0,
-        }, g)
-        mk("UICorner", { CornerRadius = UDim.new(0, 10) }, root)
-        mk("UIStroke", { Color = ACCENT, Transparency = 0.35, Thickness = 1 }, root)
-        mk("TextLabel", {
-            Position = UDim2.new(0, 12, 0, 7),
-            Size = UDim2.new(1, -24, 0, 14),
-            BackgroundTransparency = 1,
-            Font = Enum.Font.GothamBold,
-            Text = "QUESTS",
-            TextSize = 11,
-            TextColor3 = ACCENT,
-            TextXAlignment = Enum.TextXAlignment.Left,
-        }, root)
-
-        local function cardAt()
-            local card = mk("Frame", {
-                Position = UDim2.new(0, 10, 0, 25),
-                Size = UDim2.new(1, -20, 0, 44),
-                BackgroundColor3 = Color3.fromRGB(40, 28, 46),
-                BackgroundTransparency = 0.15,
-                BorderSizePixel = 0,
-            }, root)
-            mk("UICorner", { CornerRadius = UDim.new(0, 8) }, card)
-            local name = mk("TextLabel", {
-                Position = UDim2.new(0, 10, 0, 4),
-                Size = UDim2.new(1, -82, 0, 15),
-                BackgroundTransparency = 1,
-                Font = Enum.Font.GothamBold,
-                Text = "",
-                TextSize = 12,
-                TextColor3 = CARD_TEXT,
-                TextXAlignment = Enum.TextXAlignment.Left,
-                TextTruncate = Enum.TextTruncate.AtEnd,
-            }, card)
-            local prog = mk("TextLabel", {
-                Position = UDim2.new(1, -78, 0, 4),
-                Size = UDim2.new(0, 68, 0, 15),
-                BackgroundTransparency = 1,
-                Font = Enum.Font.GothamBold,
-                Text = "",
-                TextSize = 12,
-                TextColor3 = CARD_TEXT,
-                TextXAlignment = Enum.TextXAlignment.Right,
-            }, card)
-            local status = mk("TextLabel", {
-                Position = UDim2.new(0, 10, 0, 20),
-                Size = UDim2.new(0.6, -10, 0, 12),
-                BackgroundTransparency = 1,
-                Font = Enum.Font.Gotham,
-                Text = "",
-                TextSize = 10,
-                TextColor3 = MUTED,
-                TextXAlignment = Enum.TextXAlignment.Left,
-            }, card)
-            local track = mk("Frame", {
-                Position = UDim2.new(1, -88, 0, 25),
-                Size = UDim2.new(0, 78, 0, 4),
-                BackgroundColor3 = Color3.fromRGB(78, 58, 86),
-                BorderSizePixel = 0,
-            }, card)
-            mk("UICorner", { CornerRadius = UDim.new(0, 2) }, track)
-            local fill = mk("Frame", {
-                Size = UDim2.new(0, 0, 1, 0),
-                BackgroundColor3 = ACCENT,
-                BorderSizePixel = 0,
-            }, track)
-            mk("UICorner", { CornerRadius = UDim.new(0, 2) }, fill)
-            return { card = card, name = name, prog = prog, status = status, fill = fill }
-        end
-
-        hud = { root = root, cards = {} }
-        for _, key in ipairs(QUEST_ORDER) do
-            local def = DEFS[key]
-            local card = cardAt()
-            card.name.Text = def.title
-            hud.cards[key] = card
-        end
-        return gui
-    end
-
-    function renderHud()
-        local anyVisible = false
-        for _, key in ipairs(QUEST_ORDER) do
-            if state[DEFS[key].enabled] then anyVisible = true; break end
-        end
-        if not anyVisible then
-            if gui then gui.Enabled = false end
-            return
-        end
-        if not gui then buildGui() end
-        if not gui then return end
-        gui.Enabled = true
-        if not hud then return end
-        local y = 25
-        for _, key in ipairs(QUEST_ORDER) do
-            local def = DEFS[key]
-            local card = hud.cards[key]
-            if card then
-                local shown = state[def.enabled] == true
-                card.card.Visible = shown
-                if shown then
-                    local v = math.min(state[def.value], def.target)
-                    local done = state[def.done] == true
-                    card.card.Position = UDim2.new(0, 10, 0, y)
-                    y = y + 48
-                    card.name.Text = def.title
-                    card.prog.Text = string.format("%d/%d", v, def.target)
-                    card.status.Text = done and "COMPLETED" or "IN PROGRESS"
-                    card.status.TextColor3 = done and DONE or MUTED
-                    card.fill.Size = UDim2.new(v / def.target, 0, 1, 0)
-                    card.fill.BackgroundColor3 = done and DONE or ACCENT
-                end
-            end
-        end
-        hud.root.Size = UDim2.new(0, 320, 0, 25 + (y - 25) + 7)
-    end
-
-    function renderMenu()
-        for _, key in ipairs(QUEST_ORDER) do
-            local def = DEFS[key]
-            local label = menuLabels[key]
-            if label and type(label.SetText) == "function" then
-                if not state[def.enabled] then
-                    label:SetText(string.format("%s\n0/%d - Locked (toggle is off)", def.title, def.target))
-                else
-                    local v = math.min(state[def.value], def.target)
-                    local done = state[def.done] == true
-                    label:SetText(string.format("%s\n%d/%d - %s", def.title, v, def.target, done and "Completed" or "In progress"))
-                end
-            end
-        end
-        for _, rec in ipairs(changeListeners) do
-            pcall(rec.fn)
-        end
-    end
-
-    --================ Discord webhook reports ================
-    local webhookFn, webhookFnChecked = nil, false
-    local function getWebhookRequestFn()
-        if webhookFnChecked then return webhookFn end
-        webhookFnChecked = true
-        local fn = resolveFn("request") or resolveFn("http_request")
-        if not fn then
-            local ok, synTbl = pcall(function() return env.syn end)
-            if ok and type(synTbl) == "table" and type(synTbl.request) == "function" then
-                fn = synTbl.request
-            end
-        end
-        if not fn then
-            local ok, httpTbl = pcall(function() return env.http end)
-            if ok and type(httpTbl) == "table" and type(httpTbl.request) == "function" then
-                fn = httpTbl.request
-            end
-        end
-        webhookFn = fn
-        return fn
-    end
-
-    local function questAuthor()
-        local player = LP
-        if not player then return "Unknown player" end
-        local name = tostring(player.Name or "Unknown")
-        local disp = tostring(player.DisplayName or name)
-        if disp ~= "" and disp ~= name then
-            return string.format("**%s** (@%s)", disp, name)
-        end
-        return "**@" .. name .. "**"
-    end
-
-    local function sendQuestWebhook(kind)
-        local fn = getWebhookRequestFn()
-        if not fn then
-            qlog("webhook skipped: no HTTP request function")
-            return true
-        end
-        local def = DEFS[kind]
-        if not def then return true end
-        local payload = {
-            username = WEBHOOK_NAME,
-            content = string.format("%s completed quest: **%s**", questAuthor(), def.title),
-            allowed_mentions = { parse = {} },
-        }
-        local okBody, body = pcall(function() return HttpService:JSONEncode(payload) end)
-        if not okBody then return false end
-        local ok, res = pcall(fn, {
-            Url = QUEST_WEBHOOK_URL,
-            Method = "POST",
-            Headers = { ["Content-Type"] = "application/json" },
-            Body = body,
-        })
-        if not ok then
-            qlog("webhook error: " .. tostring(res))
-            return false
-        end
-        local status = nil
-        if type(res) == "table" then status = res.StatusCode or res.status end
-        local good = (type(status) == "number" and status >= 200 and status < 300)
-            or (type(res) == "table" and res.Success == true)
-        if not good then
-            qlog("webhook failed: status=" .. tostring(status))
-        end
-        return good
-    end
-
-    local reportNextAt = { boss = 0, coins = 0, ci = 0, mtf = 0, manager = 0, classd = 0, internal = 0 }
-    local reportBusy = { boss = false, coins = false, ci = false, mtf = false, manager = false, classd = false, internal = false }
-
-    local function tickReports()
-        local now = os.clock()
-        local function handle(kind, done, enabled, reportedKey)
-            if not done or state[reportedKey] then return end
-            if not enabled then
-                -- Quest completed outside its active state: stay silent.
-                state[reportedKey] = true
-                saveState(true)
-                return
-            end
-            if reportBusy[kind] or now < reportNextAt[kind] then return end
-            reportBusy[kind] = true
-            task.spawn(function()
-                local ok = sendQuestWebhook(kind)
-                reportBusy[kind] = false
-                if ok then
-                    state[reportedKey] = true
-                    saveState(true)
-                else
-                    reportNextAt[kind] = os.clock() + 20
-                end
-            end)
-        end
-        for _, kind in ipairs(QUEST_ORDER) do
-            local def = DEFS[kind]
-            handle(kind, state[def.done], state[def.enabled], def.reported)
-        end
-    end
-
-    local api = {}
-
-    local function setEnabled(key, v)
-        loadState()
-        local def = DEFS[key]
-        if not def then return end
-        state[def.enabled] = v == true
-        if type(Config) == "table" and type(Config.quests) == "table" then
-            Config.quests[def.enabled] = state[def.enabled]
-        end
-        if key == "boss" then
-            if state.bossEnabled then startBossScript() else stopBossScript() end
-        elseif key == "coins" then
-            if state.coinsEnabled then startCoinsScript() else stopCoinsScript() end
-        end
-        updateWatchers()
-        if state.ciEnabled or state.mtfEnabled or state.managerEnabled or state.classdEnabled or state.internalEnabled then
-            if gui then gui.Enabled = true end
-        end
-        renderHud()
-        renderMenu()
-        saveState(true)
-        tickReports()
-        if v == true then api.start() end
-    end
-
-    function api.isBossEnabled() loadState(); return state.bossEnabled == true end
-    function api.isCoinsEnabled() loadState(); return state.coinsEnabled == true end
-    function api.isCIEnabled() loadState(); return state.ciEnabled == true end
-    function api.isMTFEnabled() loadState(); return state.mtfEnabled == true end
-    function api.isManagerEnabled() loadState(); return state.managerEnabled == true end
-    function api.isClassDEnabled() loadState(); return state.classdEnabled == true end
-    function api.isInternalEnabled() loadState(); return state.internalEnabled == true end
-
-    function api.status()
-        loadState()
-        local doneCount = 0
-        local quests = {}
-        for _, key in ipairs(QUEST_ORDER) do
-            local def = DEFS[key]
-            local value = math.min(num(state[def.value]), def.target)
-            local done = state[def.done] == true
-            if done then doneCount += 1 end
-            quests[#quests + 1] = {
-                key = key,
-                title = def.title,
-                value = value,
-                target = def.target,
-                done = done,
-                enabled = state[def.enabled] == true,
-            }
-        end
-        return {
-            allComplete = doneCount == #QUEST_ORDER,
-            doneCount = doneCount,
-            total = #QUEST_ORDER,
-            quests = quests,
-        }
-    end
-
-    function api.allComplete()
-        loadState()
-        for _, key in ipairs(QUEST_ORDER) do
-            if state[DEFS[key].done] ~= true then return false end
-        end
-        return true
-    end
-
-    function api.onChange(fn)
-        if type(fn) ~= "function" then return function() end end
-        local rec = { fn = fn }
-        changeListeners[#changeListeners + 1] = rec
-        return function()
-            local idx = table.find(changeListeners, rec)
-            if idx then table.remove(changeListeners, idx) end
-        end
-    end
-
-    function api.setBossEnabled(v) setEnabled("boss", v) end
-    function api.setCoinsEnabled(v) setEnabled("coins", v) end
-    function api.setCIEnabled(v) setEnabled("ci", v) end
-    function api.setMTFEnabled(v) setEnabled("mtf", v) end
-    function api.setManagerEnabled(v) setEnabled("manager", v) end
-    function api.setClassDEnabled(v) setEnabled("classd", v) end
-    function api.setInternalEnabled(v) setEnabled("internal", v) end
-
-    function api.bindMenu(labels)
-        menuLabels = labels or {}
-        renderMenu()
-    end
-
-    function api.start()
-        loadState()
-        if not (state.bossEnabled or state.coinsEnabled or state.ciEnabled or state.mtfEnabled
-            or state.managerEnabled or state.classdEnabled or state.internalEnabled) then
-            renderMenu()
-            return
-        end
-        mergeFromBridge()
-        if state.bossEnabled or state.coinsEnabled or state.ciEnabled or state.mtfEnabled
-            or state.managerEnabled or state.classdEnabled or state.internalEnabled then
-            buildGui()
-        end
-        updateWatchers()
-        renderHud()
-        renderMenu()
-        saveState(true)
-        if state.bossEnabled then startBossScript() end
-        if state.coinsEnabled then startCoinsScript() end
-        tickReports()
-        if not conn then
-            conn = RunService.Heartbeat:Connect(function()
-                if stopped then return end
-                local changed = mergeFromBridge()
-                if changed then
-                    saveState(false)
-                    renderHud()
-                    renderMenu()
-                end
-                tickReports()
-                if dirty and os.clock() - lastFlush >= 0.5 then saveState(true) end
-            end)
-        end
-    end
-
-    function api.reset()
-        loadState()
-        for _, key in ipairs(QUEST_ORDER) do
-            local def = DEFS[key]
-            state[def.value] = 0
-            state[def.done] = false
-            state[def.reported] = false
-            reportNextAt[key] = 0
-        end
-        bridge.bossKills, bridge.coins = 0, 0
-        bridge.bossDone, bridge.coinsDone = false, false
-        renderHud()
-        renderMenu()
-        saveState(true)
-    end
-
-    function api.destroy()
-        stopped = true
-        if conn then pcall(function() conn:Disconnect() end) conn = nil end
-        stopKillWatchers()
-        stopBossScript()
-        stopCoinsScript()
-        saveState(true)
-        if gui then pcall(function() gui:Destroy() end) end
-        gui, hud = nil, nil
-        menuLabels = {}
-        table.clear(changeListeners)
-    end
-
-    return api
-end)()
-
---==============================================================
 -- Byster Skins (compact) - embedded into the Locked page
 -- Catalog search + live 3D preview + local overlay wear + own hair hide.
 -- Shares BysterFX/skins.json with the standalone Byster Skins script.
@@ -28493,7 +21011,7 @@ local function loadSaved()
     end)
 end
 
-local startupSaved = nil -- Saved outfits are applied only by the Load saved action.
+local startupSaved = readSaved()
 local pendingWear = false
 if startupSaved then
     mergeNames(startupSaved.names)
@@ -29738,13 +22256,27 @@ local Debris = game:GetService("Debris")
 local LP = Players.LocalPlayer
 
 local CROUCH_KEY = Enum.KeyCode.LeftControl
+local MIKU_WEAPON_POSE = {
+    gunVisualScale = 0.65, -- Authored third-person size; original Tool stays full-size.
+    gripFraction = 0.40, gripFallback = 0.10,
+    gripInset = Vector3.new(0, 0.010, 0.075),
+    idleDrop = 0.88, idleForward = 0.18, idleOut = 0.025,
+    aimForward = 0.70, aimUp = 0.10, aimSide = 0.32,
+    supportOffset = Vector3.new(-0.055, -0.025, -0.060),
+    aimRightBend = math.rad(24), aimLeftBend = math.rad(12), stanceYaw = math.rad(-16),
+    headRoll = math.rad(-20), headPitch = math.rad(-7), headYaw = math.rad(-6),
+    transitionRate = 15, geometryGap = 0.18,
+    aimFrequency = 20, recoilFrequency = 25, pushFrequency = 19,
+    recoilImpulse = Vector3.new(7.2, 0.35, -0.30), pushImpulse = Vector3.new(0.015, 0.24, 1.05),
+    reloadDuration = 1.55, slideTravel = 0.055,
+}
 local OFFSET_Y = 0.4
 local BASE_C0 = CFrame.new(0, OFFSET_Y, 0)
 
 local MODELS = {
     { name = "Tung Tung Tung Sahur", mesh = "rbxassetid://82464974337955", texture = "rbxassetid://105445253181063", scale = 6.5 },
     { name = "Hatsune Miku", model = "rbxassetid://119461966878653", miku = true },
-    { name = "Oguri Cap", model = "rbxassetid://12076534889" },
+    { name = "Kasane Teto", model = "rbxassetid://120921221204468", humanoidMotion = true, assetYaw = 180, rigidHead = "teto" },
     { name = "Tralalero Tralala", mesh = "rbxassetid://128007457632934", texture = "rbxassetid://127060086314623", scale = 1.1 },
     { name = "Ballerina Cappuccina", mesh = "rbxassetid://129699286093240", texture = "rbxassetid://107330182309274", scale = 1.1 },
     { name = "Bombardiro Crocodilo", mesh = "rbxassetid://86877860662335", texture = "rbxassetid://103841085952379", scale = 1.1 },
@@ -29782,9 +22314,15 @@ local MODELS = {
     { name = "Turbo Snail", mesh = "rbxassetid://87231386845660", texture = "rbxassetid://116108816013698", scale = 1.1 },
     { name = "Sir Potato", mesh = "rbxassetid://90686633870496", texture = "rbxassetid://127355178261470", scale = 1.1 },
     { name = "Bongo Raccoon", mesh = "rbxassetid://102800670392998", texture = "rbxassetid://131797755482354", scale = 1.1 },
+    -- Keep incomplete candidates visible so their actual rig can be dumped.
+    { name = "Ayano Aishi", model = "rbxassetid://129495522982773", humanoidMotion = true, requireBoneRig = true, allowIncompleteRig = true, rigSchema = "ayano" },
+    { name = "Akita Neru", model = "rbxassetid://78134355591174", humanoidMotion = true, requireBoneRig = true, allowIncompleteRig = true },
 }
 
 local currentIndex = 1
+local function usesHumanoidMotion(def)
+    return def ~= nil and (def.miku == true or def.humanoidMotion == true)
+end
 local modelScale = MODELS[currentIndex].scale
 local REFERENCE_MESH = MODELS[1].mesh
 local REFERENCE_SCALE = 6.5
@@ -29804,6 +22342,13 @@ local charDescConn = nil
 local hideScheduled = false
 local lastHide = 0
 local assetRuntime = nil
+local modelRigReports = {}
+for _, def in ipairs(MODELS) do
+    if def.requireBoneRig then
+        modelRigReports[def.model] = {name = def.name, asset = def.model, state = "unverified",
+            reason = "Select this candidate to inspect its actual Roblox Bone hierarchy"}
+    end
+end
 
 local function notify(text)
     pcall(function()
@@ -29901,6 +22446,8 @@ local function clearModels()
         for _, obj in ipairs(Workspace:GetDescendants()) do
             if obj.Name == "SahuraModel" and obj:IsA("Model") then
                 obj:Destroy()
+            elseif obj.Name == 'SahuraWeaponVisuals' and obj:IsA('Folder') then
+                obj:Destroy()
             end
         end
     end)
@@ -29970,7 +22517,8 @@ local function saveOriginal(character)
     savedCharacter = character
 
     for _, v in ipairs(character:GetDescendants()) do
-        if not isOwnModel(v) and (v:IsA("BasePart") or v:IsA("Decal") or v:IsA("Texture") or v:IsA("SpecialMesh"))
+        if not isOwnModel(v) and not v:FindFirstAncestorOfClass("Tool")
+            and (v:IsA("BasePart") or v:IsA("Decal") or v:IsA("Texture") or v:IsA("SpecialMesh"))
             and v.Name ~= "HumanoidRootPart" then
             hidePart(v, savedProps)
         end
@@ -29990,15 +22538,28 @@ local function saveOriginal(character)
     end
 end
 
+local function refreshHiddenAppearance()
+    for obj in pairs(savedProps) do
+        if obj and obj.Parent then hidePart(obj, savedProps) end
+    end
+end
+
 local function hideCharacter()
     local char = LP.Character
     if not char then return end
 
-    for obj in pairs(savedProps) do
-        if obj and obj.Parent then
-            hidePart(obj, savedProps)
+    -- Equipment can add a visible gun model beside Tool after the initial
+    -- character snapshot. Include those late additions, not just old keys.
+    if usesHumanoidMotion(MODELS[currentIndex]) then
+        for _, obj in ipairs(char:GetDescendants()) do
+            if not isOwnModel(obj) and not obj:FindFirstAncestorOfClass('Tool')
+                and obj.Name ~= 'HumanoidRootPart' then
+                hidePart(obj, savedProps)
+            end
         end
     end
+
+    refreshHiddenAppearance()
 
     for _, obj in ipairs(char:GetChildren()) do
         if not isOwnModel(obj) and isHairAccessory(obj) then
@@ -30013,8 +22574,10 @@ local function hideCharacter()
             local own = tag and (tag.Value == LP or tag.Value == char
                 or tostring(tag.Value):lower() == LP.Name:lower())
             if own and not isOwnModel(obj) then
+                -- Gun props can be children of an Arm-named morph. Hiding
+                -- appearance does not prevent reading its animation pose.
                 local nm = obj.Name:lower()
-                if not (nm:find("leg") or nm:find("arm") or nm:find("torso") or nm:find("foot")) then
+                if usesHumanoidMotion(MODELS[currentIndex]) or not (nm:find('leg') or nm:find('arm') or nm:find('torso') or nm:find('foot')) then
                     hideDescendants(obj, savedProps)
                 end
             end
@@ -30106,17 +22669,16 @@ local ASSET_ANIM_DEFAULTS = {
     idleSway = 0.06,
 }
 
+local HUMANOID_ANIM_PROFILE = {
+    runFreq = 11.78, legSwing = 36, armSwing = 32, lean = 17,
+    bounce = 0.12, sway = 0.08, roll = 0.045, twist = 0.09,
+    landSquash = 0.10, airArm = 36, idleSway = 0.03,
+}
 local ASSET_ANIM_PROFILES = {
-    ["rbxassetid://119461966878653"] = {
-        runFreq = 11.78, legSwing = 36, armSwing = 32, lean = 17,
-        bounce = 0.12, sway = 0.08, roll = 0.045, twist = 0.09,
-        landSquash = 0.10, airArm = 36, idleSway = 0.03,
-    },
-    ["rbxassetid://12076534889"] = {
-        runFreq = 11, legSwing = 34, armSwing = 40, lean = 10,
-        bounce = 0.15, sway = 0.10, roll = 0.05, twist = 0.07,
-        landSquash = 0.22, airArm = 52, idleSway = 0.05,
-    },
+    ["rbxassetid://119461966878653"] = HUMANOID_ANIM_PROFILE,
+    ["rbxassetid://120921221204468"] = HUMANOID_ANIM_PROFILE,
+    ["rbxassetid://129495522982773"] = HUMANOID_ANIM_PROFILE,
+    ["rbxassetid://78134355591174"] = HUMANOID_ANIM_PROFILE,
 }
 
 local CORE_WORDS = {"hair","head","face","eye","bangs","twintail","twin_tail","ponytail","torso","body","chest","waist","hip","skirt","dress","ribbon","necktie","collar","jacket","coat","tail"}
@@ -30223,6 +22785,53 @@ local function findMikuHair(entries, H)
     return tails
 end
 
+local function secondaryBoneKind(name)
+    name = name:lower()
+    if containsAny(name, {'hair','bang','髪','髮','волос'}) then return 'hair' end
+    if containsAny(name, {'tail','尻尾','しっぽ','хвост'}) then return 'tail' end
+    if name:match('^ear') or name:match('[%s_%.:%-]ear') or name:match('^[lr]ear')
+        or containsAny(name, {'leftear','rightear','耳','ухо'}) then return 'ear' end
+end
+
+-- Unlike Miku's geometric twintail detector, named secondary branches may
+-- start at the head or hips, remain central, and split into several strands.
+local function findHumanoidSecondary(entries, def)
+    local tails, kinds = {}, {}
+    for _, e in ipairs(entries) do
+        local name = e.bone.Name:lower()
+        kinds[e] = secondaryBoneKind(name)
+        if def and def.rigSchema == "ayano" then
+            if e.host and e.host.Name == "BD_Ayano_Hair" then kinds[e] = "hair"
+            elseif name == "tail_of_eye_left" or name == "tail_of_eye_right" then kinds[e] = nil end
+        end
+    end
+    local function addBranch(root, kind, depth, side)
+        local tail = {root=root,chain={},kind=kind,side=side,strength=1/(depth+1)}
+        local e = root
+        while e do
+            e.hair = true
+            table.insert(tail.chain,e)
+            if #e.children ~= 1 then break end
+            e = e.children[1]
+        end
+        if def and def.rigSchema == "ayano" and root.bone.Name == "hair" then tail.strength = 0 end
+        table.insert(tails,tail)
+        for _, child in ipairs(e.children) do addBranch(child,kind,depth+1,side) end
+    end
+    for _, e in ipairs(entries) do
+        local kind = kinds[e]
+        if kind then
+            local parent, nested = e.parent, false
+            while parent do
+                if kinds[parent] then nested = true; break end
+                parent = parent.parent
+            end
+            if not nested then addBranch(e,kind,0,math.sign(e.pos.X)) end
+        end
+    end
+    return tails
+end
+
 local function alignDown(delta)
     local u = delta.Unit
     local axis = u:Cross(Vector3.new(0, -1, 0))
@@ -30309,15 +22918,73 @@ local function fitMikuLimbs(rig, H)
     end
 end
 
+-- Exact names observed in the Ayano capture; roll/helper links remain in the FK chain.
+local function fitNamedHumanoid(rig)
+    local trees = {}
+    for _, entry in ipairs(rig.bones) do
+        local root = entry
+        while root.parent do root = root.parent end
+        local tree = trees[root] or {}
+        trees[root] = tree
+        local name = entry.bone.Name
+        if tree[name] == nil then tree[name] = entry else tree[name] = false end
+    end
+    local function below(entry, ancestor)
+        local parent = entry and entry.parent
+        while parent do
+            if parent == ancestor then return true end
+            parent = parent.parent
+        end
+        return false
+    end
+    local specs = {
+        {"armL", "LeftArm", "LeftForeArm", "LeftHand", "LeftShoulder", -1, false},
+        {"armR", "RightArm", "RightForeArm", "RightHand", "RightShoulder", 1, false},
+        {"legL", "LeftUpLeg", "LeftLeg", "LeftFoot", false, -1, true},
+        {"legR", "RightUpLeg", "RightLeg", "RightFoot", false, 1, true},
+    }
+    local matches = {}
+    for _, tree in pairs(trees) do
+        local groups, limbs = {}, {}
+        for _, spec in ipairs(specs) do
+            local a, b, c = tree[spec[2]], tree[spec[3]], tree[spec[4]]
+            if a and b and c and not a.hair and not b.hair and not c.hair and below(b, a) and below(c, b) then
+                local upper, lower = b.pos - a.pos, c.pos - b.pos
+                if upper.Magnitude > 0.0001 and lower.Magnitude > 0.0001 then
+                    local shoulder = spec[5] and tree[spec[5]]
+                    if shoulder and not below(a, shoulder) then shoulder = nil end
+                    local g = {key = spec[1], boneEntry = a, mid = b, tip = c, side = spec[6], leg = spec[7],
+                        pivot = a.pos, lower = 0, shoulder = shoulder,
+                        upperRest = alignDown(upper), lowerRest = alignDown(lower)}
+                    groups[g.key] = g
+                    limbs[#limbs + 1] = g
+                end
+            end
+        end
+        if #limbs == 4 and tree.Neck and tree.Head and below(tree.Head, tree.Neck) then
+            matches[#matches + 1] = {groups = groups, limbs = limbs, tree = tree}
+        end
+    end
+    if #matches ~= 1 then return false end
+    for _, entry in ipairs(rig.bones) do entry.bone.Transform = CFrame.identity end
+    local match = matches[1]
+    rig.groups, rig.limbs, rig.schema = match.groups, match.limbs, "ayano"
+    rig.namedNeck, rig.namedHead, rig.namedSpine = match.tree.Neck, match.tree.Head, match.tree.Spine
+    return true
+end
+
 -- Align the palm to the forearm in bind space, without rolling the fingers.
 local function setupMikuWrist(g)
     local axis = (g.tip.pos - g.mid.pos).Unit
     local palm = Vector3.zero
+    local knuckles, knuckleCount = Vector3.zero, 0
     for _, child in ipairs(g.tip.children) do
         local d = child.pos - g.tip.pos
         if d.Magnitude > 0.01 * g.lowerLength and d.Magnitude < 0.8 * g.lowerLength
             and not containsAny(child.bone.Name:lower(), {'thumb','親指','sleeve','cuff','袖','twist'}) then
             palm += d.Unit
+            knuckles += d
+            knuckleCount += 1
         end
     end
     local correction = CFrame.identity
@@ -30329,9 +22996,39 @@ local function setupMikuWrist(g)
     end
     local axes = g.tip.rest.Rotation
     g.palm = axes:Inverse() * correction * axes
+    -- The bone is at the wrist, not at the centre of a Roblox hand/arm.
+    -- Place the grip inside the wrist-to-knuckle span of this imported rig.
+    g.gripOffset = axes:VectorToObjectSpace(knuckleCount > 0 and knuckles / knuckleCount * MIKU_WEAPON_POSE.gripFraction
+        or axis * g.lowerLength * MIKU_WEAPON_POSE.gripFallback)
+    local up = -axis
+    local right = Vector3.xAxis - up * up.X
+    if right.Magnitude < 1e-5 then right = Vector3.zAxis - up * up.Z end
+    right = right.Unit
+    local handRest = CFrame.fromMatrix(Vector3.zero, right, up, right:Cross(up))
+    g.handBasis = (axes * g.palm):Inverse() * handRest
     g.wristAxis = axes:VectorToObjectSpace(axis) * g.lowerLength
     g.elbowFrame = CFrame.new(g.mid.pos)
     g.sleeveRoots = {}
+    g.fingers = {}
+    for _, child in ipairs(g.tip.children) do
+        local name = child.bone.Name:lower()
+        local thumb = containsAny(name, {'thumb', '親指'})
+        local finger = thumb or containsAny(name, {'index', 'middle', 'ring', 'pinky', 'little', 'finger', '人指', '中指', '薬指', '小指'})
+        if finger and not containsAny(name, {'twist', 'helper', 'sleeve', 'cuff'}) then
+            local entry, depth = child, 0
+            while entry and depth < 3 do
+                local following = entry.children[1]
+                local direction = following and (following.pos - entry.pos) or (entry.pos - g.tip.pos)
+                local normal = handRest.LookVector * g.side
+                local bendAxis = direction.Magnitude > 1e-5 and direction.Unit:Cross(normal) or Vector3.zero
+                if bendAxis.Magnitude > 1e-5 then
+                    table.insert(g.fingers, {entry = entry, axis = entry.rest:VectorToObjectSpace(bendAxis.Unit),
+                        thumb = thumb, trigger = containsAny(name, {'index', '人指'}), depth = depth})
+                end
+                entry, depth = following, depth + 1
+            end
+        end
+    end
 end
 
 -- Some imported sleeves split from the arm above the elbow. Identify a
@@ -30367,7 +23064,7 @@ local function findSleeveRoots(g, protected)
 end
 
 local function setupMikuMotion(rig, H)
-    rig.cloth = {}
+    rig.cloth, rig.spines = {}, {}
     local protected = {}
     local arms, upperBody, lowerBody = {}, {}, {}
     for _, g in ipairs(rig.limbs) do
@@ -30419,7 +23116,7 @@ local function setupMikuMotion(rig, H)
                 kinds[e] = 'sleeve'
             elseif containsAny(name, {'jacket','coat','shirt','blouse','parka','hoodie','上着','シャツ','корсаж'}) then
                 kinds[e] = 'jacket'
-            elseif containsAny(name, {'skirt','hemline','スカート','裙','裾','dress'}) then
+            elseif containsAny(name, {'skirt','skart','hemline','スカート','裙','裾','dress'}) then
                 kinds[e] = 'hem'
             elseif containsAny(name, {'necktie','ネクタイ','领带','領帶'}) or name:match('^tie') then
                 kinds[e] = 'tie'
@@ -30435,7 +23132,12 @@ local function setupMikuMotion(rig, H)
             end
         end
     end
-    for _, e in pairs(torso) do kinds[e] = 'spine' end
+    if rig.namedSpine then
+        local root = rig.namedSpine
+        while root.parent do root = root.parent end
+        torso[root] = rig.namedSpine
+    end
+    for _, e in pairs(torso) do kinds[e] = 'spine'; table.insert(rig.spines, e) end
     for e, kind in pairs(kinds) do
         local depth, parent = 0, e.parent
         while parent and kinds[parent] == kind do
@@ -30451,6 +23153,95 @@ local function setupMikuMotion(rig, H)
             wristChild = wristChild, bind = bind, inverse = bind and bind:Inverse(),
             arm = arm, cuff = isCuff, depth = depth, weight = 0.46 ^ depth, angle = Vector3.zero, speed = Vector3.zero})
     end
+    rig.heads = {}
+    local heads = {}
+    for _, e in ipairs(rig.bones) do
+        local name = e.bone.Name:lower()
+        local neck = containsAny(name, {'neck', '首', 'шея'})
+        local head = containsAny(name, {'head', '頭', 'голов'})
+        local namedHead = name == 'head' or name:match('[%s_%.:%-]head$') or name == '頭' or name == 'голова'
+        local decorative = containsAny(e.bone.Name:lower(), {'hair','tail','twintail','ponytail','headphone','necklace','iktarget','twist'})
+        -- Neck positions vary with mesh bounds (especially long hair). Never
+        -- select a shared arm ancestor: that would tilt the entire upper body.
+        if not e.hair and not decorative and not upperBody[e]
+            and ((rig.preferHeadBone and namedHead)
+                or (math.abs(e.pos.X) < H * 0.13 and e.pos.Y > H * 0.10 and e.pos.Y < H * 0.70)) then
+            local candidate = neck or head
+            if not candidate then
+                for _, tail in pairs(rig.tails or {}) do
+                    local parent = tail.root and tail.root.parent
+                    while parent and not upperBody[parent] do
+                        if parent == e then candidate = true; break end
+                        parent = parent.parent
+                    end
+                    if candidate then break end
+                end
+            end
+            if candidate then
+                local root = e
+                while root.parent do root = root.parent end
+                local priority = rig.preferHeadBone and namedHead and -2 or (neck and 0 or head and 1 or 2)
+                local score = priority + e.pos.Y / H
+                if not heads[root] or score < heads[root].score then heads[root] = {entry = e, score = score} end
+            end
+        end
+    end
+    for _, item in pairs(heads) do table.insert(rig.heads, item.entry) end
+    if rig.namedHead then rig.heads = {rig.namedHead}
+    elseif rig.namedNeck then rig.heads = {rig.namedNeck} end
+end
+
+local function setupRigidTetoHead(m, rig, centerCF)
+    -- These seven upper meshes and their RootPart links are from the supplied
+    -- Teto capture. Do not infer a neck Bone from InitialPoses CFrameValues.
+    local expected = {
+        ["0"] = "122084125911614", ["1"] = "133657828997623", ["2"] = "79517698447727",
+        ["3"] = "131813095152266", ["4"] = "116774002614246", ["5"] = "116795692769060", ["6"] = "91016666244792",
+    }
+    local parts, links, candidates, inside = {}, {}, {}, {}
+    local all = m:GetDescendants()
+    for _, object in ipairs(all) do inside[object] = true end
+    for _, object in ipairs(all) do
+        if object:IsA("MeshPart") and expected[object.Name]
+            and tostring(object.MeshId):match("%d+") == expected[object.Name] then
+            candidates[object] = true
+        elseif object:IsA("Motor6D") and object.Part0 and object.Part1 then
+            links[object.Part1] = object.Part0
+        end
+    end
+    local host, names = nil, {}
+    for part in pairs(candidates) do
+        local root = links[part]
+        if not root or not inside[root] or not root:IsA("BasePart") or root.Name ~= "RootPart"
+            or (host and host ~= root) or names[part.Name] then return false end
+        host, names[part.Name] = root, true
+        parts[#parts + 1] = {part = part, rest = centerCF:ToObjectSpace(part.CFrame)}
+    end
+    if #parts ~= 7 then return false end
+    local low = Vector3.new(math.huge, math.huge, math.huge)
+    local high = -low
+    for _, item in ipairs(parts) do
+        for _, x in ipairs({-0.5, 0.5}) do for _, y in ipairs({-0.5, 0.5}) do for _, z in ipairs({-0.5, 0.5}) do
+            local size = item.part.Size
+            local point = item.rest * Vector3.new(x * size.X, y * size.Y, z * size.Z)
+            low = Vector3.new(math.min(low.X, point.X), math.min(low.Y, point.Y), math.min(low.Z, point.Z))
+            high = Vector3.new(math.max(high.X, point.X), math.max(high.Y, point.Y), math.max(high.Z, point.Z))
+        end end end
+    end
+    -- A geometric hinge at the base of this cluster, not an invented neck joint.
+    local pivot = CFrame.new((low.X + high.X) * 0.5, low.Y, (low.Z + high.Z) * 0.5)
+    local left, right = rig.groups.armL, rig.groups.armR
+    local ancestors, driver = {}, nil
+    local entry = left and left.boneEntry
+    while entry do ancestors[entry] = true; entry = entry.parent end
+    entry = right and right.boneEntry
+    while entry do
+        if ancestors[entry] then driver = entry; break end
+        entry = entry.parent
+    end
+    rig.rigidHead = {parts = parts, pivot = pivot, driver = driver}
+    rig.heads = {}
+    return true
 end
 
 local function buildBoneRig(m, def, centerCF, extents, bones)
@@ -30460,7 +23251,9 @@ local function buildBoneRig(m, def, centerCF, extents, bones)
     for _, b in ipairs(bones) do
         local rest = centerCF:ToObjectSpace(b.WorldCFrame)
         local axes = rest.Rotation
-        local e = { bone = b, rest = rest, pos = rest.Position, children = {}, axes = axes, inverseAxes = axes:Inverse() }
+        local host = b.Parent
+        while host and not (host:IsA("BasePart") or host:IsA("MeshPart")) do host = host.Parent end
+        local e = { bone = b, rest = rest, pos = rest.Position, children = {}, host = host, axes = axes, inverseAxes = axes:Inverse() }
         entries[#entries + 1] = e
         byBone[b] = e
     end
@@ -30471,10 +23264,13 @@ local function buildBoneRig(m, def, centerCF, extents, bones)
             e.parent = byBone[p]
             byBone[p].children[#byBone[p].children + 1] = e
         end
+        e.bind = e.parent and e.parent.rest:ToObjectSpace(e.rest) or e.rest
     end
 
-    local rig = { mode = "bones", bones = entries, parts = {}, groups = {}, count = #entries }
+    local rig = { mode = "bones", bones = entries, parts = {}, groups = {}, count = #entries,
+        preferHeadBone = def.humanoidMotion == true and not def.miku }
     if def.miku then rig.tails = findMikuHair(entries, H) end
+    if usesHumanoidMotion(def) and not def.miku then rig.tails = findHumanoidSecondary(entries, def) end
 
     local armBest = {}
     for _, e in ipairs(entries) do
@@ -30566,24 +23362,44 @@ local function buildBoneRig(m, def, centerCF, extents, bones)
         }
     end
 
-    if def.miku then
-        fitMikuLimbs(rig, H)
+    if usesHumanoidMotion(def) then
+        local named = def.rigSchema == "ayano" and fitNamedHumanoid(rig)
+        if not named then fitMikuLimbs(rig, H) end
         setupMikuMotion(rig, H)
+        if named then
+            rig.sharedMeshHosts, rig.headFollowers = {}, {}
+            local all, inside = m:GetDescendants(), {}
+            for _, object in ipairs(all) do inside[object] = true end
+            for _, object in ipairs(all) do
+                if object:IsA("Motor6D") then
+                    local a, b = object.Part0, object.Part1
+                    if a and b and inside[a] and inside[b] and a:IsA("BasePart") and b:IsA("MeshPart") then
+                        rig.sharedMeshHosts[a] = (rig.sharedMeshHosts[a] or 0) + 1
+                    end
+                end
+            end
+            for _, entry in ipairs(entries) do
+                if not entry.parent and entry.host and entry.host.Name == "BD_Ayano_Hair" then
+                    rig.headFollowers[#rig.headFollowers + 1] = entry
+                end
+            end
+        end
+        if def.rigidHead == "teto" then setupRigidTetoHead(m, rig, centerCF) end
     end
     if DEBUG_RIG and not rigLogged[def.model] then
         rigLogged[def.model] = true
         print(string.format("[Sahura][Rig] %s: BONE rig, %d bones, H=%.2f", def.name, #entries, H))
-        if def.miku then
-            print('[Sahura][Miku] secondary bones:', #rig.cloth)
+        if usesHumanoidMotion(def) then
+            print('[Sahura][' .. def.name .. '] secondary bones:', #rig.cloth)
             for _, side in ipairs({-1, 1}) do
                 local name = side < 0 and "armL" or "armR"
                 local arm, tail = rig.groups[name], rig.tails[side]
-                print(string.format("[Sahura][Miku] %s shoulder=%s elbow=%s tailLinks=%d", name,
+                print(string.format("[Sahura][%s] %s shoulder=%s elbow=%s tailLinks=%d", def.name, name,
                     arm and arm.boneEntry.bone.Name or "-", arm and arm.mid and arm.mid.bone.Name or "-",
                     tail and #tail.chain or 0))
             end
             for _, g in ipairs(rig.limbs) do
-                print('[Sahura][Miku]', g.key, g.boneEntry.bone.Name, g.mid.bone.Name, g.tip.bone.Name)
+                print('[Sahura][' .. def.name .. ']', g.key, g.boneEntry.bone.Name, g.mid.bone.Name, g.tip.bone.Name)
             end
         end
         logRigClasses(m)
@@ -30612,14 +23428,14 @@ end
 
 local function buildPartRig(m, def, centerCF, extents, parts)
     local rig = { mode = "parts", bones = {}, parts = {}, groups = {}, count = #parts }
-    if def.miku then rig.tails = {} end
+    if usesHumanoidMotion(def) then rig.tails = {} end
     local groupStats = {}
 
     for _, part in ipairs(parts) do
         local okBase, base = pcall(function() return centerCF:ToObjectSpace(part.CFrame) end)
         if okBase and base then
             local group = classifyAssetPart(part, base.Position, extents)
-            if def.miku then
+            if usesHumanoidMotion(def) then
                 local p, H = base.Position, extents.Y
                 local name = part.Name:lower()
                 if math.abs(p.X) > H * 0.075 and (containsAny(name, {"tail", "hair", "ツインテール"})
@@ -30672,7 +23488,7 @@ local function buildPartRig(m, def, centerCF, extents, parts)
         if gname == "armL" or gname == "armR" then
             pivotX = side > 0 and g.minX or g.maxX
             pivotY = cy
-            if def.miku then
+            if usesHumanoidMotion(def) then
                 pivotX = side * math.clamp(side * pivotX, extents.Y * 0.04, extents.Y * 0.085)
                 pivotY = math.clamp(g.maxY - extents.Y * 0.015, cy, math.max(cy, extents.Y * 0.24))
             end
@@ -30768,6 +23584,735 @@ local function rotateBone(entry, rotation)
     entry.bone.Transform = entry.inverseAxes * rotation * entry.axes
 end
 
+-- Exact forward kinematics, including helper bones and animated ancestors.
+local function posedBoneFrame(entry, cache)
+    if cache[entry] then return cache[entry] end
+    local parent = entry.parent and posedBoneFrame(entry.parent, cache) or CFrame.identity
+    local frame = parent * entry.bind * entry.bone.Transform
+    cache[entry] = frame
+    return frame
+end
+
+local function posedSoleHeight(rt, rotation)
+    local lowest = math.huge
+    local cache = {}
+    for _, g in ipairs(rt.rig.limbs or {}) do
+        if g.leg then
+            local foot = posedBoneFrame(g.tip, cache)
+            -- Include the actual foot rotation rather than the nominal knee angle.
+            local sole = foot.Position - foot:VectorToWorldSpace(g.tip.rest:VectorToObjectSpace(Vector3.yAxis * g.sole))
+            lowest = math.min(lowest, rotation:VectorToWorldSpace(sole).Y)
+            for _, child in ipairs(g.tip.children) do
+                local name = child.bone.Name:lower()
+                if containsAny(name, {'toe','ball','つま先','足先'}) or child.pos.Y < g.tip.pos.Y then
+                    local toe = posedBoneFrame(child, cache).Position
+                    lowest = math.min(lowest, rotation:VectorToWorldSpace(toe).Y - g.sole * 0.25)
+                end
+            end
+        end
+    end
+    return lowest < math.huge and lowest or nil
+end
+
+local weaponVisual = {parts = {}, saved = {}, offsets = {}, guards = {}, dirty = true, nextScan = 0}
+
+local WEAPON_SKIN_PRESETS = {
+    {name='Miku Teal', colors={0x20DFCD}, material='SmoothPlastic'},
+    {name='Sakura Pink', colors={0xF48EB9}, material='SmoothPlastic'},
+    {name='Arctic White', colors={0xDFEEFA}, material='SmoothPlastic'},
+    {name='Obsidian', colors={0x252737}, material='SmoothPlastic'},
+    {name='Crimson', colors={0xBD204C}, material='SmoothPlastic'},
+    {name='Cobalt', colors={0x3369DF}, material='SmoothPlastic'},
+    {name='Lavender', colors={0xAE91EE}, material='SmoothPlastic'},
+    {name='Mint', colors={0x8BE8BC}, material='SmoothPlastic'},
+    {name='Coral', colors={0xFF846E}, material='SmoothPlastic'},
+    {name='Lemon', colors={0xF4DC69}, material='SmoothPlastic'},
+    {name='Champagne Gold', colors={0xDAB97A}, material='Metal', reflectance=0.18},
+    {name='Rose Gold', colors={0xD39398}, material='Metal', reflectance=0.16},
+    {name='Platinum', colors={0xBFCEDD}, material='Metal', reflectance=0.23},
+    {name='Gunmetal', colors={0x485368}, material='Metal', reflectance=0.12},
+    {name='Copper', colors={0xBD794F}, material='Metal', reflectance=0.16},
+    {name='Emerald Chrome', colors={0x188D78,0x82E2AC}, material='Metal', speed=0.20, reflectance=0.18},
+    {name='Sapphire Chrome', colors={0x204EAA,0x6DDCFA}, material='Metal', speed=0.20, reflectance=0.18},
+    {name='Amethyst Chrome', colors={0x6536A5,0xE79DEE}, material='Metal', speed=0.20, reflectance=0.18},
+    {name='Ruby Chrome', colors={0x8E173D,0xF97489}, material='Metal', speed=0.20, reflectance=0.18},
+    {name='Oil Slick', colors={0x244D9C,0x9137B5,0x21BA9B,0xD8B25D}, material='Metal', speed=0.16, reflectance=0.22},
+    {name='Miku Flow', colors={0x10DBC9,0x51A6FF,0xBA8CFF}, material='Neon', speed=0.28},
+    {name='Sakura Flow', colors={0xFF8EC6,0xC9A0FF,0xFFE0EB}, material='SmoothPlastic', speed=0.25},
+    {name='Aurora', colors={0x33EDAB,0x38BEE9,0x9364EC}, material='Neon', speed=0.22},
+    {name='Sunset', colors={0xFFB85C,0xF56A97,0x8E68E8}, material='SmoothPlastic', speed=0.22},
+    {name='Ocean', colors={0x123F9A,0x18BACC,0xA0EEEB}, material='Metal', speed=0.24, reflectance=0.14},
+    {name='Inferno', colors={0xC52C40,0xFF7840,0xFFE286}, material='Neon', speed=0.32},
+    {name='Galaxy', colors={0x3C287C,0x9854D3,0xE66AB7,0x427DC4}, material='Metal', speed=0.18, reflectance=0.12},
+    {name='Cotton Candy', colors={0xFFADD8,0xACDFFF,0xD1B7FF}, material='SmoothPlastic', speed=0.24},
+    {name='Cyber Lime', colors={0xB4F33D,0x23E9BC,0x43A8FF}, material='Neon', speed=0.30},
+    {name='Prismatic Rainbow', colors={0xFF6682,0xFFC45E,0xA5EC63,0x4EDFD7,0x638EFF,0xC47DFF}, material='Neon', speed=0.22},
+    {name='Glacier Flow', colors={0x527CCE,0x9AEFF4,0xE0FBFF}, material='Metal', speed=0.19, reflectance=0.18},
+    {name='Peacock', colors={0x174B91,0x16B6B3,0xA77BE6}, material='Metal', speed=0.23, reflectance=0.18},
+    {name='Dragonfly', colors={0x57CF85,0x51CFDD,0xBA8FFF}, material='Metal', speed=0.24, reflectance=0.20},
+    {name='Titanium Prism', colors={0x708AAF,0xA6A4E8,0xDABDD7}, material='Metal', speed=0.18, reflectance=0.24},
+    {name='Opal', colors={0xEEE2F9,0xA0EEE1,0xFFD2B1,0xC2C4FF}, material='SmoothPlastic', speed=0.20},
+    {name='Moonstone', colors={0x8D9FBF,0xC6DDF5,0xD8BCEB}, material='Metal', speed=0.16, reflectance=0.16},
+    {name='Pearl', colors={0xF5DCE8,0xDAF0ED,0xE2E3FA}, material='SmoothPlastic', speed=0.18},
+    {name='Black Ice', colors={0x182A46,0x347EAD,0x6EC9DB}, material='Metal', speed=0.20, reflectance=0.20},
+    {name='Solar Flare', colors={0xFF7659,0xFFD663,0xF4AD7A}, material='Neon', speed=0.30},
+    {name='Cherry Fizz', colors={0xEC427C,0xFE8BBE,0xC15CD2}, material='Neon', speed=0.26},
+    {name='Blueberry Soda', colors={0x5E72D8,0xA589F2,0x78BCEB}, material='SmoothPlastic', speed=0.23},
+    {name='Tropical Wave', colors={0x10CBB4,0xA3E877,0xFFD37C}, material='SmoothPlastic', speed=0.24},
+    {name='Watermelon', colors={0xEF6D8A,0xF2B5AA,0x75CE9C}, material='SmoothPlastic', speed=0.20},
+    {name='Peach Dream', colors={0xFFB994,0xF8D8AF,0xF39BC1}, material='SmoothPlastic', speed=0.19},
+    {name='Lavender Haze', colors={0x9475CE,0xDCACEC,0xA2BEEC}, material='SmoothPlastic', speed=0.18},
+    {name='Electric Violet', colors={0x8D48E9,0xEF7CEB,0x5F91FF}, material='Neon', speed=0.29},
+    {name='Laser Mint', colors={0x38F3A8,0x81FFE0,0x48C5FF}, material='Neon', speed=0.30},
+    {name='Voltage', colors={0x72A5FF,0xD689FF,0xF6E573}, material='Neon', speed=0.31},
+    {name='Plasma', colors={0xFF6CAB,0xAE66F4,0x609EFF}, material='Neon', speed=0.32},
+    {name='Circuit Flow', colors={0x2ACD96,0x32A4DB,0x9A94E9}, material='Metal', speed=0.25, reflectance=0.12},
+    {name='Nebula', colors={0x563B96,0xA06CCE,0xDE88C4,0x608DCB}, material='Metal', speed=0.17, reflectance=0.15},
+    {name='Deep Space', colors={0x25355C,0x6254A2,0x248EAA}, material='Metal', speed=0.16, reflectance=0.18},
+    {name='Stardust', colors={0x9DADF4,0xE3B5EF,0xF6D99E}, material='Metal', speed=0.21, reflectance=0.20},
+    {name='Supernova', colors={0xFF985D,0xF56EB5,0xA974F1}, material='Neon', speed=0.28},
+    {name='Comet Tail', colors={0x78DEED,0x9BA6F7,0xF3BDDC}, material='Neon', speed=0.27},
+    {name='Northern Lights', colors={0x40DEA5,0x48ADCA,0x8E79D2,0xD887CF}, material='Metal', speed=0.17, reflectance=0.18},
+    {name='Autumn Silk', colors={0xC56C54,0xDEAE66,0xB98E9B}, material='Metal', speed=0.19, reflectance=0.14},
+    {name='Forest Spirit', colors={0x258C7C,0x7FCD99,0xB9C790}, material='SmoothPlastic', speed=0.19},
+    {name='Candy Prism', colors={0xFF9DCF,0xB4A0FF,0x83DDE8,0xFFE0A1}, material='SmoothPlastic', speed=0.25},
+    {name='Holographic', colors={0x8ECAFA,0xD7A5F0,0xF6C5C5,0xA2E9CD}, material='Metal', speed=0.22, reflectance=0.22},
+}
+local function importWeaponSkinTextures(presets, textures)
+    local names = {}
+    for name, texture in pairs(textures or {}) do
+        if type(name) == 'string' and type(texture) == 'string' and texture:match('^rbxassetid://%d+$') then
+            table.insert(names,name)
+        end
+    end
+    table.sort(names)
+    local collisions = {}
+    for _, name in ipairs(names) do collisions[name] = true end
+    for _, preset in ipairs(presets) do
+        preset.category = #preset.colors > 1 and 'Animated' or 'Skins'
+        if collisions[preset.name] then preset.displayName = preset.name .. ' (Color)' end
+    end
+    for _, name in ipairs(names) do
+        table.insert(presets,{name=name,category='Skins',texture=textures[name],colors={0xFFFFFF},material='SmoothPlastic'})
+    end
+    for _, name in ipairs(names) do
+        table.insert(presets,{name=name,displayName=name .. ' (Animated)',category='Animated',texture=textures[name],
+            colors={0xFFFFFF,0xFF83AF,0x8CBFFF,0x88FFE0,0xEAA0FF,0xFFE29A},material='SmoothPlastic'})
+    end
+end
+
+local function prepareWeaponSkinAnimation(preset, random)
+    if #preset.colors < 2 then return end
+    random = random or math.random
+    local track = {colors={},times={0},duration=0}
+    local previous
+    for i=1,48 do
+        local choice = math.floor(random() * (#preset.colors - (previous and 1 or 0))) + 1
+        if previous and choice >= previous then choice += 1 end
+        previous = choice
+        local value = preset.colors[choice]
+        local color = Color3.fromRGB(math.floor(value/65536)%256,math.floor(value/256)%256,value%256)
+        local h,s,v = color:ToHSV()
+        track.colors[i] = Color3.fromHSV((h + (random()-0.5)*0.06)%1,
+            math.clamp(s*(0.9+random()*0.1),0,1),v*(0.95+random()*0.05))
+        track.duration += 0.22 + random()*0.33
+        track.times[i+1] = track.duration
+    end
+    track.colors[49] = track.colors[1]
+    preset.animation, preset.speed = track, nil
+end
+importWeaponSkinTextures(WEAPON_SKIN_PRESETS, ENGINE.weaponSkinTextures)
+for _, preset in ipairs(WEAPON_SKIN_PRESETS) do prepareWeaponSkinAnimation(preset) end
+local weaponSkins = {index=0, saved={}, owners={}, detached={}, targets={}, layers={}, nextScan=0, elapsed=0}
+
+local function weaponSkinColor(index, now, phase)
+    local preset = WEAPON_SKIN_PRESETS[index]
+    if not preset then return nil end
+    local track = preset.animation
+    if not track then
+        local value = preset.colors[1]
+        return Color3.fromRGB(math.floor(value/65536)%256,math.floor(value/256)%256,value%256)
+    end
+    local cursor = (now + (phase or 0)*0.35) % track.duration
+    local low, high = 1, #track.times-1
+    while low < high do
+        local middle = math.floor((low+high+1)/2)
+        if track.times[middle] <= cursor then low = middle else high = middle-1 end
+    end
+    local t = (cursor-track.times[low])/(track.times[low+1]-track.times[low])
+    return track.colors[low]:Lerp(track.colors[low+1],t*t*(3-2*t))
+end
+
+local function restoreCustomWeaponSkins(keep)
+    for object, values in pairs(weaponSkins.saved) do
+        if not keep or not keep[weaponSkins.owners[object]] then
+            for property, value in pairs(values) do safeSet(object, property, value) end
+            weaponSkins.saved[object], weaponSkins.owners[object] = nil, nil
+        end
+    end
+    for object, entry in pairs(weaponSkins.detached) do
+        if not keep or not keep[entry.owner] then
+            if entry.parent.Parent then safeSet(object, 'Parent', entry.parent) end
+            weaponSkins.detached[object] = nil
+        end
+    end
+end
+
+local function skinWeaponProperty(object, owner, property, value)
+    local saved = weaponSkins.saved[object]
+    if not saved then saved = {}; weaponSkins.saved[object], weaponSkins.owners[object] = saved, owner end
+    if saved[property] == nil then saved[property] = object[property] end
+    if object[property] ~= value then safeSet(object, property, value) end
+end
+
+local function updateCustomWeaponSkins(dt, now, force)
+    local preset = WEAPON_SKIN_PRESETS[weaponSkins.index]
+    if not preset then return end
+    weaponSkins.elapsed += dt
+    if not force and weaponSkins.elapsed < 1/30 then return end
+    weaponSkins.elapsed = 0
+    if force or now >= weaponSkins.nextScan then
+        weaponSkins.nextScan = now + 0.25
+        local targets = weaponSkins.collect and weaponSkins.collect() or {}
+        restoreCustomWeaponSkins(targets)
+        weaponSkins.targets = targets
+        weaponSkins.layers = {}
+        for part in pairs(targets) do
+            local layers = {}
+            weaponSkins.layers[part] = layers
+            if part:IsA('MeshPart') then skinWeaponProperty(part, part, 'TextureID', preset.texture or '') end
+            for _, child in ipairs(part:GetDescendants()) do
+                if child:IsA('SpecialMesh') then
+                    skinWeaponProperty(child, part, 'TextureId', preset.texture or '')
+                    skinWeaponProperty(child, part, 'VertexColor', Vector3.new(1,1,1))
+                    if preset.texture then table.insert(layers,{object=child,property='VertexColor'}) end
+                elseif child:IsA('Decal') or child:IsA('Texture') then
+                    skinWeaponProperty(child, part, 'Texture', preset.texture or '')
+                    table.insert(layers,{object=child,property='Color3'})
+                elseif child:IsA('SurfaceAppearance') then
+                    if not weaponSkins.detached[child] then
+                        weaponSkins.detached[child] = {parent=child.Parent, owner=part}
+                    end
+                    safeSet(child, 'Parent', nil)
+                end
+            end
+        end
+    end
+    for part in pairs(weaponSkins.targets) do
+        if part.Parent then
+            local phase = 0
+            for i=1,#part.Name do phase = (phase + string.byte(part.Name,i)) % 13 end
+            local color = weaponSkinColor(weaponSkins.index, now, phase * 0.025)
+            skinWeaponProperty(part, part, 'Color', color)
+            for _, layer in ipairs(weaponSkins.layers[part] or {}) do
+                if layer.object.Parent then
+                    local tint = layer.property == 'VertexColor' and Vector3.new(color.R,color.G,color.B)
+                        or (preset.texture and color or Color3.new(1,1,1))
+                    skinWeaponProperty(layer.object,part,layer.property,tint)
+                end
+            end
+            skinWeaponProperty(part, part, 'Material', Enum.Material[preset.material])
+            skinWeaponProperty(part, part, 'Reflectance', preset.reflectance or 0)
+        end
+    end
+end
+
+local function setCustomWeaponSkin(index)
+    index = tonumber(index) or 0
+    if index % 1 ~= 0 or not WEAPON_SKIN_PRESETS[index] then index = 0 end
+    weaponSkins.index = index
+    if index == 0 then
+        if weaponSkins.connection then weaponSkins.connection:Disconnect(); weaponSkins.connection = nil end
+        restoreCustomWeaponSkins()
+        weaponSkins.targets, weaponSkins.layers = {}, {}
+        return
+    end
+    updateCustomWeaponSkins(0, os.clock(), true)
+    if not weaponSkins.connection then
+        weaponSkins.connection = RunService.RenderStepped:Connect(function(dt)
+            updateCustomWeaponSkins(dt, os.clock(), false)
+        end)
+    end
+end
+
+local function clearVisualShotOrigin()
+    if weaponVisual.shotState and GENV.MikuVisualShot == weaponVisual.shotState then GENV.MikuVisualShot = nil end
+    weaponVisual.shotState = nil
+end
+
+local function clearWeaponVisual()
+    clearVisualShotOrigin()
+    weaponVisual.scale = nil
+    weaponVisual.muzzleOffset = nil
+    for _, connection in ipairs(weaponVisual.guards or {}) do connection:Disconnect() end
+    weaponVisual.guards, weaponVisual.guarded, weaponVisual.offsets = {}, {}, {}
+    if weaponVisual.activated then weaponVisual.activated:Disconnect() end
+    weaponVisual.activated = nil
+    if weaponVisual.folder then weaponVisual.folder:Destroy() end
+    weaponVisual.folder = nil
+    for _, entry in ipairs(weaponVisual.parts) do
+        if entry.copy then entry.copy:Destroy() end
+    end
+    restoreSaved(weaponVisual.saved)
+    weaponVisual.parts, weaponVisual.saved = {}, {}
+    weaponVisual.tool, weaponVisual.handle = nil, nil
+    weaponVisual.attackAt, weaponVisual.combo = nil, 0
+    weaponVisual.fireAt, weaponVisual.aimToggle = nil, false
+    weaponVisual.dirty, weaponVisual.nextScan = true, 0
+    weaponVisual.externalSet, weaponVisual.externalLinks, weaponVisual.assembly, weaponVisual.nextExternalScan = {}, {}, {}, 0
+    weaponVisual.firstPerson = false
+end
+
+local function restoreCloneAppearance(source, copy)
+    for property, value in pairs(savedProps[source] or {}) do safeSet(copy, property, value) end
+    for property, value in pairs(weaponSkins.saved[source] or {}) do safeSet(copy, property, value) end
+    if source:IsA('BasePart') then
+        safeSet(copy, 'LocalTransparencyModifier', 0)
+    end
+    local buckets = {}
+    for _, child in ipairs(source:GetChildren()) do
+        local key = child.ClassName .. ':' .. child.Name
+        buckets[key] = buckets[key] or {}
+        table.insert(buckets[key], child)
+    end
+    local counts = {}
+    for _, child in ipairs(copy:GetChildren()) do
+        local key = child.ClassName .. ':' .. child.Name
+        counts[key] = (counts[key] or 0) + 1
+        local original = buckets[key] and buckets[key][counts[key]]
+        if original then restoreCloneAppearance(original, child) end
+    end
+    for appearance, entry in pairs(weaponSkins.detached) do
+        if entry.parent == source then
+            local ok, clone = pcall(function() return appearance:Clone() end)
+            if ok and clone then clone.Parent = copy end
+        end
+    end
+end
+
+local function stripWeaponCopy(copy)
+    -- WeldConstraint does not inherit Constraint. Keep appearance only;
+    -- no cloned object may retain a physics endpoint in the live character.
+    for _, d in ipairs(copy:GetDescendants()) do
+        if not (d:IsA('DataModelMesh') or d:IsA('Decal') or d:IsA('Texture')
+            or d:IsA('SurfaceAppearance') or d:IsA('Attachment')) then
+            d:Destroy()
+        end
+    end
+    copy.Anchored, copy.CanCollide, copy.CanTouch, copy.CanQuery = true, false, false, false
+    copy.Massless = true
+end
+
+local function scaledWeaponFrame(frame, scale)
+    return CFrame.new(frame.Position * scale) * frame.Rotation
+end
+
+local function scaleWeaponCopy(copy, scale)
+    copy.Size *= scale
+    for _, child in ipairs(copy:GetDescendants()) do
+        if child:IsA('DataModelMesh') then
+            child.Offset *= scale
+            -- Built-in meshes already follow BasePart.Size. File meshes do not.
+            if child:IsA('SpecialMesh') and child.MeshType == Enum.MeshType.FileMesh then
+                child.Scale *= scale
+            end
+        elseif child:IsA('Attachment') then
+            child.CFrame = scaledWeaponFrame(child.CFrame, scale)
+        end
+    end
+end
+
+local function weaponBounds(part, frame)
+    local cf = frame:ToObjectSpace(part.CFrame)
+    local size = part.Size * 0.5
+    local x, y, z = cf.RightVector, cf.UpVector, cf.LookVector
+    local half = Vector3.new(math.abs(x.X)*size.X + math.abs(y.X)*size.Y + math.abs(z.X)*size.Z,
+        math.abs(x.Y)*size.X + math.abs(y.Y)*size.Y + math.abs(z.Y)*size.Z,
+        math.abs(x.Z)*size.X + math.abs(y.Z)*size.Y + math.abs(z.Z)*size.Z)
+    return cf.Position, half
+end
+
+local function collectExternalWeaponParts(tool, seeds)
+    local morphs = Workspace:FindFirstChild('MorphAssets')
+    local folder = morphs and morphs:FindFirstChild('ExternalGunVisuals')
+    local parts, links = {}, {}
+    local handle = tool:FindFirstChild('Handle') or weaponVisual.handle
+    local remembered = weaponVisual.externalLinks or {}
+    local bindings = {}
+    if not folder then return {}, {} end
+    local descendants = folder:GetDescendants()
+    for _, part in ipairs(descendants) do
+        if part:IsA('BasePart') then parts[part] = true end
+    end
+    local joints = tool:GetDescendants()
+    for _, joint in ipairs(descendants) do table.insert(joints, joint) end
+    for _, joint in ipairs(joints) do
+        if joint:IsA('JointInstance') or joint:IsA('WeldConstraint') then
+            local a, b = joint.Part0, joint.Part1
+            local old = remembered[joint]
+            -- Runtime trace: the game parks hidden external parts by clearing
+            -- Part1 while Part0 remains the local Handle. Keep only a previously
+            -- proven edge whose missing endpoint still owns this exact joint.
+            if old and old.tool == tool and old.handle == handle then
+                if a == old.a and b == nil and parts[old.b] and joint:IsDescendantOf(old.b) then b = old.b
+                elseif b == old.b and a == nil and parts[old.a] and joint:IsDescendantOf(old.a) then a = old.a end
+            end
+            local proven = old and old.tool == tool and old.handle == handle and a == old.a and b == old.b
+            local known = proven or (weaponVisual.externalSet or {})[a] or (weaponVisual.externalSet or {})[b]
+            if a and b and (joint.Enabled ~= false or known)
+                and (parts[a] or a:IsDescendantOf(tool)) and (parts[b] or b:IsDescendantOf(tool)) then
+                links[a], links[b] = links[a] or {}, links[b] or {}
+                local relative
+                if joint:IsA('JointInstance') then
+                    local transform = joint:IsA('Motor6D') and joint.Transform or CFrame.identity
+                    relative = joint.C0 * transform * joint.C1:Inverse()
+                else
+                    relative = a.CFrame:ToObjectSpace(b.CFrame)
+                end
+                links[a][b], links[b][a] = relative, relative:Inverse()
+                table.insert(bindings, {joint = joint, a = a, b = b})
+            end
+        end
+    end
+    local visited, queue, result, selected, offsets = {}, {}, {}, {}, {}
+    for part in pairs(seeds) do
+        if part:IsDescendantOf(tool) then
+            visited[part] = true; table.insert(queue, part)
+            offsets[part] = (weaponVisual.offsets or {})[part] or (handle and handle.CFrame:ToObjectSpace(part.CFrame)) or CFrame.identity
+        end
+    end
+    local at = 1
+    while at <= #queue do
+        local part = queue[at]; at += 1
+        for other, relative in pairs(links[part] or {}) do
+            if not visited[other] then
+                visited[other] = true
+                offsets[other] = (weaponVisual.offsets or {})[other] or offsets[part] * relative
+                table.insert(queue, other)
+                if parts[other] then selected[other] = true; table.insert(result, other) end
+            end
+        end
+    end
+    if weaponVisual.tool == tool and weaponVisual.handle == handle then
+        local current = {}
+        for _, edge in ipairs(bindings) do
+            if visited[edge.a] and visited[edge.b] then
+                current[edge.joint] = {a = edge.a, b = edge.b, tool = tool, handle = handle}
+            end
+        end
+        weaponVisual.externalLinks = current
+    end
+    return result, selected, offsets
+end
+
+local function collectWeaponAssembly(tool, handle)
+    local parts, links, bounds, excluded = {}, {}, {}, {}
+    local descendants = tool:GetDescendants()
+    for _, part in ipairs(descendants) do
+        if part:IsA('BasePart') then
+            table.insert(parts, part)
+            links[part] = {}
+            local p = part
+            while p and p ~= tool do
+                local name = p.Name:lower()
+                if containsAny(name, {'holster', 'sheathed', 'stowed', 'кобура'}) then excluded[part] = true; break end
+                p = p.Parent
+            end
+            local pos, half = weaponBounds(part, handle.CFrame)
+            bounds[part] = {pos = pos, half = half}
+        end
+    end
+    for _, joint in ipairs(descendants) do
+        if joint:IsA('JointInstance') or joint:IsA('WeldConstraint') then
+            local a, b = joint.Part0, joint.Part1
+            if links[a] and links[b] then links[a][b], links[b][a] = true, true end
+        end
+    end
+    local selected, queue = {[handle] = true}, {handle}
+    local at = 1
+    while at <= #queue do
+        local a = queue[at]; at += 1
+        for _, b in ipairs(parts) do
+            if not selected[b] and not excluded[b] then
+                local x, y = bounds[a], bounds[b]
+                local gap = x.pos - y.pos
+                local half = x.half + y.half
+                local dx, dy, dz = math.max(0, math.abs(gap.X)-half.X), math.max(0, math.abs(gap.Y)-half.Y), math.max(0, math.abs(gap.Z)-half.Z)
+                if links[a][b] or dx*dx + dy*dy + dz*dz <= MIKU_WEAPON_POSE.geometryGap^2 then
+                    selected[b] = true
+                    table.insert(queue, b)
+                end
+            end
+        end
+    end
+    -- Runtime dump: SlideReceiver/Trigger live outside the Tool and weld back
+    -- to its Handle. Names/proximity alone are not proof of local ownership.
+    local external, externalSet, offsets = collectExternalWeaponParts(tool, selected)
+    for _, part in ipairs(external) do
+        table.insert(parts, part)
+        local parent, excludedVisual = part, false
+        while parent and parent.Name ~= 'ExternalGunVisuals' do
+            if containsAny(parent.Name:lower(), {'holster', 'sheathed', 'stowed', 'кобура'}) then excludedVisual = true; break end
+            parent = parent.Parent
+        end
+        if not excludedVisual then selected[part] = true end
+    end
+    return parts, selected, externalSet, offsets
+end
+
+weaponSkins.collect = function()
+    local targets = {}
+    local character = LP.Character
+    local tool = character and character:FindFirstChildOfClass('Tool')
+    if not tool then return targets end
+    local handle = tool:FindFirstChild('Handle') or tool:FindFirstChildWhichIsA('BasePart', true)
+    if handle and handle:IsA('BasePart') then
+        local parts, selected = collectWeaponAssembly(tool, handle)
+        for _, part in ipairs(parts) do if selected[part] then targets[part] = true end end
+    end
+    if weaponVisual.tool == tool then
+        for _, entry in ipairs(weaponVisual.parts) do
+            if entry.copy and entry.copy.Parent then targets[entry.copy] = true end
+        end
+    end
+    return targets
+end
+
+local function enforceWeaponSource(source, saved)
+    if not source.Parent then return end
+    for property, original in pairs(saved) do
+        local target = original
+        if not weaponVisual.firstPerson then
+            if property == 'Scale' then target = Vector3.zero
+            elseif property == 'Enabled' or property == 'CastShadow' then target = false
+            else target = 1 end
+        end
+        if source[property] ~= target then safeSet(source, property, target) end
+    end
+end
+
+local function saveWeaponSource(source)
+    local properties
+    if source:IsA('BasePart') then properties = {'LocalTransparencyModifier', 'Transparency', 'CastShadow'}
+    elseif source:IsA('Decal') or source:IsA('Texture') then properties = {'Transparency'}
+    elseif source:IsA('DataModelMesh') then properties = {'Scale'}
+    elseif source:IsA('SurfaceGui') or source:IsA('BillboardGui') then properties = {'Enabled'} end
+    for _, property in ipairs(properties or {}) do
+        saveProperty(weaponVisual.saved, source, property)
+        if savedProps[source] and savedProps[source][property] ~= nil then
+            weaponVisual.saved[source][property] = savedProps[source][property]
+        end
+    end
+    if #(properties or {}) == 0 then return end
+    weaponVisual.guarded = weaponVisual.guarded or {}
+    if weaponVisual.guarded[source] then return end
+    weaponVisual.guarded[source] = true
+    weaponVisual.guards = weaponVisual.guards or {}
+    local writing = false
+    for _, property in ipairs(properties) do
+        local ok, connection = pcall(function()
+            return source:GetPropertyChangedSignal(property):Connect(function()
+                if writing or weaponVisual.saved[source] == nil then return end
+                writing = true
+                enforceWeaponSource(source, weaponVisual.saved[source])
+                writing = false
+            end)
+        end)
+        if ok then table.insert(weaponVisual.guards, connection) end
+    end
+end
+
+local function syncWeaponSources(firstPerson)
+    weaponVisual.firstPerson = firstPerson == true
+    for source, saved in pairs(weaponVisual.saved) do
+        enforceWeaponSource(source, saved)
+    end
+end
+
+local function scanWeaponVisual(character, rt, now)
+    local tool = character:FindFirstChildOfClass('Tool')
+    rt.holdingTool = tool ~= nil
+    rt.knife = tool ~= nil and (containsAny(tool.Name:lower(), {'knife', 'dagger', 'bayonet', 'нож', 'кинжал'})
+        or tool:GetAttribute('WeaponType') == 'Knife')
+    local hand = rt.rig.groups.armR
+    if not hand or not hand.tip or not hand.mid or not hand.gripOffset or not tool then
+        if weaponVisual.tool then clearWeaponVisual() end
+        return
+    end
+    local sameTool = weaponVisual.tool == tool
+    if sameTool and weaponVisual.handle and now >= (weaponVisual.nextExternalScan or 0) then
+        weaponVisual.nextExternalScan = now + 0.25
+        local _, current = collectExternalWeaponParts(tool, weaponVisual.assembly or {[weaponVisual.handle] = true})
+        for part in pairs(current) do
+            if not (weaponVisual.externalSet or {})[part] then weaponVisual.dirty = true; break end
+        end
+        for part in pairs(weaponVisual.externalSet or {}) do
+            if not current[part] then weaponVisual.dirty = true; break end
+        end
+    end
+    if weaponVisual.tool == tool and weaponVisual.handle and weaponVisual.handle:IsDescendantOf(tool)
+        and (not weaponVisual.dirty or now < weaponVisual.nextScan) then return end
+    if weaponVisual.tool == tool and now < weaponVisual.nextScan then return end
+    local attackAt, combo, fireAt, aimToggle = weaponVisual.attackAt, weaponVisual.combo, weaponVisual.fireAt, weaponVisual.aimToggle
+    local handle = tool:FindFirstChild('Handle') or tool:FindFirstChildWhichIsA('BasePart', true)
+    local offsets = sameTool and weaponVisual.handle == handle and weaponVisual.offsets or {}
+    local externalLinks = sameTool and weaponVisual.handle == handle and weaponVisual.externalLinks or {}
+    clearWeaponVisual()
+    weaponVisual.offsets, weaponVisual.externalLinks = offsets, externalLinks
+    if sameTool then
+        weaponVisual.attackAt, weaponVisual.combo, weaponVisual.fireAt, weaponVisual.aimToggle = attackAt, combo, fireAt, aimToggle
+    end
+    weaponVisual.tool = tool
+    weaponVisual.nextScan = now + 0.25
+    weaponVisual.dirty = false
+    if not handle or not handle:IsA('BasePart') then
+        weaponVisual.dirty = true
+        return
+    end
+    weaponVisual.handle = handle
+    weaponVisual.scale = rt.knife and 1 or MIKU_WEAPON_POSE.gunVisualScale
+    local folder = Instance.new('Folder')
+    folder.Name = 'SahuraWeaponVisuals'
+    folder:SetAttribute('GunVisualScale', weaponVisual.scale)
+    folder.Parent = Workspace
+    weaponVisual.folder = folder
+    weaponVisual.activated = tool.Activated:Connect(function()
+        if not enabled or LP.Character ~= character or tool.Parent ~= character then return end
+        local at = os.clock()
+        if not rt.knife then weaponVisual.fireAt = at; return end
+        if weaponVisual.attackAt and at - weaponVisual.attackAt < 0.34 then return end
+        weaponVisual.combo = (weaponVisual.combo or 0) % 3 + 1
+        weaponVisual.attackAt = at
+    end)
+    local sources, selected, externalSet, externalOffsets = collectWeaponAssembly(tool, handle)
+    weaponVisual.assembly, weaponVisual.externalSet = selected, externalSet
+    weaponVisual.nextExternalScan = now + 0.25
+    for _, source in ipairs(sources) do
+        saveWeaponSource(source)
+        if selected[source] then
+            local offset = weaponVisual.offsets[source] or (externalOffsets or {})[source] or handle.CFrame:ToObjectSpace(source.CFrame)
+            weaponVisual.offsets[source] = offset
+            local archivable = source.Archivable
+            local ok, copy = pcall(function()
+                source.Archivable = true
+                return source:Clone()
+            end)
+            source.Archivable = archivable
+            if ok and copy then
+                restoreCloneAppearance(source, copy)
+                stripWeaponCopy(copy)
+                scaleWeaponCopy(copy, weaponVisual.scale)
+                copy.Name = 'SahuraWeaponVisual'
+                copy.CFrame = handle.CFrame * scaledWeaponFrame(offset, weaponVisual.scale)
+                copy.Parent = folder
+                table.insert(weaponVisual.parts, {source = source, copy = copy, offset = offset,
+                    slide = containsAny(source.Name:lower(), {'slide', 'затвор'})})
+            end
+        end
+    end
+    for _, source in ipairs(tool:GetDescendants()) do saveWeaponSource(source) end
+    for source in pairs(externalSet) do
+        for _, visual in ipairs(source:GetDescendants()) do saveWeaponSource(visual) end
+    end
+    syncWeaponSources(false)
+    if weaponSkins.index ~= 0 then updateCustomWeaponSkins(0, os.clock(), true) end
+end
+
+local function weaponHandFrame(arm, centerCF, cache)
+    local wrist = centerCF * posedBoneFrame(arm.tip, cache)
+    local elbow = centerCF * posedBoneFrame(arm.mid, cache)
+    local delta = wrist.Position - elbow.Position
+    if delta.Magnitude < 1e-5 then return nil end
+    local up = -delta.Unit
+    local side = arm.weaponRight or centerCF.RightVector
+    local right = side - up * side:Dot(up)
+    if right.Magnitude < 1e-4 then
+        right = centerCF.LookVector - up * centerCF.LookVector:Dot(up)
+    end
+    right = right.Unit
+    local palm = wrist:PointToWorldSpace(arm.gripOffset)
+    local hand = arm.weaponHandRotation or CFrame.fromMatrix(Vector3.zero, right, up, right:Cross(up))
+    return CFrame.new(palm + hand:VectorToWorldSpace(MIKU_WEAPON_POSE.gripInset)) * hand.Rotation
+end
+
+local function weaponGripRotation(realHand, handle, tool)
+    local joint = realHand:FindFirstChild('RightGrip')
+    if joint and joint:IsA('JointInstance') and joint.Part0 == realHand and joint.Part1 == handle then
+        -- Keep the tool's authored socket orientation, not the original arm's
+        -- translation/recoil animation: Miku already supplies her own pose.
+        return joint.C0.Rotation * joint.C1:Inverse()
+    end
+    local handAttachment = realHand:FindFirstChild('RightGripAttachment')
+    local toolAttachment = handle:FindFirstChild('RightGripAttachment')
+    if handAttachment and handAttachment:IsA('Attachment')
+        and toolAttachment and toolAttachment:IsA('Attachment') then
+        return handAttachment.CFrame.Rotation * toolAttachment.CFrame:Inverse()
+    end
+    -- Tool.Grip is the authored handle socket. Wait for RightGrip on R6
+    -- rather than guessing its missing C0 orientation during equip.
+    if handAttachment and handAttachment:IsA('Attachment') then
+        return handAttachment.CFrame.Rotation * tool.Grip:Inverse()
+    end
+    return nil
+end
+
+local function weaponMuzzleOffset()
+    if weaponVisual.muzzleOffset then return weaponVisual.muzzleOffset end
+    local tool, handle = weaponVisual.tool, weaponVisual.handle
+    if not tool or not handle then return nil end
+    for _, name in ipairs({'Muzzle', 'Barrel', 'Tip'}) do
+        local source = tool:FindFirstChild(name, true)
+        local frame = source and (source:IsA('BasePart') and source.CFrame
+            or source:IsA('Attachment') and source.WorldCFrame)
+        if frame then
+            weaponVisual.muzzleOffset = weaponVisual.offsets[source] or handle.CFrame:ToObjectSpace(frame)
+            return weaponVisual.muzzleOffset
+        end
+    end
+    return nil
+end
+
+local function updateWeaponVisual(rt, character, centerCF)
+    clearVisualShotOrigin()
+    local handle, arm = weaponVisual.handle, rt.rig.groups.armR
+    if not handle or not handle.Parent or not arm or not arm.tip or not arm.mid then return end
+    local realHand = character:FindFirstChild('RightHand') or character:FindFirstChild('Right Arm')
+    if not realHand then return end
+    local cache = {}
+    local wrist = weaponHandFrame(arm, centerCF, cache)
+    if not wrist then return end
+    local grip = weaponGripRotation(realHand, handle, weaponVisual.tool)
+    if not grip then
+        for _, entry in ipairs(weaponVisual.parts) do entry.copy.LocalTransparencyModifier = 1 end
+        syncWeaponSources(false)
+        return
+    end
+    local scale = weaponVisual.scale or 1
+    local target = wrist * scaledWeaponFrame(grip, scale)
+    local camera = Workspace.CurrentCamera
+    local head = character:FindFirstChild('Head')
+    local firstPerson = camera and head and (camera.CFrame.Position - head.Position).Magnitude < 1
+    local muzzle = not firstPerson and not rt.knife and weaponVisual.tool.Parent == character and weaponMuzzleOffset() or nil
+    for _, entry in ipairs(weaponVisual.parts) do
+        if entry.source.Parent and entry.copy.Parent then
+            local slide = entry.slide and muzzle and -muzzle.LookVector * MIKU_WEAPON_POSE.slideTravel * (rt.slideCycle or 0) or Vector3.zero
+            entry.copy.CFrame = target * CFrame.new(slide * scale) * scaledWeaponFrame(entry.offset, scale)
+            entry.copy.LocalTransparencyModifier = firstPerson and 1 or 0
+        else
+            weaponVisual.dirty = true
+        end
+    end
+    if not firstPerson and not rt.knife and weaponVisual.tool and weaponVisual.tool.Parent == character then
+        if muzzle then
+            local shot = {character = character, tool = weaponVisual.tool,
+                position = (target * scaledWeaponFrame(muzzle, scale)).Position, updatedAt = os.clock()}
+            weaponVisual.shotState = shot
+            GENV.MikuVisualShot = shot
+        end
+    end
+    syncWeaponSources(firstPerson)
+end
+
 -- Damped angular springs. Substeps keep long frames stable. Each link
 -- receives only its share of the rotation inherited down the chain.
 local function updateMikuHair(rt, root, v, dt, now, squash)
@@ -30777,16 +24322,22 @@ local function updateMikuHair(rt, root, v, dt, now, squash)
     rt.lastLook = look
     local steps = math.ceil(dt * 50)
     local h = dt / steps
-    for side, tail in pairs(rt.rig.tails) do
+    for key, tail in pairs(rt.rig.tails) do
+        local side = tail.side or key
         local target = Vector3.new(
             math.clamp(v.Z * 0.016 - side * turn * 0.021 - 0.04 + 0.04 * rt.runBlend * math.sin(2 * rt.phase + side), -0.47, 0.10), 0,
             math.clamp(-v.X * 0.012 - turn * 0.034 + 0.026 * math.sin(now * 2 + side) + 0.036 * rt.runBlend * math.sin(rt.phase - 0.55)
                 + side * (0.035 + rt.airBlend * 0.09 + squash * 1.4 + 0.13 * rt.crouch), -0.36, 0.36))
+        local strength = tail.strength or 1
+        local frequencyScale = 1
+        if tail.kind == 'ear' then strength *= 0.22; frequencyScale = 1.7
+        elseif tail.kind == 'tail' then strength *= 0.8; frequencyScale = 0.8 end
+        target *= strength
         local count = tail.chain and #tail.chain or 1
         for i = 1, count do
             local link = tail.chain and tail.chain[i] or tail
             local angle, speed = link.angle or Vector3.zero, link.speed or Vector3.zero
-            local frequency = 14 - 6 * i / count
+            local frequency = (14 - 6 * i / count) * frequencyScale
             for _ = 1, steps do
                 speed += ((target - angle) * frequency^2 - speed * (1.35 * frequency)) * h
                 angle += speed * h
@@ -30895,6 +24446,33 @@ local strideKnee  = {80, 66, 32, 12, 15,  24,  54, 86}
 local strideArm   = {-6,-37,-54,-34, -9,  21,  39, 27}
 local strideElbow = {39, 52, 64, 61, 54,  60,  72, 62}
 
+-- Authored procedural poses, not uploaded animation IDs. Walk retains a
+-- support phase; sprint has a longer stride and stronger elbow drive.
+local walkHipKeys = {24, 16, 4, -11, -22, -10, 13, 27}
+local walkKneeKeys = {5, 7, 9, 12, 24, 49, 42, 19}
+local walkArmKeys = {-20, -13, 0, 14, 20, 13, 0, -14}
+local walkElbowKeys = {10, 12, 15, 18, 17, 14, 11, 9}
+
+local function mix(a, b, t) return a + (b - a) * t end
+
+local function knifePose(rt, now)
+    local at = weaponVisual.attackAt
+    if not rt.knife or not at then return 0, 0, 0, 0 end
+    local t = (now - at) / 0.46
+    if t < 0 or t >= 1 then return 0, 0, 0, 0 end
+    local wind = math.clamp(t / 0.24, 0, 1)
+    local cut = math.clamp((t - 0.24) / 0.30, 0, 1)
+    local recover = math.clamp((t - 0.54) / 0.46, 0, 1)
+    local function smooth(x) return x * x * x * (x * (x * 6 - 15) + 10) end
+    local weight = smooth(wind) * (1 - smooth(recover))
+    local combo = weaponVisual.combo
+    local swing = mix(132, combo == 3 and 102 or 34, smooth(cut))
+    local fore = mix(155, combo == 3 and 105 or 69, smooth(cut))
+    local follow = math.sin(math.pi * recover) * (1 - recover) * 8
+    local across = (mix(-28, 33, smooth(cut)) + follow) * (combo == 2 and -1 or 1)
+    return weight, math.rad(swing), math.rad(fore), math.rad(across)
+end
+
 local function stride(keys, phase)
     local i = math.floor(phase)
     local t = phase - i
@@ -30902,8 +24480,6 @@ local function stride(keys, phase)
     local c, d = keys[(i + 1) % 8 + 1], keys[(i + 2) % 8 + 1]
     return b + 0.5 * t * (c - a + t * (2*a - 5*b + 4*c - d + t * (3*(b-c) + d-a)))
 end
-
-local function mix(a, b, t) return a + (b - a) * t end
 
 -- The forward foot stays flat; the trailing heel rises as the knee goes down.
 -- Solve each leg for its own segment lengths so both share one pelvis height.
@@ -30921,6 +24497,386 @@ local function crouchLeg(g, c, moving)
     return hip, knee, length * sink, length * 0.055 * c, heel
 end
 
+local function directionRotation(from, to)
+    local a, b = from.Unit, to.Unit
+    local axis = a:Cross(b)
+    local dot = math.clamp(a:Dot(b), -1, 1)
+    if axis.Magnitude > 1e-6 then
+        return CFrame.fromAxisAngle(axis.Unit, math.atan2(axis.Magnitude, dot))
+    end
+    if dot > 0 then return CFrame.identity end
+    axis = a:Cross(Vector3.xAxis)
+    if axis.Magnitude < 1e-6 then axis = a:Cross(Vector3.yAxis) end
+    return CFrame.fromAxisAngle(axis.Unit, math.pi)
+end
+
+local function armEndpoint(part, name, fallback)
+    local attachment = part:FindFirstChild(name)
+    if attachment and attachment:IsA('Attachment') then return attachment.WorldPosition end
+    return part.CFrame:PointToWorldSpace(fallback)
+end
+
+local function sourceWeaponArm(character, side)
+    local name = side > 0 and 'Right' or 'Left'
+    local upper = character:FindFirstChild(name .. 'UpperArm')
+    local lower = character:FindFirstChild(name .. 'LowerArm')
+    local hand = character:FindFirstChild(name .. 'Hand')
+    local shoulder, elbow, wrist
+    if upper and upper:IsA('BasePart') and lower and lower:IsA('BasePart') and hand and hand:IsA('BasePart') then
+        shoulder = armEndpoint(upper, name .. 'ShoulderRigAttachment', Vector3.new(0, upper.Size.Y * 0.5, 0))
+        elbow = armEndpoint(lower, name .. 'ElbowRigAttachment', Vector3.new(0, lower.Size.Y * 0.5, 0))
+        wrist = armEndpoint(hand, name .. 'WristRigAttachment', Vector3.new(0, hand.Size.Y * 0.5, 0))
+    else
+        hand = character:FindFirstChild(name .. ' Arm')
+        if not hand or not hand:IsA('BasePart') then return nil end
+        shoulder = hand.CFrame:PointToWorldSpace(Vector3.new(0, hand.Size.Y * 0.5, 0))
+        elbow = hand.Position
+        wrist = hand.CFrame:PointToWorldSpace(Vector3.new(0, -hand.Size.Y * 0.5, 0))
+    end
+    local a, b = elbow - shoulder, wrist - elbow
+    if a.Magnitude < 1e-5 or b.Magnitude < 1e-5 then return nil end
+    return {shoulder = shoulder, wrist = wrist, upper = a.Unit,
+        length = a.Magnitude + b.Magnitude, right = hand.CFrame.RightVector}
+end
+
+-- Two-bone IK in model coordinates; the game supplies the animated target
+-- and elbow plane, while the imported rig supplies its own segment lengths.
+local function weaponArmIK(base, target, pole, a, b)
+    local delta = target - base
+    if a <= 1e-5 or b <= 1e-5 or delta.Magnitude < 1e-5 then return nil end
+    local direction = delta.Unit
+    local distance = math.clamp(delta.Magnitude, math.abs(a - b) + 1e-6, a + b - 1e-6)
+    local axis = pole - direction * pole:Dot(direction)
+    if axis.Magnitude < 1e-5 then
+        axis = Vector3.new(0, -1, 0) - direction * direction:Dot(Vector3.new(0, -1, 0))
+    end
+    if axis.Magnitude < 1e-5 then
+        axis = Vector3.xAxis - direction * direction.X
+    end
+    local along = (a * a + distance * distance - b * b) / (2 * distance)
+    local elbow = base + direction * along + axis.Unit * math.sqrt(math.max(0, a * a - along * along))
+    local wrist = base + direction * distance
+    return (elbow - base).Unit, (wrist - elbow).Unit
+end
+
+local function weaponEase(t)
+    t = math.clamp(t, 0, 1)
+    return t * t * t * (t * (t * 6 - 15) + 10)
+end
+
+-- Exact critically damped spring: stable across frame rates and long frames.
+local function weaponSpring(position, velocity, target, frequency, dt)
+    local offset = position - target
+    local step = (velocity + offset * frequency) * dt
+    local decay = math.exp(-frequency * dt)
+    return target + (offset + step) * decay, (velocity - step * frequency) * decay
+end
+
+local function weaponCurve(keys, t)
+    if t <= keys[1][1] then return keys[1][2] end
+    for i = 2, #keys do
+        if t <= keys[i][1] then
+            local a, b = keys[i - 1], keys[i]
+            return a[2]:Lerp(b[2], weaponEase((t - a[1]) / (b[1] - a[1])))
+        end
+    end
+    return keys[#keys][2]
+end
+
+local reloadHandKeys = {
+    {0, Vector3.zero}, {0.18, Vector3.new(-0.04, -0.17, 0.09)},
+    {0.43, Vector3.new(-0.22, -0.43, 0.19)}, {0.63, Vector3.new(-0.10, -0.27, 0.14)},
+    {0.79, Vector3.new(0.01, -0.12, 0.045)}, {1, Vector3.zero},
+}
+
+local function updateMikuWeaponState(rt, character, root, dt, now)
+    dt = math.clamp(dt, 0, 0.1)
+    rt.weaponNow = now
+    local config = MIKU_WEAPON_POSE
+    local active = rt.holdingTool and not rt.knife
+    local tool = weaponVisual.tool
+    if rt.motionTool ~= tool then
+        rt.motionTool, rt.lastFireAt, rt.reloadAt = tool, nil, nil
+        rt.weaponKick, rt.weaponKickRate, rt.weaponPush, rt.weaponPushRate = Vector3.zero, Vector3.zero, Vector3.zero, Vector3.zero
+        rt.weaponSway, rt.weaponSwayRate, rt.lastWeaponAngles = Vector3.zero, Vector3.zero, nil
+        local ok, stamp = pcall(function() return tool:GetAttribute('LastReload') end)
+        rt.reloadStamp = ok and stamp or nil
+    end
+    rt.weaponClock = (rt.weaponClock or 0) + dt
+    if active and tool then
+        local ok, stamp = pcall(function() return tool:GetAttribute('LastReload') end)
+        if ok and type(stamp) == 'number' and stamp ~= rt.reloadStamp then
+            if type(rt.reloadStamp) == 'number' then rt.reloadAt = now end
+            rt.reloadStamp = stamp
+        end
+    end
+    local reloadTime = rt.reloadAt and (now - rt.reloadAt) / config.reloadDuration or -1
+    rt.reloadPhase = active and reloadTime >= 0 and reloadTime < 1 and reloadTime or nil
+    rt.reloadBlend = rt.reloadPhase and weaponEase(rt.reloadPhase / 0.16) * (1 - weaponEase((rt.reloadPhase - 0.78) / 0.22)) or 0
+    local inputAllowed = UserInputService:GetFocusedTextBox() == nil
+    local requested = inputAllowed and (weaponVisual.aimToggle or UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2))
+    -- The hidden game's low-ready arm may already point forward. It is useful
+    -- for hand alignment, but must not make the head stay in an ADS lean.
+    rt.headAimBlend, rt.headAimRate = weaponSpring(rt.headAimBlend or 0, rt.headAimRate or 0,
+        active and requested and 1 or 0, config.aimFrequency, dt)
+    rt.headAimBlend = math.clamp(rt.headAimBlend, 0, 1)
+    local source = active and sourceWeaponArm(character, 1)
+    if source then
+        local direction = root.CFrame:VectorToObjectSpace((source.wrist - source.shoulder) / source.length)
+        requested = requested or (direction.Z < -0.50 and direction.Y > -0.55)
+    end
+    local alpha = 1 - math.exp(-config.transitionRate * dt)
+    rt.gunBlend = mix(rt.gunBlend or 0, active and 1 or 0, alpha)
+    rt.aimBlend, rt.aimRate = weaponSpring(rt.aimBlend or 0, rt.aimRate or 0,
+        active and requested and 1 or 0, config.aimFrequency, dt)
+    rt.aimBlend = math.clamp(rt.aimBlend, 0, 1)
+    local camera = Workspace.CurrentCamera
+    local pitch = camera and math.asin(math.clamp(camera.CFrame.LookVector.Y, -1, 1)) or 0
+    rt.weaponPitch = mix(rt.weaponPitch or 0, math.clamp(pitch, -math.rad(55), math.rad(55)), alpha)
+    local direction = camera and root.CFrame:VectorToObjectSpace(camera.CFrame.LookVector) or Vector3.new(0, 0, -1)
+    local angles = Vector3.new(pitch, math.atan2(-direction.X, -direction.Z), 0)
+    local delta = rt.lastWeaponAngles and angles - rt.lastWeaponAngles or Vector3.zero
+    delta = Vector3.new(math.atan2(math.sin(delta.X), math.cos(delta.X)), math.atan2(math.sin(delta.Y), math.cos(delta.Y)), 0)
+    rt.lastWeaponAngles = angles
+    local inertia = Vector3.new(math.clamp(-delta.X / math.max(dt, 1e-4), -3, 3),
+        math.clamp(-delta.Y / math.max(dt, 1e-4), -3, 3), 0) * (0.018 - 0.011 * rt.aimBlend)
+    rt.weaponSway, rt.weaponSwayRate = weaponSpring(rt.weaponSway or Vector3.zero, rt.weaponSwayRate or Vector3.zero,
+        active and inertia or Vector3.zero, 15, dt)
+    local age = weaponVisual.fireAt and now - weaponVisual.fireAt or math.huge
+    if active and weaponVisual.fireAt and rt.lastFireAt ~= weaponVisual.fireAt then
+        rt.lastFireAt, rt.shotCount = weaponVisual.fireAt, (rt.shotCount or 0) + 1
+        if age >= 0 and age < 0.25 then
+            local strength = (1.12 - 0.30 * rt.aimBlend) * (1 - 0.15 * (rt.crouch or 0)) * math.exp(-age * 6)
+            local impulse = config.recoilImpulse * strength
+            local side = rt.shotCount % 2 == 0 and -1 or 1
+            rt.weaponKickRate = (rt.weaponKickRate or Vector3.zero) + Vector3.new(impulse.X, impulse.Y * side, impulse.Z * side)
+            rt.weaponPushRate = (rt.weaponPushRate or Vector3.zero) + config.pushImpulse * strength
+        end
+    end
+    if not active then
+        rt.weaponKick, rt.weaponKickRate, rt.weaponPush, rt.weaponPushRate = Vector3.zero, Vector3.zero, Vector3.zero, Vector3.zero
+        rt.weaponRecoil, rt.slideCycle, rt.fireReady, rt.reloadBlend, rt.reloadPhase = 0, 0, 0, 0, nil
+    else
+        local kick, rate = weaponSpring(rt.weaponKick or Vector3.zero, rt.weaponKickRate or Vector3.zero, Vector3.zero, config.recoilFrequency, dt)
+        rt.weaponKick, rt.weaponKickRate = Vector3.new(math.clamp(kick.X, -0.035, 0.23), math.clamp(kick.Y, -0.06, 0.06), math.clamp(kick.Z, -0.06, 0.06)), rate
+        rt.weaponPush, rt.weaponPushRate = weaponSpring(rt.weaponPush or Vector3.zero, rt.weaponPushRate or Vector3.zero, Vector3.zero, config.pushFrequency, dt)
+        if rt.weaponPush.Magnitude > 0.07 then rt.weaponPush = rt.weaponPush.Unit * 0.07 end
+        rt.weaponRecoil = math.clamp(rt.weaponKick.X / 0.10, 0, 2.3)
+        rt.slideCycle = age >= 0 and age < 0.095 and math.sin(math.pi * age / 0.095)^2 or 0
+        local fireTarget = age >= 0 and age < 0.35 and 1 or 0
+        rt.fireReady = mix(rt.fireReady or 0, fireTarget, 1 - math.exp(-(fireTarget > 0 and 28 or 9) * dt))
+    end
+    rt.weaponSprint = mix(rt.weaponSprint or 0, active and (rt.sprintBlend or 0) * (1 - rt.aimBlend) or 0, 1 - math.exp(-10 * dt))
+    rt.weaponMode = not active and 'unarmed' or rt.reloadPhase and 'reload' or age >= 0 and age < 0.20 and 'fire'
+        or rt.aimBlend > 0.5 and 'aim' or rt.weaponSprint > 0.5 and 'sprint' or 'low-ready'
+end
+
+local function setBoneModelFrame(entry, frame)
+    local parent = entry.parent and posedBoneFrame(entry.parent, {}) or CFrame.identity
+    entry.bone.Transform = (parent * entry.bind):ToObjectSpace(frame)
+end
+
+local function turnBoneToward(entry, child, direction)
+    local cache = {}
+    local frame = posedBoneFrame(entry, cache)
+    local delta = posedBoneFrame(child, cache).Position - frame.Position
+    if delta.Magnitude < 1e-5 then return false end
+    local rotation = directionRotation(delta, direction)
+    setBoneModelFrame(entry, CFrame.new(frame.Position) * rotation * frame.Rotation)
+    return true
+end
+
+local function solveWeaponArm(g, target, pole, handRotation, weight)
+    local oldUpper, oldLower, oldHand = g.boneEntry.bone.Transform, g.mid.bone.Transform, g.tip.bone.Transform
+    g.tip.bone.Transform = g.palm
+    local base = posedBoneFrame(g.boneEntry, {}).Position
+    local upperDir, lowerDir = weaponArmIK(base, target, pole, g.upperLength, g.lowerLength)
+    if not upperDir then g.tip.bone.Transform = oldHand; return end
+    turnBoneToward(g.boneEntry, g.mid, upperDir)
+    turnBoneToward(g.mid, g.tip, lowerDir)
+    local wrist = posedBoneFrame(g.tip, {})
+    setBoneModelFrame(g.tip, CFrame.new(wrist.Position) * handRotation * g.handBasis:Inverse())
+    local forearm = posedBoneFrame(g.mid, {})
+    g.lowerPose = forearm.Rotation * g.mid.rest.Rotation:Inverse()
+    for _, sleeve in ipairs(g.sleeveRoots) do
+        local old = sleeve.entry.bone.Transform
+        setBoneModelFrame(sleeve.entry, forearm * g.mid.rest:ToObjectSpace(sleeve.entry.rest))
+        sleeve.entry.bone.Transform = old:Lerp(sleeve.entry.bone.Transform, weight)
+    end
+    g.boneEntry.bone.Transform = oldUpper:Lerp(g.boneEntry.bone.Transform, weight)
+    g.mid.bone.Transform = oldLower:Lerp(g.mid.bone.Transform, weight)
+    g.tip.bone.Transform = oldHand:Lerp(g.tip.bone.Transform, weight)
+end
+
+local function solveWeaponPalm(g, contact, pole, hand, weight)
+    local rotation = hand * g.handBasis:Inverse()
+    local wrist = contact - rotation:VectorToWorldSpace(g.gripOffset or Vector3.zero)
+    solveWeaponArm(g, wrist, pole, hand, weight)
+end
+
+local function mikuPalmPosition(g)
+    return posedBoneFrame(g.tip, {}):PointToWorldSpace(g.gripOffset or Vector3.zero)
+end
+
+local function poseMikuWeaponTorso(rt)
+    local gun, aim = rt.gunBlend or 0, weaponEase(rt.aimBlend or 0)
+    local kick, reload = rt.weaponRecoil or 0, rt.reloadBlend or 0
+    local attack, _, _, slash = knifePose(rt, rt.weaponNow or os.clock())
+    local rotation = CFrame.Angles(math.rad(-2.5 * aim + 1.6 * kick + 2 * reload) * gun,
+        (MIKU_WEAPON_POSE.stanceYaw * aim + math.rad(5) * reload) * gun + slash * attack * 0.20,
+        math.rad(-1.2 * aim) * gun - attack * math.rad(2.0))
+    for _, entry in ipairs(rt.rig.spines or {}) do
+        entry.bone.Transform *= entry.inverseAxes * rotation * entry.axes
+    end
+end
+
+local function poseMikuWeaponFingers(rt, g)
+    local hold = (rt.gunBlend or 0) * (g.side > 0 and 1 or weaponEase(math.max(rt.aimBlend or 0, (rt.fireReady or 0) * 0.68)))
+    local reload = g.side < 0 and (rt.reloadBlend or 0) or 0
+    for _, finger in ipairs(g.fingers or {}) do
+        local bend = finger.thumb and 22 or finger.trigger and g.side > 0 and 24 or 48 + finger.depth * 7
+        if finger.trigger and g.side > 0 then bend += 12 * (rt.slideCycle or 0) end
+        local angle = math.rad(bend) * hold * (1 - reload * 0.60)
+        finger.entry.bone.Transform = CFrame.fromAxisAngle(finger.axis, angle)
+    end
+end
+
+local function extendedWeaponAim(right, left, middle, aimRotation, length, supportOffset)
+    local config = MIKU_WEAPON_POSE
+    local origin = middle + aimRotation:VectorToWorldSpace(Vector3.new(config.aimSide, config.aimUp, 0) * length)
+    local forward = aimRotation.LookVector
+    local minimum, maximum = 0, math.huge
+    local function limit(g, shift, bend, roll)
+        if not g or not g.handBasis then return end
+        local hand = aimRotation * CFrame.Angles(math.pi/2, 0, roll)
+        local palm = (hand * g.handBasis:Inverse()):VectorToWorldSpace(g.gripOffset or Vector3.zero)
+        local delta = origin + shift - palm - posedBoneFrame(g.boneEntry, {}).Position
+        local reach = math.sqrt(g.upperLength^2 + g.lowerLength^2 + 2*g.upperLength*g.lowerLength*math.cos(bend))
+        local along = delta:Dot(forward)
+        local perpendicular = math.max(0, delta:Dot(delta) - along^2)
+        if perpendicular >= reach^2 then maximum = math.min(maximum, config.aimForward * length); return end
+        local span = math.sqrt(reach^2 - perpendicular)
+        minimum, maximum = math.max(minimum, -along-span), math.min(maximum, -along+span)
+    end
+    local rightHand = aimRotation * CFrame.Angles(math.pi/2,0,0)
+    limit(right,Vector3.zero,config.aimRightBend,0)
+    limit(left,rightHand:VectorToWorldSpace(config.gripInset) + aimRotation:VectorToWorldSpace(supportOffset * length),
+        config.aimLeftBend,math.rad(-12))
+    local distance = maximum < math.huge and math.max(0,maximum - length*0.008) or config.aimForward * length
+    if maximum < minimum then distance = config.aimForward * length end
+    return origin + forward * distance
+end
+
+local function poseMikuWeaponArms(rt, root, bodyRotation)
+    for _, g in ipairs(rt.rig.limbs) do g.weaponRight, g.weaponHandRotation = nil, nil end
+    local weight = rt.gunBlend or 0
+    local right, left = rt.rig.groups.armR, rt.rig.groups.armL
+    if weight < 0.001 or not right or not right.mid then return end
+    local config, aim = MIKU_WEAPON_POSE, weaponEase(rt.aimBlend or 0)
+    local ready = math.max(aim, weaponEase(rt.fireReady or 0) * 0.68)
+    local sprint, reload = rt.weaponSprint or 0, rt.reloadBlend or 0
+    local kick, sway = rt.weaponKick or Vector3.zero, rt.weaponSway or Vector3.zero
+    local time, phase = rt.weaponClock or 0, rt.phase or 0
+    local rotation = root.CFrame.Rotation * bodyRotation
+    local aimRotation = bodyRotation:Inverse() * CFrame.Angles((rt.weaponPitch or 0) + kick.X + sway.X,
+        kick.Y + sway.Y, kick.Z)
+    for _, g in ipairs(rt.rig.limbs) do
+        if not g.leg and g.shoulder then
+            local lift = math.rad(3 * ready - 1.5 * reload + (rt.weaponRecoil or 0) * 0.7) * weight
+            g.shoulder.bone.Transform *= g.shoulder.inverseAxes * CFrame.Angles(0, -g.side * lift * 0.25, g.side * lift) * g.shoulder.axes
+        end
+    end
+    local rightBase = posedBoneFrame(right.boneEntry, {}).Position
+    local leftBase = left and left.mid and posedBoneFrame(left.boneEntry, {}).Position or rightBase
+    local length = right.upperLength + right.lowerLength
+    if left and left.mid then length = math.min(length, left.upperLength + left.lowerLength) end
+    local middle = (rightBase + leftBase) * 0.5
+    local movement = (rt.runBlend or 0) * (1 - 0.75 * aim) * (1 - 0.6 * (rt.crouch or 0))
+    local breath = math.sin(time * 1.85) * 0.003 * (1 - 0.65 * aim)
+    local impact = (rt.landImpulse or 0) * math.sin(math.pi * (rt.landTimer or 0) / LAND_DURATION)
+    local detail = Vector3.new(math.sin(phase) * 0.009 * movement,
+        breath + math.cos(phase * 2) * 0.006 * movement - impact * 0.018, math.sin(phase * 2) * 0.004 * movement)
+    local supportOffset = config.supportOffset * (weaponVisual.scale or 1)
+    local aimTarget = extendedWeaponAim(right,left,middle,aimRotation,length,supportOffset)
+        + aimRotation:VectorToWorldSpace(((rt.weaponPush or Vector3.zero) + detail) * length)
+    local actualGrip
+    -- Solve right hands before support hands, including duplicate sleeve rigs.
+    for _, side in ipairs({1, -1}) do
+    for _, g in ipairs(rt.rig.limbs) do
+        if not g.leg and g.handBasis and g.side == side then
+            local base = posedBoneFrame(g.boneEntry, {}).Position
+            local total = g.upperLength + g.lowerLength
+            local idle = base + (Vector3.new(g.side * config.idleOut, -config.idleDrop, -config.idleForward) + detail * 0.65) * total
+            local raised = aimTarget
+            if g.side < 0 then raised = (actualGrip or aimTarget) + aimRotation:VectorToWorldSpace(supportOffset * length) end
+            local target = idle:Lerp(raised, ready)
+            local carry = middle + Vector3.new(g.side > 0 and 0.13 or -0.015, -0.31, -0.34) * length
+            target = target:Lerp(carry, sprint * (1 - reload))
+            local draw = 4 * weight * (1 - weight)
+            target += Vector3.new(0, -0.07 * draw - 0.035 * (rt.airBlend or 0), 0.025 * draw) * length
+            local pole = aimRotation:VectorToWorldSpace(Vector3.new(g.side * (0.16 - 0.05 * aim), -1, 0.24 + 0.15 * reload))
+            local idleHand = CFrame.Angles(math.rad(8) + kick.X * 0.6 + sway.X, sway.Y, 0)
+            local aimHand = aimRotation * CFrame.Angles(math.pi * 0.5, 0, g.side < 0 and math.rad(-12) or 0)
+            local hand = idleHand:Lerp(aimHand, ready):Lerp(CFrame.Angles(math.rad(62), math.rad(-18), math.rad(12)), sprint)
+            target += Vector3.new(0.01, -0.055, 0.075) * reload * length
+            hand *= CFrame.Angles(math.rad(12) * reload, math.rad(-14) * reload, math.rad(-18) * reload)
+            if g.side < 0 and rt.reloadPhase then
+                local reloadTarget = (actualGrip or aimTarget) + aimRotation:VectorToWorldSpace(
+                    (supportOffset + weaponCurve(reloadHandKeys, rt.reloadPhase)) * length)
+                target = target:Lerp(reloadTarget, reload)
+            end
+            solveWeaponPalm(g, target, pole, hand, weight)
+            if g == right then
+                actualGrip = mikuPalmPosition(g) + (posedBoneFrame(g.tip, {}).Rotation * g.handBasis):VectorToWorldSpace(config.gripInset)
+            end
+            g.weaponHandRotation = rotation * posedBoneFrame(g.tip, {}).Rotation * g.handBasis
+            poseMikuWeaponFingers(rt, g)
+        end
+    end
+    end
+end
+
+local function weaponHeadRotation(rt, bodyRotation)
+    local aim = weaponEase(rt.headAimBlend ~= nil and rt.headAimBlend or (rt.aimBlend or 0)) * (rt.gunBlend or 0)
+    local rotation = CFrame.Angles((MIKU_WEAPON_POSE.headPitch + (rt.weaponPitch or 0) * 0.25) * aim
+        + math.rad(0.8) * (rt.weaponRecoil or 0) * aim,
+        (MIKU_WEAPON_POSE.headYaw + math.rad(-3) * (rt.reloadBlend or 0)) * aim, MIKU_WEAPON_POSE.headRoll * aim)
+    bodyRotation = bodyRotation or CFrame.identity
+    return bodyRotation:Inverse() * rotation * bodyRotation
+end
+
+local function poseMikuWeaponHead(rt, bodyRotation)
+    local rotation = weaponHeadRotation(rt, bodyRotation)
+    for _, entry in ipairs(rt.rig.heads or {}) do
+        local current = posedBoneFrame(entry, {})
+        -- Apply the lean in character space, then solve through the actual
+        -- animated parent/helper chain instead of reusing bind-space axes.
+        setBoneModelFrame(entry, CFrame.new(current.Position) * rotation * current.Rotation)
+    end
+end
+
+local function poseRigidHead(rt, centerCF, bodyRotation)
+    local head = rt.rig.rigidHead
+    if not head then return end
+    local driver = head.driver
+    local inherited = driver and posedBoneFrame(driver, {}) * driver.rest:Inverse() or CFrame.identity
+    local pivot = inherited * head.pivot
+    local rotation = weaponHeadRotation(rt, bodyRotation)
+    local delta = CFrame.new(pivot.Position) * rotation * CFrame.new(-pivot.Position) * inherited
+    for _, item in ipairs(head.parts) do
+        if item.part.Parent then item.part.CFrame = centerCF * delta * item.rest end
+    end
+end
+
+local function followDetachedHair(rt)
+    local rig = rt.rig
+    if not rig.namedHead or not rig.headFollowers then return end
+    local delta = posedBoneFrame(rig.namedHead, {}) * rig.namedHead.rest:Inverse()
+    for _, entry in ipairs(rig.headFollowers) do
+        setBoneModelFrame(entry, delta * posedBoneFrame(entry, {}))
+    end
+end
+
 local function animateMikuLimbs(rt, pitch, dt, bodyRotation)
     local run, air = rt.runBlend, rt.airBlend
     local crouch = rt.crouch * (1 - air)
@@ -30929,7 +24885,10 @@ local function animateMikuLimbs(rt, pitch, dt, bodyRotation)
     local drop, shift, legs = 0, 0, 0
     local lowest = math.huge
     local land = rt.landImpulse * math.sin(math.pi * rt.landTimer / LAND_DURATION) * (1 - air)
+    local sprint = rt.sprintBlend or 0
+    local attack, slashUpper, slashLower, slashAcross = knifePose(rt, os.clock())
     for _, g in ipairs(rt.rig.limbs) do
+        for _, finger in ipairs(g.fingers or {}) do finger.entry.bone.Transform = CFrame.identity end
         local upper, lower
         local phase = rt.phase * 4 / math.pi + (g.side > 0 and 4 or 0)
         if g.leg then
@@ -30938,8 +24897,8 @@ local function animateMikuLimbs(rt, pitch, dt, bodyRotation)
             drop += sink
             legs += 1
             local strideWeight = run * (1 - 0.72 * crouch)
-            local walkHip = stride(strideHip, phase) * strideWeight + land * 19
-            local walkKnee = stride(strideKnee, phase) * strideWeight + land * 38
+            local walkHip = mix(stride(walkHipKeys, phase), stride(strideHip, phase), sprint) * strideWeight + land * 19
+            local walkKnee = math.max(0, mix(stride(walkKneeKeys, phase), stride(strideKnee, phase), sprint)) * strideWeight + land * 38
             local jumpHip = g.side < 0 and mix(32, 14, fall) or mix(-4, 24, fall)
             local jumpKnee = g.side < 0 and mix(43, 29, fall) or mix(12, 55, fall)
             local hip = thigh + math.rad(mix(walkHip, jumpHip, air)) - pitch
@@ -30948,22 +24907,23 @@ local function animateMikuLimbs(rt, pitch, dt, bodyRotation)
             lower = CFrame.Angles(hip - flex, 0, 0) * g.lowerRest
             -- Keep the sole close to level while the foot supports weight.
             local toePitch = math.rad(mix(math.max(0, walkKnee - 20) * 0.55, 19, air)) + heel * 11
-            if #g.tip.children > 0 then
-                local ankle = -pitch - toePitch
-                rotateBone(g.tip, lower:Inverse() * CFrame.Angles(ankle, 0, 0))
-            end
+            local ankle = -pitch - toePitch
+            rotateBone(g.tip, lower:Inverse() * CFrame.Angles(ankle, 0, 0))
             local hipY = bodyRotation:VectorToWorldSpace(g.pivot).Y
             local ankleY = hipY - g.upperLength * math.cos(hip + pitch) - g.lowerLength * math.cos(hip + pitch - flex)
             lowest = math.min(lowest, ankleY - g.sole * math.cos(toePitch) - g.toe * math.sin(toePitch))
         else
             local pump = run * (1 - 0.73 * crouch)
-            local arm = stride(strideArm, phase) * pump - 6 * crouch + 7 * land
-            local elbow = mix(3, stride(strideElbow, phase), pump) + 9 * crouch + 14 * land
+            local arm = mix(stride(walkArmKeys, phase), stride(strideArm, phase), sprint) * pump - 6 * crouch + 7 * land
+            local elbow = mix(3, mix(stride(walkElbowKeys, phase), stride(strideElbow, phase), sprint), pump) + 9 * crouch + 14 * land
+            local breathe = math.sin((rt.weaponClock or 0) * 1.85 + g.side * 0.25) * (1 - run) * (1 - air)
+            arm += breathe * 0.8
+            elbow += (0.5 + breathe * 0.5) * (1 - run) * (1 - air)
             local swing = math.rad(mix(arm, mix(67, 24, fall), air)) - pitch
             local flex = math.rad(mix(elbow, mix(67, 25, fall), air))
-            -- With no separate sleeve joint a large elbow bend sends the hand
-            -- through a rigid tube. Carry the missing swing at the shoulder.
-            local rigid = #g.sleeveRoots == 0
+            -- Miku's rigid cuffs need this guard. Other rigs do not need a
+            -- separate sleeve branch to bend their skinned elbows normally.
+            local rigid = rt.def.miku == true and #g.sleeveRoots == 0
             if rigid then
                 local limited = math.min(flex, math.rad(5 + 5 * pump + 6 * air))
                 swing += (flex - limited) * 0.52
@@ -30985,13 +24945,39 @@ local function animateMikuLimbs(rt, pitch, dt, bodyRotation)
                 out = math.max(out, minOut - math.rad(3))
                 foreOut = math.clamp(foreOut, out - math.rad(3), out + math.rad(3))
             end
-            upper = CFrame.Angles(swing, 0, g.side * out) * g.upperRest
-            lower = CFrame.Angles(fore, 0, g.side * foreOut) * g.lowerRest
+            if g.side > 0 then
+                local holding = rt.weaponBlend or 0
+                local aim = Workspace.CurrentCamera
+                local aimPitch = aim and math.asin(math.clamp(aim.CFrame.LookVector.Y, -1, 1)) or 0
+                swing = mix(swing, math.rad(rt.knife and 38 or 76) + aimPitch - pitch, holding)
+                fore = mix(fore, math.rad(rt.knife and 74 or 88) + aimPitch - pitch, holding)
+                out = mix(out, math.rad(8), holding)
+                foreOut = mix(foreOut, math.rad(5), holding)
+                swing = mix(swing, slashUpper - pitch, attack)
+                fore = mix(fore, slashLower - pitch, attack)
+                out = mix(out, math.rad(18), attack)
+                foreOut = mix(foreOut, math.rad(12), attack)
+            elseif rt.knife then
+                swing = mix(swing, math.rad(34) - pitch, attack)
+                fore = mix(fore, math.rad(78) - pitch, attack)
+                out = mix(out, math.rad(14), attack)
+                foreOut = mix(foreOut, math.rad(18), attack)
+            end
+            local slashYaw = g.side > 0 and slashAcross * attack or 0
+            upper = CFrame.Angles(0, slashYaw, 0) * CFrame.Angles(swing, 0, g.side * out) * g.upperRest
+            lower = CFrame.Angles(0, slashYaw, 0) * CFrame.Angles(fore, 0, g.side * foreOut) * g.lowerRest
             g.sleeveLag = math.clamp(((g.lastFore or fore) - fore) / (dt * 13), -1, 1)
             g.lastFore, g.lowerPose = fore, lower
             -- Keep the wrist inline with the cuff throughout the swing.
             local extension = (rigid and 0.19 or 0.14) + 0.025 * pump * (1 - air) + 0.018 * air
             g.tip.bone.Transform = CFrame.new(g.wristAxis * extension) * g.palm
+            if rt.knife then
+                local wristRoll = g.side > 0 and slashAcross * attack * 0.18 or math.rad(8) * attack
+                g.tip.bone.Transform *= CFrame.Angles(0, 0, wristRoll)
+                for _, finger in ipairs(g.fingers or {}) do
+                    finger.entry.bone.Transform = CFrame.fromAxisAngle(finger.axis, math.rad(finger.thumb and 18 or 38) * (rt.weaponBlend or 0))
+                end
+            end
         end
         local relative = upper:Inverse() * lower
         rotateBone(g.boneEntry, upper)
@@ -31013,6 +24999,7 @@ end
 -- Probe the floor at a lower rate than the pose update. Never follow a
 -- floor ray in flight: the character root already carries the jump arc.
 local function mikuHeight(rt, root, hum, now, dt, inAir, lowest, bob, drop)
+    local modelOffsetY = -0.15 -- Visual calibration; does not move the physical character.
     if not rt.floorParams then
         local params = RaycastParams.new()
         params.FilterType = Enum.RaycastFilterType.Exclude
@@ -31027,27 +25014,50 @@ local function mikuHeight(rt, root, hum, now, dt, inAir, lowest, bob, drop)
         end
         rt.floorTarget = rt.floorDistance
     end
-    if not inAir and (not rt.nextProbe or now >= rt.nextProbe) then
+    if not inAir then
+        local excluded = {hum.Parent, model}
+        local morphs = Workspace:FindFirstChild('MorphAssets')
+        if morphs then
+            for _, obj in ipairs(morphs:GetChildren()) do
+                local tag = obj:FindFirstChild('Character')
+                if tag and (tag.Value == LP or tag.Value == hum.Parent or tostring(tag.Value):lower() == LP.Name:lower()) then
+                    table.insert(excluded, obj)
+                end
+            end
+        end
+        rt.floorParams.FilterDescendantsInstances = excluded
         local hit = Workspace:Raycast(root.Position, Vector3.new(0, -math.max(7, rt.floorDistance + 2), 0), rt.floorParams)
         if hit and hit.Normal.Y > 0.35 and hit.Distance > root.Size.Y * 0.45 then
             if not rt.nextProbe then rt.floorDistance = hit.Distance end
             rt.floorTarget = hit.Distance
+            rt.floorY = hit.Position.Y
+        else
+            rt.floorY = nil
         end
         rt.nextProbe = now + (rt.smoothSpeed > 0.5 and 0.055 or 0.18)
     elseif inAir then
         rt.nextProbe = nil
     end
     rt.floorDistance += (rt.floorTarget - rt.floorDistance) * (1 - math.exp(-32 * dt))
+    if not inAir then
+        rt.floorDistance = rt.floorY and (root.Position.Y - rt.floorY) or rt.floorTarget
+    end
     local base = rt.halfHeight - rt.floorDistance - drop
     local ground = -lowest - rt.floorDistance
     -- Keep the airborne phase of a stride, without adding a second bounce
     -- during foot contact or while standing still.
-    local strideLift = rt.halfHeight * 0.049 * rt.runBlend * (1 - rt.crouch)
-    local planted = math.clamp(ground, base - rt.halfHeight * 0.035 - strideLift, base + rt.halfHeight * 0.09)
-    return mix(planted, base + bob, rt.airBlend) + heightTrim
+    -- The old clamp forced short/reposed legs back up toward the bounding-box
+    -- centre. Ground contact must be solved from the posed feet, without it.
+    local planted = ground + 0.005
+    return mix(planted, base + bob, rt.airBlend) + modelOffsetY + heightTrim
 end
 
 local function updateAssetAnimation(rt, root, hum)
+    if rt.previewOnly then
+        -- Follow the character without guessing or rewriting incomplete joints.
+        model:PivotTo(root.CFrame * BASE_C0)
+        return
+    end
     local now = os.clock()
     local dt = math.clamp(now - (rt.lastT or now), 0, 0.1)
     rt.lastT = now
@@ -31063,11 +25073,22 @@ local function updateAssetAnimation(rt, root, hum)
     local vy = vel.Y
     local inAir = hum.FloorMaterial == Enum.Material.Air
 
+    if usesHumanoidMotion(rt.def) and isBoneRig then
+        scanWeaponVisual(hum.Parent, rt, now)
+        rt.weaponBlend = animLerp(rt.weaponBlend or 0, rt.holdingTool and 1 or 0, 12, dt)
+        updateMikuWeaponState(rt, hum.Parent, root, dt, now)
+        for _, entry in ipairs(rig.heads or {}) do entry.bone.Transform = CFrame.identity end
+    end
+
     rt.smoothSpeed = animLerp(rt.smoothSpeed, speed, 8, dt)
     rt.runBlend = animLerp(rt.runBlend, math.clamp(rt.smoothSpeed / 12, 0, 1), 8, dt)
-    local airRate = rt.def.miku and (1 - math.exp(-(inAir and 22 or 16) * dt)) / dt or 10
+    if usesHumanoidMotion(rt.def) then
+        -- Use observed speed, not Shift: the game owns sprint activation.
+        rt.sprintBlend = animLerp(rt.sprintBlend or 0, math.clamp((rt.smoothSpeed - 16) / 7, 0, 1), 9, dt)
+    end
+    local airRate = usesHumanoidMotion(rt.def) and (1 - math.exp(-(inAir and 22 or 16) * dt)) / dt or 10
     rt.airBlend = animLerp(rt.airBlend, inAir and 1 or 0, airRate, dt)
-    if rt.def.miku then
+    if usesHumanoidMotion(rt.def) then
         -- Lift both hands on takeoff; open the arms as vertical speed reverses.
         -- Stepping off a ledge goes directly to the falling pose.
         if inAir and not rt.wasAir then
@@ -31098,8 +25119,9 @@ local function updateAssetAnimation(rt, root, hum)
 
     if not inAir and rt.smoothSpeed > 0.4 then
         local freq = profile.runFreq * math.clamp(rt.smoothSpeed / 14, 0.4, 1.25)
-        if rt.def.miku then
-            freq = profile.runFreq * math.clamp(rt.smoothSpeed / 16, 0.40, 1.06) * (1 - 0.24 * rt.crouch)
+        if usesHumanoidMotion(rt.def) then
+            freq = mix(7.8, profile.runFreq * 1.15, rt.sprintBlend)
+                * math.clamp(rt.smoothSpeed / mix(12, 23, rt.sprintBlend), 0.3, 1.35) * (1 - 0.24 * rt.crouch)
         end
         rt.phase = rt.phase + dt * freq
     end
@@ -31162,7 +25184,7 @@ local function updateAssetAnimation(rt, root, hum)
     end
 
     local localVel
-    if rt.def.miku then
+    if usesHumanoidMotion(rt.def) then
         local c = rt.crouch
         targetLegL *= 1 - 0.60 * c
         targetLegR *= 1 - 0.60 * c
@@ -31205,13 +25227,25 @@ local function updateAssetAnimation(rt, root, hum)
 
     local height, shift = OFFSET_Y + bob, 0
     local bodyRotation = CFrame.Angles(deg(pitchDeg), yaw, roll)
-    if isBoneRig and rt.def.miku then
+    if isBoneRig and usesHumanoidMotion(rt.def) then
         local drop, lowest
         drop, shift, lowest = animateMikuLimbs(rt, deg(pitchDeg), dt, bodyRotation)
-        if lowest then height = mikuHeight(rt, root, hum, now, dt, inAir, lowest, bob, drop) end
         updateMikuCloth(rt, localVel, dt, now, deg(pitchDeg), squash)
+        poseMikuWeaponTorso(rt)
+        poseMikuWeaponArms(rt, root, bodyRotation)
+        poseMikuWeaponHead(rt, bodyRotation)
+        followDetachedHair(rt)
+        lowest = posedSoleHeight(rt, root.CFrame.Rotation * bodyRotation) or lowest
+        if lowest then height = mikuHeight(rt, root, hum, now, dt, inAir, lowest, bob, drop) end
     end
     local centerCF = root.CFrame * CFrame.new(swayX, height, shift) * bodyRotation
+    if isBoneRig and usesHumanoidMotion(rt.def) then
+        -- Foot heights and floor probes are world-Y values. A tilted physical
+        -- root must not rotate the vertical ground correction into X/Z.
+        local offset = root.CFrame:VectorToWorldSpace(Vector3.new(swayX, 0, shift))
+        centerCF = CFrame.new(root.Position + Vector3.new(offset.X, height, offset.Z))
+            * root.CFrame.Rotation * bodyRotation
+    end
 
     if isBoneRig then
         for gname, g in pairs(rig.groups) do
@@ -31222,6 +25256,8 @@ local function updateAssetAnimation(rt, root, hum)
             end
         end
         model:PivotTo(centerCF)
+        poseRigidHead(rt, centerCF, bodyRotation)
+        if usesHumanoidMotion(rt.def) then updateWeaponVisual(rt, hum.Parent, centerCF) end
         return
     end
 
@@ -31261,10 +25297,95 @@ local function updateAssetAnimation(rt, root, hum)
     end
 end
 
+local function normalizeAssetFacing(m, def, centerCF)
+    m.WorldPivot = centerCF
+    if def.rigSchema == "ayano" then
+        -- The observed toes point along the master Part's local -Z. Use that
+        -- actual import frame instead of guessing a fixed yaw for this asset.
+        local ok, root = pcall(function() return m:FindFirstChild("HumanoidRootPart", true) end)
+        if ok and root and root:IsA("BasePart") then
+            m:PivotTo(centerCF * root.CFrame.Rotation:Inverse())
+            m.WorldPivot = centerCF
+        end
+    end
+    local yaw = def.assetYaw or 0
+    if yaw ~= 0 then
+        -- Normalize geometry and bone bind space together before rig discovery.
+        m:PivotTo(centerCF * CFrame.Angles(0, math.rad(yaw), 0))
+        m.WorldPivot = centerCF
+    end
+end
+
+local function assessHumanoidRig(rt)
+    local rig = rt.rig or {}
+    local report = {name = rt.def.name, asset = rt.def.model, state = "rejected", bones = #(rig.bones or {}),
+        mode = rig.mode or "none", chains = {}, missing = {}, secondaryChains = 0, clothBones = #(rig.cloth or {}),
+        schema = rig.schema or "geometric", sharedHostMeshes = 0,
+        weightsVerified = false, appearanceVerified = false}
+    local function descendant(entry, ancestor)
+        local parent = entry and entry.parent
+        local visited = {}
+        while parent and not visited[parent] do
+            if parent == ancestor then return true end
+            visited[parent] = true
+            parent = parent.parent
+        end
+        return false
+    end
+    local function meshHost(entry)
+        local object = entry and entry.bone
+        while object do
+            if object:IsA("MeshPart") or object:IsA("BasePart") then return object end
+            object = object.Parent
+        end
+    end
+    local used = {}
+    for _, key in ipairs({"armL", "armR", "legL", "legR"}) do
+        local g = rig.groups and rig.groups[key]
+        local a, b, c = g and g.boneEntry, g and g.mid, g and g.tip
+        local host = meshHost(a)
+        local linkedHost = host and rig.schema == "ayano" and rig.sharedMeshHosts and rig.sharedMeshHosts[host]
+        local valid = rig.mode == "bones" and a and b and c and a ~= b and b ~= c and a ~= c
+            and not used[a] and not used[b] and not used[c] and host and host == meshHost(b) and host == meshHost(c)
+            and (host:IsA("MeshPart") or linkedHost)
+            and descendant(b, a) and descendant(c, b)
+        if valid then
+            for _, length in ipairs({(b.pos - a.pos).Magnitude, (c.pos - b.pos).Magnitude}) do
+                if length ~= length or length <= 0.0001 or length == math.huge then valid = false end
+            end
+        end
+        if valid then
+            used[a], used[b], used[c] = true, true, true
+            report.chains[key] = {a.bone.Name, b.bone.Name, c.bone.Name}
+        else
+            table.insert(report.missing, key)
+        end
+    end
+    if #(rig.heads or {}) == 0 then table.insert(report.missing, "head/neck") end
+    for _, tail in pairs(rig.tails or {}) do
+        if #(tail.chain or {}) > 0 then report.secondaryChains += 1 end
+    end
+    for _, count in pairs(rig.sharedMeshHosts or {}) do report.sharedHostMeshes += count end
+    if #report.missing == 0 then
+        report.state = "structure-ready"
+        report.reason = "Bone chains found; skin weights and appearance still need an in-game check"
+    else
+        report.reason = "Unsupported or incomplete Bone rig: " .. table.concat(report.missing, ", ")
+    end
+    return report
+end
+
 local function createAssetVisual(m)
     local def = MODELS[currentIndex]
+    if def.requireBoneRig then
+        modelRigReports[def.model] = {name = def.name, asset = def.model, state = "loading"}
+    end
     local objs = loadAssetModel(def.model)
-    if not objs then return false end
+    if not objs then
+        modelRigReports[def.model] = {name = def.name, asset = def.model, state = "load-failed",
+            reason = "Roblox did not provide this model asset"}
+        return false
+    end
 
     for _, obj in ipairs(objs) do
         if obj and obj:IsA("Instance") then
@@ -31275,13 +25396,21 @@ local function createAssetVisual(m)
     sanitizeLoaded(m)
 
     local okBox, boxCF, boxSize = pcall(function() return m:GetBoundingBox() end)
-    if not okBox or not boxSize or boxSize.Y <= 0 then return false end
+    if not okBox or not boxSize or boxSize.Y <= 0 then
+        modelRigReports[def.model] = {name = def.name, asset = def.model, state = "rejected", reason = "Invalid model bounds"}
+        return false
+    end
 
     local targetHeight = manualScales[def.model] or REFERENCE_SCALE
     local factor = targetHeight / boxSize.Y
     if math.abs(factor - 1) > 0.001 then
         local okScale = pcall(function() m:ScaleTo(factor) end)
         if not okScale then
+            if def.requireBoneRig then
+                modelRigReports[def.model] = {name = def.name, asset = def.model, state = "rejected",
+                    reason = "Roblox could not scale geometry and bone bind frames together"}
+                return false
+            end
             local center = boxCF.Position
             for _, d in ipairs(m:GetDescendants()) do
                 if d:IsA("BasePart") then
@@ -31300,8 +25429,23 @@ local function createAssetVisual(m)
     local finalCF = (okBox2 and boxCF2) or boxCF
     local finalSize = (okBox2 and boxSize2) or boxSize
     local centerCF = CFrame.new(finalCF.Position)
-    m.WorldPivot = centerCF
+    normalizeAssetFacing(m, def, centerCF)
     assetRuntime = createAssetRuntime(m, def, centerCF, finalSize)
+    if def.requireBoneRig then
+        local report = assessHumanoidRig(assetRuntime)
+        modelRigReports[def.model] = report
+        if report.state ~= "structure-ready" then
+            if def.allowIncompleteRig then
+                assetRuntime.previewOnly = true
+                report.state = "preview"
+                report.reason = "Model loaded for rig dump; unresolved chains: " .. table.concat(report.missing, ", ")
+            else
+                assetRuntime = nil
+                return false
+            end
+        end
+        print("[Sahura][Model] " .. def.name .. ": " .. report.state .. " — " .. report.reason)
+    end
     return true
 end
 
@@ -31311,16 +25455,23 @@ local function createSahuraModel(character)
 
     local m = Instance.new("Model")
     m.Name = "SahuraModel"
-    m.Parent = Workspace
+    -- Keep downloaded scripts outside the DataModel until sanitizeLoaded removes them.
     assetRuntime = nil
 
     local def = MODELS[currentIndex]
     if def.model then
-        if not createAssetVisual(m) then
+        local ok, loaded = pcall(createAssetVisual, m)
+        if not ok or not loaded then
             pcall(function() m:Destroy() end)
-            notify("Failed to load model asset")
+            assetRuntime = nil
+            if not ok then
+                modelRigReports[def.model] = {name = def.name, asset = def.model, state = "load-failed", reason = tostring(loaded):sub(1, 240)}
+            end
+            local report = modelRigReports[def.model]
+            notify(report and report.reason or "Failed to load model asset")
             return nil
         end
+        m.Parent = Workspace
         return m
     end
 
@@ -31353,6 +25504,7 @@ local function createSahuraModel(character)
     weld.Parent = part
 
     m.PrimaryPart = part
+    m.Parent = Workspace
     return m
 end
 
@@ -31453,6 +25605,8 @@ local function updateModel()
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     if (not isAssetModel and not weld) or not root or not hum then return end
 
+    if usesHumanoidMotion(MODELS[currentIndex]) then refreshHiddenAppearance() end
+
     local now = os.clock()
     if now - lastHide > 0.5 then
         lastHide = now
@@ -31499,7 +25653,16 @@ local function updateModel()
     weld.C0 = weld.C0:Lerp(target, 0.25)
 end
 
+local modelRenderStep = 'SahuraModelLate_' .. tostring({})
+local function connectModelRender()
+    if not usesHumanoidMotion(MODELS[currentIndex]) then return RunService.RenderStepped:Connect(updateModel) end
+    RunService:BindToRenderStep(modelRenderStep, Enum.RenderPriority.Last.Value + 20, updateModel)
+    return {Disconnect = function() RunService:UnbindFromRenderStep(modelRenderStep) end}
+end
+
 local function stopRender()
+    clearWeaponVisual()
+    if charDescConn then charDescConn:Disconnect(); charDescConn = nil end
     if landingConn then landingConn:Disconnect(); landingConn = nil end
     if landingEffects then landingEffects:Destroy(); landingEffects = nil end
     if renderConn then
@@ -31540,7 +25703,12 @@ local function apply(character)
     end
 
     watchLandings(character)
-    renderConn = RunService.RenderStepped:Connect(updateModel)
+    charDescConn = character.DescendantAdded:Connect(function()
+        weaponVisual.dirty = true
+        scheduleHide()
+    end)
+    updateModel()
+    renderConn = connectModelRender()
 end
 
 local function setEnabled(v)
@@ -31593,14 +25761,27 @@ local function cycleModel()
     selectModel(nextIndex)
 end
 
+local function observeMikuAimInput(input)
+    if enabled and usesHumanoidMotion(MODELS[currentIndex]) and input.KeyCode == Enum.KeyCode.Q
+        and assetRuntime and assetRuntime.holdingTool and not assetRuntime.knife
+        and not UserInputService:GetFocusedTextBox() then
+        weaponVisual.aimToggle = not weaponVisual.aimToggle
+        return true
+    end
+    return false
+end
+
 toggleConn = UserInputService.InputBegan:Connect(function(input, processed)
+    -- Q is also consumed by the game's aiming script. Observe it even when
+    -- processed, while still ignoring chat/text entry and non-weapon states.
+    if observeMikuAimInput(input) then return end
     if processed then return end
-    if enabled and MODELS[currentIndex].miku and input.KeyCode == CROUCH_KEY
+    if enabled and usesHumanoidMotion(MODELS[currentIndex]) and input.KeyCode == CROUCH_KEY
         and not UserInputService:GetFocusedTextBox() then
         crouchToggle = not crouchToggle
         return
     end
-    if enabled and MODELS[currentIndex].miku and UserInputService:IsKeyDown(Enum.KeyCode.LeftAlt) then
+    if enabled and usesHumanoidMotion(MODELS[currentIndex]) and UserInputService:IsKeyDown(Enum.KeyCode.LeftAlt) then
         local key = input.KeyCode
         if key == Enum.KeyCode.Left or key == Enum.KeyCode.Right then
             upperTrim = math.clamp(upperTrim + (key == Enum.KeyCode.Left and -3 or 3), -90, 90)
@@ -31619,6 +25800,20 @@ toggleConn = UserInputService.InputBegan:Connect(function(input, processed)
 end)
 
 local api = {}
+function api.rigReports()
+    local reports = {}
+    for id, report in pairs(modelRigReports) do
+        reports[id] = HttpService:JSONDecode(HttpService:JSONEncode(report))
+    end
+    return reports
+end
+function api.loadError()
+    local report = modelRigReports[MODELS[currentIndex].model]
+    return report and (report.state == "load-failed" or report.state == "rejected") and report.reason or nil
+end
+function api.weaponSkinPresets() return WEAPON_SKIN_PRESETS end
+function api.weaponSkinColor(index, now) return weaponSkinColor(index, now, 0) end
+function api.setWeaponSkin(index) setCustomWeaponSkin(index) end
 function api.setEnabled(v)
     setEnabled(v)
 end
@@ -31662,6 +25857,7 @@ function api.models()
     return MODELS
 end
 function api.destroy()
+    setCustomWeaponSkin(0)
     enabled = false
     stopRender()
     if charAddedConn then
@@ -31685,7 +25881,9 @@ end
 end
 local ui = {}
 local models, track, anim, changed, removing, ended
-local selected = {0, 0}
+function ui.rigReports() return models and models.rigReports() or {} end
+local selected = {0, 0, 0}
+local selectedSkinCategory = 'Animated'
 local busy = false
 local function stopDance()
     if ended then ended:Disconnect(); ended = nil end
@@ -31703,7 +25901,8 @@ function ui.destroy()
     if removing then removing:Disconnect(); removing = nil end
     stopDance()
     if models then models.destroy(); models = nil end
-    selected[2] = 0
+    selected[2], selected[3] = 0, 0
+    selectedSkinCategory = 'Animated'
 end
 local function play(i)
     stopDance()
@@ -31728,6 +25927,7 @@ local function play(i)
 end
 local function choose(k,i)
     if k == 1 then play(i); return end
+    if k == 3 then models.setWeaponSkin(i); selected[3] = i; return end
     local api = models
     if selected[2] ~= 0 then api.setEnabled(false) end
     selected[2] = 0
@@ -31738,32 +25938,137 @@ local function choose(k,i)
     api.setModel(i)
     api.setEnabled(true)
     if models ~= api then return end
-    assert(api.active(), 'Model unavailable')
+    if not api.active() then error(api.loadError() or 'Model unavailable') end
     selected[2] = i
 end
+local function lockedTheme(holder)
+    local theme = {dark=Color3.fromRGB(20,20,20), row=Color3.fromRGB(26,26,26),
+        ink=Color3.fromRGB(200,205,224), accent=Color3.fromRGB(74,116,224),
+        blue=Color3.fromRGB(42,84,200), muted=Color3.fromRGB(106,112,138), line=Color3.fromRGB(29,29,36),
+        font=Enum.Font.Code, textSize=12}
+    local root = holder
+    while root.Parent and not root.Parent:IsA('ScreenGui') do root = root.Parent end
+    -- Reuse the loaded native Aim/menu font, including optional ProggyClean.
+    -- No new font download or guessed asset ID is needed.
+    pcall(function()
+        for _, object in ipairs(root:GetDescendants()) do
+            if object:IsA('TextLabel') then
+                local family = tostring(object.FontFace.Family):lower()
+                local proggy = family:find('proggy',1,true) ~= nil
+                if proggy or object.Font == Enum.Font.Code then
+                    theme.fontFace, theme.textSize = object.FontFace, object.TextSize
+                    if proggy then break end
+                end
+            end
+        end
+    end)
+    return theme
+end
+
 function ui.attach(holder, new, showSkins)
     if not models then models = buildModels() end
     if not removing then removing = LP.CharacterRemoving:Connect(function()
         stopDance()
         if changed then changed(false) end
     end) end
-    local data = {DANCES, models.models()}
+    local data = {DANCES, models.models(), models.weaponSkinPresets()}
     local titles = {'Emotes', 'Models'}
-    local dark, row, ink, accent = Color3.fromRGB(15,16,20), Color3.fromRGB(32,35,44), Color3.fromRGB(224,229,244), Color3.fromRGB(138,177,255)
-    local blue, muted = Color3.fromRGB(42,84,200), Color3.fromRGB(166,175,199)
+    local theme = lockedTheme(holder)
+    local dark, row, ink, accent = theme.dark, theme.row, theme.ink, theme.accent
+    local blue, muted = theme.blue, theme.muted
+    local rawNew = new
+    local remap = {{Color3.fromRGB(15,16,20),dark},{Color3.fromRGB(32,35,44),row},
+        {Color3.fromRGB(224,229,244),ink},{Color3.fromRGB(138,177,255),accent},
+        {Color3.fromRGB(166,175,199),muted},{Color3.fromRGB(43,46,58),theme.line}}
+    new = function(class, props, parent)
+        props = table.clone(props)
+        local textObject = class == 'TextLabel' or class == 'TextButton' or class == 'TextBox'
+        if textObject then
+            props.Font, props.TextSize = theme.font, theme.textSize
+        elseif class == 'UICorner' then props.CornerRadius = UDim.new(0,0) end
+        for _, property in ipairs({'BackgroundColor3','TextColor3','Color','ScrollBarImageColor3'}) do
+            for _, colors in ipairs(remap) do
+                if props[property] == colors[1] then props[property] = colors[2]; break end
+            end
+        end
+        local object = rawNew(class,props,parent)
+        if textObject and theme.fontFace then object.FontFace = theme.fontFace end
+        return object
+    end
     local function button(parent,x,y,w,text,z)
-        local b = new('TextButton',{Position=UDim2.fromOffset(x,y),Size=UDim2.fromOffset(w,27),BackgroundColor3=row,BorderSizePixel=0,Font=Enum.Font.GothamMedium,TextSize=12,TextColor3=ink,Text=text,TextTruncate=Enum.TextTruncate.AtEnd,ZIndex=z},parent)
-        new('UICorner',{CornerRadius=UDim.new(0,3)},b)
+        local b = new('TextButton',{Position=UDim2.fromOffset(x,y),Size=UDim2.fromOffset(w,27),BackgroundColor3=row,BorderSizePixel=0,Font=theme.font,TextSize=theme.textSize,TextColor3=ink,Text=text,TextTruncate=Enum.TextTruncate.AtEnd,ZIndex=z},parent)
+        new('UIStroke',{Color=theme.line,ApplyStrokeMode=Enum.ApplyStrokeMode.Border},b)
+        new('UIGradient',{Color=ColorSequence.new(Color3.new(1,1,1),Color3.new(0.14,0.14,0.14)),Rotation=90},b)
         return b
     end
     local function label(parent,x,y,w,text,color,size)
         return new('TextLabel',{Position=UDim2.fromOffset(x,y),Size=UDim2.fromOffset(w,20),BackgroundTransparency=1,
-            Text=text,TextColor3=color,Font=Enum.Font.GothamMedium,TextSize=size,TextXAlignment=Enum.TextXAlignment.Left},parent)
+            Text=text,TextColor3=color,Font=theme.font,TextSize=theme.textSize,TextXAlignment=Enum.TextXAlignment.Left},parent)
     end
+    local functionsPage = new('ScrollingFrame',{Name='LockedFunctions',Position=UDim2.fromOffset(0,44),
+        Size=UDim2.new(1,0,1,-44),BackgroundTransparency=1,BorderSizePixel=0,
+        CanvasSize=UDim2.fromOffset(0,286),CanvasPosition=Vector2.zero,ScrollingEnabled=true,
+        ScrollingDirection=Enum.ScrollingDirection.Y,ElasticBehavior=Enum.ElasticBehavior.Never,
+        ScrollBarThickness=2,ScrollBarImageColor3=accent},holder)
+    local skinsPage = new('Frame',{Name='CustomWeaponSkinPage',Position=UDim2.fromOffset(0,44),
+        Size=UDim2.new(1,0,1,-44),BackgroundTransparency=1,Visible=false},holder)
+    local functionsTab = button(holder,6,8,164,'Functions',3)
+    local skinsTab = button(holder,180,8,314,'Custom skin weapon',3)
+    local popup, open
+    functionsTab.Name, skinsTab.Name = 'FunctionsCategory', 'CustomSkinWeaponCategory'
+    local function showCategory(skins)
+        functionsPage.Visible, skinsPage.Visible = not skins, skins
+        functionsTab.BackgroundColor3 = skins and row or blue
+        skinsTab.BackgroundColor3 = skins and blue or row
+        if popup then popup.Visible = false end
+        open = nil
+    end
+    functionsTab.Activated:Connect(function() showCategory(false) end)
+    skinsTab.Activated:Connect(function() showCategory(true) end)
+    showCategory(false)
+    local animatedTab = button(skinsPage,6,0,238,'Animated',2)
+    local staticTab = button(skinsPage,254,0,234,'Skins',2)
+    animatedTab.Name, staticTab.Name = 'AnimatedSkinCategory', 'StaticSkinCategory'
+    local skinStatus = label(skinsPage,10,35,365,'Choose a skin',accent,12)
+    local skinReset = button(skinsPage,390,32,98,'Off / Reset',2)
+    local skinList = new('ScrollingFrame',{Name='WeaponSkinPresets',Position=UDim2.fromOffset(6,66),
+        Size=UDim2.new(1,-12,1,-72),BackgroundTransparency=1,BorderSizePixel=0,
+        ScrollBarThickness=4,ScrollBarImageColor3=accent,ScrollingDirection=Enum.ScrollingDirection.Y,
+        CanvasSize=UDim2.fromOffset(0,0)},skinsPage)
+    local skinButtons, pick = {}, nil
+    local function showSkinCategory(category)
+        selectedSkinCategory = category
+        animatedTab.BackgroundColor3 = category == 'Animated' and blue or row
+        staticTab.BackgroundColor3 = category == 'Skins' and blue or row
+        skinList:ClearAllChildren()
+        skinButtons = {}
+        local shown = 0
+        for i,preset in ipairs(data[3]) do
+            if preset.category == category then
+                local x, y = shown%3*162, math.floor(shown/3)*38
+                local b = button(skinList,x,y,156,preset.displayName or preset.name,2)
+                b.Name = 'WeaponSkinPreset'
+                b.Size = UDim2.fromOffset(156,32)
+                b.BackgroundColor3 = selected[3] == i and blue or row
+                b.TextXAlignment = Enum.TextXAlignment.Left
+                new('UIPadding',{PaddingLeft=UDim.new(0,6),PaddingRight=UDim.new(0,4)},b)
+                skinButtons[i] = b
+                b.Activated:Connect(function() if pick then pick(3,i) end end)
+                shown += 1
+            end
+        end
+        skinList.CanvasSize = UDim2.fromOffset(0,math.ceil(shown/3)*38)
+        skinList.CanvasPosition = Vector2.zero
+    end
+    animatedTab.Activated:Connect(function() showSkinCategory('Animated') end)
+    staticTab.Activated:Connect(function() showSkinCategory('Skins') end)
+    showSkinCategory(selectedSkinCategory)
+    skinReset.Activated:Connect(function() if pick then pick(3,0) end end)
     local function section(x,y,w,h,title)
-        local frame = new('Frame',{Position=UDim2.fromOffset(x,y),Size=UDim2.fromOffset(w,h),BackgroundColor3=dark,BorderSizePixel=0},holder)
+        local frame = new('Frame',{Position=UDim2.fromOffset(x,y),Size=UDim2.fromOffset(w,h),BackgroundColor3=dark,BorderSizePixel=0},functionsPage)
         new('UIStroke',{Color=Color3.fromRGB(43,46,58)},frame)
-        new('Frame',{Size=UDim2.new(1,0,0,2),BackgroundColor3=blue,BorderSizePixel=0},frame)
+        new('UIGradient',{Color=ColorSequence.new(Color3.new(1,1,1),Color3.new(0,0,0)),Rotation=90},frame)
+        new('Frame',{Position=UDim2.fromOffset(1,25),Size=UDim2.new(1,-2,0,1),BackgroundColor3=theme.line,BorderSizePixel=0},frame)
         label(frame,10,6,w-20,title,ink,14)
         return frame
     end
@@ -31777,15 +26082,19 @@ function ui.attach(holder, new, showSkins)
         if modal then modal:Destroy(); modal, body = nil, nil end
     end
     avatar.Destroying:Connect(closeEditor)
-    local popup = new('Frame',{Name='Options',Visible=false,Active=true,Size=UDim2.fromOffset(240,222),BackgroundColor3=dark,BorderSizePixel=0,ZIndex=15},holder)
+    popup = new('Frame',{Name='Options',Visible=false,Active=true,Size=UDim2.fromOffset(240,222),BackgroundColor3=dark,BorderSizePixel=0,ZIndex=15},holder)
     new('UICorner',{CornerRadius=UDim.new(0,6)},popup)
     new('UIStroke',{Color=accent,Transparency=0.5},popup)
     local list = new('ScrollingFrame',{Position=UDim2.fromOffset(4,4),Size=UDim2.fromOffset(232,177),BackgroundTransparency=1,BorderSizePixel=0,ScrollBarThickness=4,ScrollBarImageColor3=accent,ScrollingDirection=Enum.ScrollingDirection.Y,ZIndex=16},popup)
+    local heads = {}
+    functionsPage:GetPropertyChangedSignal('CanvasPosition'):Connect(function()
+        open, popup.Visible = nil, false
+        if changed then changed(false) end
+    end)
     button(popup,4,187,232,'Cancel',16).Activated:Connect(function()
         open, popup.Visible = nil, false
         if changed then changed(false) end
     end)
-    local heads, open = {}, nil
     local function refresh(rebuild)
         if not holder.Parent then return end
         for k,b in ipairs(heads) do
@@ -31793,6 +26102,9 @@ function ui.attach(holder, new, showSkins)
             b.Text = (item and item.name or 'Off') .. (open == k and '   ▴' or '   ▾')
             b.TextColor3 = (item or open == k) and accent or ink
         end
+        local skin = data[3][selected[3]]
+        skinStatus.Text = skin and ('Selected: ' .. (skin.displayName or skin.name)) or 'Off / choose Animated or Skins'
+        for i,b in pairs(skinButtons) do b.BackgroundColor3 = selected[3] == i and blue or row end
         if not rebuild then return end
         if selected[2] ~= 0 then
             closeEditor()
@@ -31825,49 +26137,58 @@ function ui.attach(holder, new, showSkins)
         modal.Visible = true
     end)
     changed = refresh
-    local function pick(k,i)
+    pick = function(k,i)
         if busy or changed ~= refresh then return end
         open, popup.Visible, busy = nil, false, true
-        heads[k].Text = 'Loading...'
+        if heads[k] then heads[k].Text = 'Loading...' end
         local ok, err = pcall(choose,k,i)
         if not ok then
-            if k == 1 then stopDance() elseif models then pcall(models.setEnabled,false); selected[2] = 0 end
+            if k == 1 then stopDance()
+            elseif k == 3 then pcall(models.setWeaponSkin,0); selected[3] = 0
+            elseif models then pcall(models.setEnabled,false); selected[2] = 0 end
             warn('[Locked] ' .. tostring(err))
         end
         busy = false
         if changed then changed(k == 2) end
-        if not ok and holder.Parent then heads[k].Text = 'Unavailable · choose another  ▾' end
+        if not ok and holder.Parent then
+            if heads[k] then heads[k].Text = 'Unavailable · choose another  ▾'
+            else skinStatus.Text = 'Skin unavailable · choose another' end
+        end
     end
-    for k,items in ipairs(data) do
+    local function openOptions(k,x,yPosition)
+        if busy then return end
+        if open == k then open = nil; popup.Visible = false; refresh(false); return end
+        open = k
+        refresh(false)
+        list:ClearAllChildren()
+        popup.Position = UDim2.fromOffset(x,36)
+        popup.Visible = true
+        local hum = LP.Character and LP.Character:FindFirstChildOfClass('Humanoid')
+        local r6 = hum and hum.RigType == Enum.HumanoidRigType.R6
+        local items, y, focus = data[k], 0, 0
+        for i=0,#items do
+            if i == 0 or k ~= 1 or not r6 or items[i].r6 then
+                local b = button(list,0,y,225,i == 0 and 'Off' or items[i].name,17)
+                if selected[k] == i then b.TextColor3 = accent; focus = y end
+                b.Activated:Connect(function() pick(k,i) end)
+                y += 30
+            end
+        end
+        list.CanvasSize = UDim2.fromOffset(0,y)
+        list.CanvasPosition = Vector2.new(0,math.clamp(focus-75,0,math.max(0,y-177)))
+    end
+    for k=1,2 do
         local x = 6 + (k-1)*248
         local card = section(x,8,240,92,titles[k])
         label(card,10,29,220,k == 1 and 'Choose a looping animation' or 'Replace your local avatar',muted,12)
         heads[k] = button(card,10,54,186,'',2)
         button(card,200,54,30,'×',2).Activated:Connect(function() pick(k,0) end)
         heads[k].Activated:Connect(function()
-            if busy then return end
-            if open == k then open = nil; popup.Visible = false; refresh(false); return end
-            open = k
-            refresh(false)
-            list:ClearAllChildren()
-            popup.Position = UDim2.fromOffset(x,52)
-            popup.Visible = true
-            local hum = LP.Character and LP.Character:FindFirstChildOfClass('Humanoid')
-            local r6 = hum and hum.RigType == Enum.HumanoidRigType.R6
-            local y, focus = 0, 0
-            for i=0,#items do
-                if i == 0 or k == 2 or not r6 or items[i].r6 then
-                    local b = button(list,0,y,225,i == 0 and 'Off' or items[i].name,17)
-                    if selected[k] == i then b.TextColor3 = accent; focus = y end
-                    b.Activated:Connect(function() pick(k,i) end)
-                    y += 30
-                end
-            end
-            list.CanvasSize = UDim2.fromOffset(0,y)
-            list.CanvasPosition = Vector2.new(0,math.clamp(focus-75,0,math.max(0,y-177)))
+            openOptions(k,x,52)
         end)
     end
-    cameraStretch.attach(holder, new)
+    local cameraOK, cameraError = pcall(cameraStretch.attach,functionsPage,new,theme)
+    if not cameraOK then warn('[Locked][Camera stretch] ' .. tostring(cameraError)) end
     refresh(true)
 end
 return ui
@@ -31940,10 +26261,9 @@ local function buildMenu()
     local pageVisuals = W:AddPage("Visuals", "eye")
     local pageGameplay = W:AddPage("Gameplay", "gamepad")
     local pageCosmetics = W:AddPage("Cosmetics", "sparkles")
-    local pageQuests = W:AddPage("Quests", "flag")
     local pageLocked = W:AddPage("Locked", "lock")
     local pageSettings = W:AddPage("Settings", "settings")
-    local __PAGES = { pageHome, pageCombat, pageVisuals, pageGameplay, pageCosmetics, pageQuests, pageLocked, pageSettings }
+    local __PAGES = { pageHome, pageCombat, pageVisuals, pageGameplay, pageCosmetics, pageLocked, pageSettings }
 
     -- FlixUiLib built-in ESP manager: native ESP tab + model preview panel on Visuals
     W:AddEspManager(pageVisuals)
@@ -31964,7 +26284,6 @@ local function buildMenu()
     __mkTab("Hit Sound", pageCosmetics, "Hit Sound")
     __mkTab("Extras", pageCosmetics, "Extras")
     __mkTab("Skins", pageCosmetics, "Skins")
-    __mkTab("Quests", pageQuests, "Quests")
     __mkTab("Locked", pageLocked, "Locked")
     __mkTab("Settings", pageSettings, "Settings")
     -- FlixUiLib built-in Config manager: native Configs tab (BysterFX/configs + autoload.txt)
@@ -33131,6 +27450,38 @@ local function buildMenu()
         })
     end
 
+    local function addTeamPicker(section, settings, key, flag)
+        local function teamNames()
+            local names, seen = {}, {}
+            local function add(name)
+                name = tostring(name)
+                if not seen[name] then seen[name] = true; names[#names + 1] = name end
+            end
+            for _, team in ipairs(game:GetService("Teams"):GetTeams()) do add(team.Name) end
+            for _, player in ipairs(game:GetService("Players"):GetPlayers()) do
+                local ch = player.Character
+                if type(ENGINE.teamNameForFilter) == "function" then
+                    add(ENGINE.teamNameForFilter(player, ch))
+                else
+                    add(player.Team and player.Team.Name or (ch and ch:GetAttribute("Team")) or "Neutral")
+                end
+            end
+            for _, name in ipairs(settings[key] or {}) do add(name) end
+            table.sort(names)
+            return names
+        end
+        local list = {}
+        for _, name in ipairs(teamNames()) do
+            list[#list + 1] = {Name = name, Value = table.find(settings[key] or {}, name) ~= nil}
+        end
+        local picker = section:Dropdown({Name = "Selected teams (multiple)", Flag = flag, Multi = true, List = list,
+            Callback = function(values) settings[key] = values; engineApply() end})
+        section:Button({Name = "Refresh team list", Callback = function() picker:SetOptions(teamNames()) end})
+        section:Label({Text = key == "targetTeams"
+            and "Selected teams are an explicit target allowlist, including your own team.\nEmpty list uses Team check. Roblox Team takes priority over fallback Team attributes."
+            or "Empty list = all teams. Team check still excludes your own team when enabled.\nNPCs use their Team attribute, or Neutral if absent."})
+    end
+
     --================ Aim tab (SCP.txt engine) ================
     do
         local tabAim = __TAB["Aim"]
@@ -33145,6 +27496,7 @@ local function buildMenu()
         aimToggle("Show FOV ring", "aim_showfov", "showFov")
         aimToggle("Wall check", "aim_wallcheck", "wallCheck")
         aimToggle("Team check", "aim_teamcheck", "teamCheck")
+        addTeamPicker(secAim, Config.aim, "targetTeams", "aim_targetteams")
         aimToggle("Include NPCs", "aim_npcs", "includeNPCs")
         aimToggle("Target SCPs", "aim_scps", "targetSCPs")
         aimToggle("Silent aim (exact, no camera snap)", "aim_rayspoof", "raySpoof")
@@ -33334,6 +27686,7 @@ local function buildMenu()
         espToggle("Team labels", "esp_team", "team")
         espToggle("Sakura flower", "esp_flower", "flower")
         espToggle("ESP team check", "esp_teamcheck", "espTeamCheck")
+        addTeamPicker(secEsp, Config.esp, "espTeams", "esp_targetteams")
         secEsp:Slider({
             Name = "ESP max distance", Flag = "esp_maxdist", Min = 50, Max = 5000, Precise = 0, Unit = " studs",
             Value = Config.esp.espMaxDistance,
@@ -33356,6 +27709,18 @@ local function buildMenu()
         })
 
         local secWorldX = tabEsp:Section({ Name = "World extras", Side = "Right" })
+        secWorldX:Dropdown({
+            Name = "FPS Boost", Flag = "wx_fpsboost",
+            List = singleSelectList({"Off", "1 - Small", "2 - Maximum"}, (Config.worldExtra.fpsBoost or 0) + 1, function(i)
+                Config.worldExtra.fpsBoost = i - 1; engineApply()
+            end),
+        })
+        secWorldX:Toggle({Name = "Sector 3 - decorative textures", Flag = "wx_sector3textures", Value = Config.worldExtra.sector3Textures,
+            Callback = function(v) Config.worldExtra.sector3Textures = v; engineApply() end})
+        secWorldX:Button({Name = "Print FPS / armor report", Callback = function()
+            if ENGINE.clientVisuals then print("[Client visuals] " .. ENGINE.clientVisuals.report()) end
+        end})
+        secWorldX:Label({Text = "1: shadows. 2: static-map materials, textures and particles. Off restores owned changes.\nSector 3 needs an actual Sector 3 hierarchy; signs, doors, characters and tools are preserved."})
         secWorldX:Toggle({
             Name = "Fullbright", Flag = "wx_fullbright", Value = Config.worldExtra.fullbright,
             Callback = function(v) Config.worldExtra.fullbright = v; engineApply() end,
@@ -33400,15 +27765,40 @@ local function buildMenu()
             Callback = function(v) Config.extras.autoBuy = v; engineApply() end,
         })
         local abNames = {}
-        for i, v in ipairs(ENGINE.autoBuyList or {}) do abNames[i] = tostring(v) end
-        local abIdx = 1
-        for i, n in ipairs(abNames) do if n == Config.extras.autoBuyItem then abIdx = i end end
+        for _, v in ipairs(ENGINE.autoBuyList or {}) do
+            if v ~= "All" then abNames[#abNames + 1] = {Name = tostring(v), Value = table.find(Config.extras.autoBuyItems or {Config.extras.autoBuyItem}, v) ~= nil} end
+        end
         secRp:Dropdown({
-            Name = "Auto buy item", Flag = "ex_autobuyitem",
-            List = singleSelectList(abNames, abIdx, function(i)
-                Config.extras.autoBuyItem = abNames[i] or "M9"; engineApply()
-            end),
+            Name = "Auto buy guns (multiple)", Flag = "ex_autobuyitems", Multi = true, List = abNames,
+            Callback = function(values) Config.extras.autoBuyItems = values; engineApply() end,
         })
+        secRp:Toggle({Name = "Auto buy Vest", Flag = "ex_autobuyarmor", Value = Config.extras.autoBuyArmor,
+            Callback = function(v) Config.extras.autoBuyArmor = v; engineApply() end})
+        secRp:Button({Name = "Reset purchase retries", Callback = function()
+            if ENGINE.F.buyQueue then ENGINE.F.buyQueue.reset() end
+        end})
+        secRp:Button({Name = "Print auto buy status", Callback = function()
+            if ENGINE.F.buyQueue then print("[Auto buy] " .. ENGINE.F.buyQueue.status()) end
+        end})
+        secRp:Label({Text = "ixa GUI path: Utility > Jerry/Alex > Content > item > Purchase (or its action button).\nGuns + Vest start together only with an open nearby shop (12 studs max, or a smaller prompt range).\nOpen via the shop prompt after loading. Print auto buy status shows API, cards and exact blockers."})
+        local secArmor = tabExtra:Section({Name = "Armor textures", Side = "Right"})
+        secArmor:Toggle({Name = "Custom armor color", Flag = "ex_armorcoloron", Value = Config.extras.armorColorOn,
+            Callback = function(v) Config.extras.armorColorOn = v; engineApply() end})
+        local armorColorOptions = {}
+        for _, name in ipairs(ENGINE.clientVisuals.armorColorList) do
+            armorColorOptions[#armorColorOptions + 1] = {Name = name, Value = Config.extras.armorColor == name,
+                Callback = function() Config.extras.armorColor = name; engineApply() end}
+        end
+        secArmor:Dropdown({Name = "Armor color", Flag = "ex_armorcolor", List = armorColorOptions})
+        secArmor:Label({Text = "50 presets: 30 solid colors and 20 smooth animated flows/pulses (6-second loop).\nColor mode overrides texture mode; no image ID needed. Only recognized local armor; body and clothes stay unchanged."})
+        secArmor:Toggle({Name = "Custom armor texture", Flag = "ex_armortextureon", Value = Config.extras.armorTextureOn,
+            Callback = function(v) Config.extras.armorTextureOn = v; engineApply() end})
+        secArmor:Textbox({Name = "Armor texture asset ID", Flag = "ex_armortextureid", Value = Config.extras.armorTextureId,
+            Callback = function(v) Config.extras.armorTextureId = tostring(v); engineApply() end})
+        secArmor:Button({Name = "Print armor texture diagnostics", Callback = function()
+            if ENGINE.clientVisuals then print(ENGINE.clientVisuals.report()) end
+        end})
+        secArmor:Label({Text = "Armor/armour/vest or IsArmor-tagged geometry in your character or its explicit ObjectValue links.\nTexture mode needs an IMAGE ID; color mode does not. Diagnostics show target paths, hidden or missing armor."})
         secRp:Toggle({
             Name = "Auto hatch", Flag = "ex_autohatch", Value = Config.extras.autoHatch,
             Callback = function(v) Config.extras.autoHatch = v; engineApply() end,
@@ -33654,113 +28044,9 @@ local function buildMenu()
     local secKeys = tabCfg:Section({ Name = "Controls", Side = "Right" })
     secKeys:Label({ Text = "RightShift — open / close menu" })
 
-    --================ Quests tab ================
-    do
-        local tabQuests = __TAB["Quests"]
-
-        local secQ = tabQuests:Section({ Name = "Quests", Side = "Left" })
-        secQ:Toggle({
-            Name = "Devourer on a Diet",
-            Flag = "quests_boss_enabled",
-            Value = Quests.isBossEnabled(),
-            Callback = function(v)
-                Config.quests.bossEnabled = v
-                Quests.setBossEnabled(v)
-            end,
-        })
-        secQ:Label({ Text = "Starts the Devourer arena and tracks the kill. The Devourer on a Diet card appears on the HUD while active." })
-        secQ:Toggle({
-            Name = "96 Coins, Still Broke",
-            Flag = "quests_coins_enabled",
-            Value = Quests.isCoinsEnabled(),
-            Callback = function(v)
-                Config.quests.coinsEnabled = v
-                Quests.setCoinsEnabled(v)
-            end,
-        })
-        secQ:Label({ Text = "Starts the coin hunt and tracks pickups. The 96 Coins, Still Broke card appears on the HUD while active." })
-        secQ:Toggle({
-            Name = "Chaos on Mute",
-            Flag = "quests_ci_enabled",
-            Value = Quests.isCIEnabled(),
-            Callback = function(v)
-                Config.quests.ciEnabled = v
-                Quests.setCIEnabled(v)
-            end,
-        })
-        secQ:Label({ Text = "Counts any kill of Chaos Insurgency members (players or NPCs). Requires 12 kills; the Chaos on Mute card appears on the HUD while active." })
-        secQ:Toggle({
-            Name = "MTF: Missed the Bus",
-            Flag = "quests_mtf_enabled",
-            Value = Quests.isMTFEnabled(),
-            Callback = function(v)
-                Config.quests.mtfEnabled = v
-                Quests.setMTFEnabled(v)
-            end,
-        })
-        secQ:Label({ Text = "Counts any kill of Mobile Task Force members (players or NPCs). Requires 17 kills; the MTF: Missed the Bus card appears on the HUD while active." })
-        secQ:Toggle({
-            Name = "Boss, You’re Fired!",
-            Flag = "quests_manager_enabled",
-            Value = Quests.isManagerEnabled(),
-            Callback = function(v)
-                Config.quests.managerEnabled = v
-                Quests.setManagerEnabled(v)
-            end,
-        })
-        secQ:Label({ Text = "Counts your own kills of Administrative Department personnel (including Managers). Requires 10 kills; the Boss, You’re Fired! card appears on the HUD while active." })
-        secQ:Toggle({
-            Name = "D Is for Detention",
-            Flag = "quests_classd_enabled",
-            Value = Quests.isClassDEnabled(),
-            Callback = function(v)
-                Config.quests.classdEnabled = v
-                Quests.setClassDEnabled(v)
-            end,
-        })
-        secQ:Label({ Text = "Counts your own kills of Class - D personnel. Requires 5 kills; the D Is for Detention card appears on the HUD while active." })
-        secQ:Toggle({
-            Name = "Spy vs. Wi-Fi",
-            Flag = "quests_internal_enabled",
-            Value = Quests.isInternalEnabled(),
-            Callback = function(v)
-                Config.quests.internalEnabled = v
-                Quests.setInternalEnabled(v)
-            end,
-        })
-        secQ:Label({ Text = "Counts your own kills of Intelligence Agency members (any rank, players or NPCs). Requires 5 kills; the Spy vs. Wi-Fi card appears on the HUD while active." })
-        secQ:Label({ Text = "Every quest runs on its own. Team quests only count your own kills on the named team/role; kills are credited only when the hit is confirmed for your weapon or melee swing. Progress and completion are saved to BysterFX\\quests.json; completions are reported to the Discord channel." })
-
-        local secQData = tabQuests:Section({ Name = "Quest data", Side = "Left" })
-        secQData:Button({
-            Name = "Reset quest progress",
-            Callback = function() Quests.reset() end,
-        })
-
-        local secQ1 = tabQuests:Section({ Name = "Quest 1 - Devourer on a Diet", Side = "Right" })
-        local qLabel1 = secQ1:Label({ Text = "Devourer on a Diet\n0/1 - Locked (toggle is off)" })
-        local secQ2 = tabQuests:Section({ Name = "Quest 2 - 96 Coins, Still Broke", Side = "Right" })
-        local qLabel2 = secQ2:Label({ Text = "96 Coins, Still Broke\n0/96 - Locked (toggle is off)" })
-        local secQ3 = tabQuests:Section({ Name = "Quest 3 - Chaos on Mute", Side = "Right" })
-        local qLabel3 = secQ3:Label({ Text = "Chaos on Mute\n0/12 - Locked (toggle is off)" })
-        local secQ4 = tabQuests:Section({ Name = "Quest 4 - MTF: Missed the Bus", Side = "Right" })
-        local qLabel4 = secQ4:Label({ Text = "MTF: Missed the Bus\n0/17 - Locked (toggle is off)" })
-        local secQ5 = tabQuests:Section({ Name = "Quest 5 - Boss, You’re Fired!", Side = "Right" })
-        local qLabel5 = secQ5:Label({ Text = "Boss, You’re Fired!\n0/10 - Locked (toggle is off)" })
-        local secQ6 = tabQuests:Section({ Name = "Quest 6 - D Is for Detention", Side = "Right" })
-        local qLabel6 = secQ6:Label({ Text = "D Is for Detention\n0/5 - Locked (toggle is off)" })
-        local secQ7 = tabQuests:Section({ Name = "Quest 7 - Spy vs. Wi-Fi", Side = "Right" })
-        local qLabel7 = secQ7:Label({ Text = "Spy vs. Wi-Fi\n0/5 - Locked (toggle is off)" })
-
-        Quests.bindMenu({ boss = qLabel1, coins = qLabel2, ci = qLabel3, mtf = qLabel4, manager = qLabel5, classd = qLabel6, internal = qLabel7 })
-        Quests.start()
-    end
-
-    --================ Locked tab (quest-gated Byster Skins) ================
+    --================ Locked tab (always available) ================
     do
         local tabLocked = __TAB["Locked"]
-        local lockedToken = nil
-        local lockedLastKey = nil
 
         local function lockedNew(class, props, parent)
             local inst = Instance.new(class)
@@ -33771,16 +28057,6 @@ local function buildMenu()
                 inst.Parent = parent
             end
             return inst
-        end
-
-        local function lockedStateKey(st)
-            if st.allComplete then return "unlocked" end
-            local parts = { tostring(st.allComplete), tostring(st.doneCount), tostring(st.total) }
-            for _, q in ipairs(st.quests) do
-                parts[#parts + 1] = tostring(q.key) .. "=" .. tostring(q.value)
-                    .. (q.done and "1" or "0") .. (q.enabled and "1" or "0")
-            end
-            return table.concat(parts, ":")
         end
 
         local function renderSkins(holder)
@@ -33828,128 +28104,6 @@ local function buildMenu()
 
         local function renderLockedContent(holder)
             holder:ClearAllChildren()
-            local st = Quests.status()
-            local key = lockedStateKey(st)
-            lockedLastKey = key
-
-            if not st.allComplete then
-                cameraStretch.Stop()
-                lockedExtras.destroy()
-                if bysterCompact then
-                    pcall(bysterCompact.destroy)
-                    bysterCompact = nil
-                end
-
-                local panel = lockedNew("Frame", {
-                    Name = "LockedPanel",
-                    Parent = holder,
-                    Position = UDim2.fromOffset(6, 8),
-                    Size = UDim2.fromOffset(488, 262),
-                    BackgroundColor3 = Color3.fromRGB(15, 16, 20),
-                    BorderSizePixel = 0,
-                }, holder)
-                lockedNew("Frame", {Size = UDim2.new(1, 0, 0, 2), BorderSizePixel = 0,
-                    BackgroundColor3 = Color3.fromRGB(42, 84, 200)}, panel)
-                lockedNew("UIStroke", {
-                    Color = Color3.fromRGB(60, 64, 84),
-                    Thickness = 1,
-                }, panel)
-
-                lockedNew("TextLabel", {
-                    Parent = panel,
-                    Position = UDim2.fromOffset(0, 10),
-                    Size = UDim2.new(1, 0, 0, 14),
-                    BackgroundTransparency = 1,
-                    Text = "LOCKED  /  AVATAR CHANGER · EMOTES · MODELS · CAMERA",
-                    Font = Enum.Font.GothamBold,
-                    TextSize = 11,
-                    TextColor3 = Color3.fromRGB(138, 177, 255),
-                    TextXAlignment = Enum.TextXAlignment.Center,
-                }, panel)
-
-                lockedNew("TextLabel", {
-                    Parent = panel,
-                    Position = UDim2.fromOffset(0, 26),
-                    Size = UDim2.new(1, 0, 0, 30),
-                    BackgroundTransparency = 1,
-                    Text = "Complete all quests to unlock",
-                    Font = Enum.Font.GothamBold,
-                    TextSize = 22,
-                    TextColor3 = Color3.fromRGB(235, 238, 247),
-                    TextXAlignment = Enum.TextXAlignment.Center,
-                }, panel)
-
-                lockedNew("TextLabel", {
-                    Parent = panel,
-                    Position = UDim2.fromOffset(0, 58),
-                    Size = UDim2.new(1, 0, 0, 16),
-                    BackgroundTransparency = 1,
-                    Text = string.format("Quests completed: %d / %d", st.doneCount, st.total),
-                    Font = Enum.Font.GothamMedium,
-                    TextSize = 13,
-                    TextColor3 = Color3.fromRGB(166, 175, 199),
-                    TextXAlignment = Enum.TextXAlignment.Center,
-                }, panel)
-
-                local list = lockedNew("Frame", {
-                    Parent = panel,
-                    Position = UDim2.fromOffset(16, 88),
-                    Size = UDim2.new(1, -32, 0, 132),
-                    BackgroundTransparency = 1,
-                }, panel)
-                local colWidth = 224
-                local colGap = 8
-                for i, q in ipairs(st.quests) do
-                    local idx = i - 1
-                    local col = math.floor(idx / 4)
-                    local rowIdx = idx % 4
-                    local row = lockedNew("Frame", {
-                        Parent = list,
-                        Position = UDim2.fromOffset(col * (colWidth + colGap), rowIdx * 33),
-                        Size = UDim2.fromOffset(colWidth, 28),
-                        BackgroundColor3 = q.done and Color3.fromRGB(26, 55, 49) or Color3.fromRGB(32, 35, 44),
-                        BorderSizePixel = 0,
-                    }, list)
-                    lockedNew("UICorner", { CornerRadius = UDim.new(0, 5) }, row)
-                    lockedNew("TextLabel", {
-                        Parent = row,
-                        Position = UDim2.fromOffset(6, 0),
-                        Size = UDim2.new(1, -50, 1, 0),
-                        BackgroundTransparency = 1,
-                        Text = q.title,
-                        Font = Enum.Font.GothamMedium,
-                        TextSize = 12,
-                        TextColor3 = Color3.fromRGB(235, 238, 247),
-                        TextXAlignment = Enum.TextXAlignment.Left,
-                        TextTruncate = Enum.TextTruncate.AtEnd,
-                    }, row)
-                    lockedNew("TextLabel", {
-                        Parent = row,
-                        Position = UDim2.new(1, -46, 0, 0),
-                        Size = UDim2.fromOffset(40, 28),
-                        BackgroundTransparency = 1,
-                        Text = string.format("%d/%d", q.value, q.target),
-                        Font = Enum.Font.GothamBold,
-                        TextSize = 12,
-                        TextColor3 = q.done and Color3.fromRGB(115, 223, 191) or Color3.fromRGB(173, 191, 232),
-                        TextXAlignment = Enum.TextXAlignment.Right,
-                    }, row)
-                end
-
-                lockedNew("TextLabel", {
-                    Parent = panel,
-                    Position = UDim2.fromOffset(16, 226),
-                    Size = UDim2.new(1, -32, 0, 24),
-                    BackgroundTransparency = 1,
-                    Text = "Open the Quests tab to see each objective.",
-                    Font = Enum.Font.Gotham,
-                    TextSize = 12,
-                    TextColor3 = Color3.fromRGB(166, 175, 199),
-                    TextXAlignment = Enum.TextXAlignment.Center,
-                }, panel)
-                return
-            end
-
             lockedExtras.attach(holder, lockedNew, renderSkins)
         end
 
@@ -33960,20 +28114,7 @@ local function buildMenu()
                 BackgroundTransparency = 1,
                 Size = UDim2.new(1, 0, 1, 0),
             })
-            lockedToken = {}
-            local token = lockedToken
             renderLockedContent(holder)
-            task.spawn(function()
-                while lockedToken == token and holder.Parent ~= nil do
-                    task.wait(0.25)
-                    if lockedToken ~= token or holder.Parent == nil then break end
-                    local st = Quests.status()
-                    local key = lockedStateKey(st)
-                    if key ~= lockedLastKey then
-                        renderLockedContent(holder)
-                    end
-                end
-            end)
             return holder
         end
     end
@@ -33988,7 +28129,7 @@ local function buildMenu()
         end
     end)
 
-    -- No startup config restore: all features wait for a manual toggle/load.
+    -- Saved configs are applied only by an explicit Load action, never at boot.
 
     if infoFeatureSub then
         pcall(function()
@@ -34016,7 +28157,6 @@ local function doStop()
     toolConnections = {}
     removeHook()
     if type(ENGINE) == "table" and type(ENGINE.stop) == "function" then pcall(ENGINE.stop) end
-    if type(Quests) == "table" and type(Quests.destroy) == "function" then pcall(Quests.destroy) end
     pcall(lockedExtras.destroy)
     if type(bysterCompact) == "table" and type(bysterCompact.destroy) == "function" then pcall(bysterCompact.destroy) end
     bysterCompact = nil
@@ -34084,10 +28224,16 @@ if not okMenu or not menuOrErr then
     log("menu error: " .. tostring(menuOrErr))
     showNotice("BysterFX menu failed", tostring(menuOrErr))
 end
-pcall(function() Quests.start() end)
 pcall(engineApply)
 
-local visualTicks = {chams = -100, world = -100}
+local worldRenderStep = "BysterWorldFX_" .. rnd(12)
+RunService:BindToRenderStep(worldRenderStep, Enum.RenderPriority.Last.Value + 30, function()
+    if not stopped then renderWorld(clock()) end
+end)
+connections[#connections + 1] = {Disconnect = function()
+    RunService:UnbindFromRenderStep(worldRenderStep)
+end}
+local visualTicks = {chams = -100}
 connections[#connections + 1] = RunService.RenderStepped:Connect(function()
     if stopped then return end
     local now = clock()
@@ -34119,11 +28265,6 @@ end)
 connections[#connections + 1] = RunService.Heartbeat:Connect(function()
     if stopped then return end
     pcall(checkHits)
-    local now = clock()
-    if now - visualTicks.world >= .1 then
-        visualTicks.world = now
-        pcall(renderWorld, now)
-    end
 end)
 
 GENV.BysterFX = {
@@ -34131,5 +28272,6 @@ GENV.BysterFX = {
     stop = stop,
     config = Config,
     diag = diag,
+    modelRigReports = lockedExtras.rigReports,
     engine = ENGINE.api,
 }
