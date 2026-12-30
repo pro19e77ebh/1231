@@ -1,6 +1,6 @@
 -- Byster Hub · cinematic startup loader. Standalone LocalScript for StarterPlayerScripts.
 -- One loader for RoChess!, DOORS, SCP: Roleplay, Violence District,
--- Hypershot, Forsaken, Bee Swarm Simulator and Evade: every bound game is gated
+-- Hypershot, Forsaken, Bee Swarm Simulator, Evade and Fisch: every bound game is gated
 -- by its places list (and by universe ID for secondary places), DOORS is allowed
 -- only outside listed games (no Place ID binding), and any other unbound script
 -- can add its own places list here.
@@ -97,7 +97,9 @@ end
 -- Each script entry can list the places where it may run. DOORS has no Place
 -- ID binding at all: its entry sets anyPlace and stays the fallback for every
 -- place not listed in another entry. RoChess, SCP: Roleplay, Violence District,
--- Hypershot, Forsaken, Bee Swarm Simulator and Evade are bound to their places lists.
+-- Hypershot, Forsaken, Bee Swarm Simulator, Evade and Fisch are bound to their places lists.
+-- Fisch: https://apis.roblox.com/universes/v1/places/16732694052/universe
+-- https://games.roblox.com/v1/games?universeIds=5750914919
 -- https://games.roblox.com/v1/games?universeIds=10773907070,2440500124,1742264997,6739698191,5995470825,6331902150,601130232,3647333358
 -- https://develop.roblox.com/v1/universes/10773907070/places?limit=100
 -- https://develop.roblox.com/v1/universes/1742264997/places?limit=100
@@ -105,6 +107,24 @@ end
 -- https://develop.roblox.com/v1/universes/601130232/places?limit=100
 -- https://develop.roblox.com/v1/universes/3647333358/places?limit=100
 local entries = {
+    {
+        key = "fisch",
+        name = "Fisch",
+        title = "Fisch",
+        publisher = "Fisching",
+        universeId = 5750914919,
+        places = {
+            {id = 16732694052, name = "Fisch"},
+        },
+        iconName = "FischIcon",
+        scriptUrl = "https://raw.githubusercontent.com/pro19e77ebh/1231/refs/heads/main/fisch.lua",
+        chunkName = "@BysterFisch",
+        assistant = "Fisch assistant",
+        openText = "Fisch is open",
+        startingText = "Starting the Fisch helper…",
+        accent = "FF90B3",
+        accent2 = "C4A0FF",
+    },
     {
         key = "rochess",
         name = "RoChess",
@@ -346,12 +366,12 @@ local unsupported = {
     key = "hub",
     name = "Byster Hub",
     title = "Byster Hub",
-    publisher = "RoChess! · DOORS · SCP: Roleplay · Violence District · Hypershot · Forsaken · Bee Swarm Simulator · Evade",
+    publisher = "RoChess! · DOORS · SCP: Roleplay · Violence District · Hypershot · Forsaken · Bee Swarm Simulator · Evade · Fisch",
     universeId = 0,
     places = {},
     iconName = "LoaderIcon",
     chunkName = "@BysterHub",
-    assistant = "RoChess! · DOORS · SCP · Violence · Hypershot · Forsaken · Bee Swarm Simulator · Evade loader",
+    assistant = "RoChess! · DOORS · SCP · Violence · Hypershot · Forsaken · Bee Swarm Simulator · Evade · Fisch loader",
     openText = "Unsupported place",
     startingText = "Starting the script…",
     accent = "FF9CBD",
