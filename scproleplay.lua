@@ -1,7 +1,7 @@
 
 --!nocheck
 --!nolint
-local VERSION = "2.7.4"
+local VERSION = "2.7.8"
 
 --==============================================================
 -- executor API + safe file API fallbacks (used by the embedded menu)
@@ -419,6 +419,8 @@ local Config = {
         includeNPCs = false, raySpoof = true, indicator = true,
         targetPart = "Auto", hitChance = 100, headChance = 100, torsoChance = 100,
         rootChance = 100, maxDistance = 900, targetSCPs = false, autoReload = false,
+        fireRateMult = 1,
+        noSpread = false, fastReloadMult = 1,
     },
     movement = {
         speedOn = false, speed = 44, noclip = false, antiAfk = false, spoof = false,
@@ -2444,6 +2446,1027 @@ local hookOldIndex: any, hookOldNewindex: any = nil, nil
 local guards = {}
 local worldFx, worldBloom, worldBlur, _worldCache = nil, nil, nil, {}
 local nebulaSky, nebulaSkyCreated, nebulaVanilla = nil, false, nil
+
+-- @MIKU_FIRERATE_BEGIN@
+-- Source template; embedded into Miku_fixed.lua by build_miku_firerate.ps1.
+-- Private lab with visible captured-client cap (see builder); ONLY fireRateMult.
+-- Reuse the runtime diagnostics namespace: the outer Miku chunk is at Luau's
+-- local-register limit. Do not add another chunk-level local for this module.
+diag.fireRate = (function()
+    local function createLab()
+        -- SCP: Roleplay 2905 weapon lab, 0.1.6. Headless; ALL options start OFF.
+        -- Loading creates no UI, subscribes to no events and does not bind/scan.
+        -- Based on the supplied 4C0F8FB0 capture, not on historical upvalue indices.
+        -- No hooks, upvalue setters, remote payloads, decompile, loaders or anti-check bypass.
+        local VERSION, GLOBAL = "0.1.6", "SCPWeaponLab2905"
+        if game.PlaceId ~= 5041144419 or game.GameId ~= 1742264997 or game.PlaceVersion ~= 2905 then
+            warn("[SCPWeaponLab] Only the observed place/universe/build 2905 is accepted.")
+            return
+        end
+        local env = getfenv()
+        local sharedEnv
+        do
+            local ok, value = pcall(function() return type(getgenv) == "function" and getgenv() or nil end)
+            if ok and type(value) == "table" then sharedEnv = value end
+        end
+        -- Private instance: no shared API adoption/replacement.
+        local function resolve(name)
+            for _, scope in ipairs({ env, sharedEnv or {}, _G }) do
+                local ok, value = pcall(function() return scope[name] end)
+                if ok and type(value) == "function" then return value end
+            end
+        end
+        local api = { getgc = resolve("getgc"), getsenv = resolve("getsenv"), getupvalues = resolve("getupvalues") }
+        if type(debug) == "table" then
+            api.info = debug.info
+            api.getupvalues = api.getupvalues or debug.getupvalues
+        end
+        local Players = game:GetService("Players")
+        local RunService, Input -- Obtained only when an option is explicitly enabled.
+        local player = Players.LocalPlayer
+        if not player then warn("[SCPWeaponLab] LocalPlayer unavailable."); return end
+        local function finite(n) return type(n) == "number" and n == n and math.abs(n) < math.huge end
+        -- User-selected lab ceiling x3; NOT a verified game limit. Keep division representable.
+        local function rateTarget(base, multiplier)
+            if not finite(base) or base <= 0 or not finite(multiplier) or multiplier < 1 or multiplier > 3 then return nil end
+            local target = base / multiplier
+            if finite(target) and target > 0 then return target end
+        end
+        local function read(obj, key)
+            local ok, value = pcall(function() return obj[key] end)
+            if ok then return value end
+        end
+        local function message(err) return type(err) == "string" and err:sub(1, 300) or "non-string error/result" end
+        local function info(fn, option)
+            if type(api.info) ~= "function" then return nil end
+            local ok, value = pcall(api.info, fn, option)
+            if ok then return value end
+        end
+        local function upvalues(fn)
+            if type(api.getupvalues) ~= "function" then return nil, "API unavailable" end
+            local ok, values = pcall(api.getupvalues, fn)
+            if not ok then return nil, message(values) end
+            if type(values) ~= "table" then return nil, "expected table, got " .. type(values) end
+            return values
+        end
+        local function weaponShape(t)
+            if type(t) ~= "table" then return false end
+            for _, key in ipairs({ "TBS", "TBB", "Count", "CurrentAmmo", "Clip", "Ammo", "Reload", "Weight" }) do
+                if not finite(rawget(t, key)) then return false end
+            end
+            return type(rawget(t, "Shotgun")) == "boolean" and type(rawget(t, "Pistol")) == "boolean"
+        end
+        local function cameraShape(t)
+            return type(t) == "table" and typeof(rawget(t, "RecoilOffset")) == "Vector3"
+                and typeof(rawget(t, "_RecoilOffset")) == "Vector3" and finite(rawget(t, "AimingDistance"))
+                and finite(rawget(t, "_AimingDistance")) and type(rawget(t, "ResolveFirstPerson")) == "function"
+        end
+        local function dictionaryShape(t)
+            return type(t) == "table" and type(rawget(t, "IsShootingBlocked")) == "function"
+                and type(rawget(t, "CancelReload")) == "function"
+        end
+        local function commonTable(lists, predicate, label)
+            local found, count = nil, 0
+            local seen = {}
+            for _, value in next, lists[1] do
+                if type(value) == "table" and not seen[value] and predicate(value) then
+                    seen[value] = true
+                    local common = true
+                    for index = 2, #lists do
+                        local matched = false
+                        for _, other in next, lists[index] do if rawequal(other, value) then matched = true; break end end
+                        if not matched then common = false; break end
+                    end
+                    if common then found, count = value, count + 1 end
+                end
+            end
+            if count == 1 then return found, nil, count end
+            return nil, label .. ": missing or ambiguous shared table (matches=" .. tostring(count) .. ")", count
+        end
+        local options = { noRecoil = false, instantAim = false, autoReload = false, fireWithoutAiming = false, sprintFiring = false, fireRateMult = 1, pelletMult = 1 }
+        local function anyEnabled()
+            for _, value in pairs(options) do if value == true or type(value) == "number" and value ~= 1 then return true end end
+            return false
+        end
+        local unsupported = {
+            noSpread = "No validated ballistic Spread setter; particle SpreadAngle is unrelated.",
+            simultaneous = "Repeated HandleShot calls are still rate/ammo checked; no bypass implemented.",
+            fireWhileReloading = "Reload/session checks are preserved; no reload-flag override implemented.",
+            forceFireMode = "No universal auto/semi/burst field confirmed; Underbarrel UI is not that contract.",
+        }
+        local stats = { frames = 0, shotCalls = 0, reloadCalls = 0, errors = 0, restores = 0, restoreConflicts = 0, rejected = 0, bindingFailures = 0 }
+        local core, controller, weapon, camera, dictionary
+        local dead, binding, stepping, nativeBusy, risk = false, false, false, false, false
+        local phase, statusText, lastError = "loaded", "Headless; not bound. Call Rebind() explicitly.", ""
+        local runtimeReady, waitingReason, lastBindingError = false, "", ""
+        local rateRefusal = "" -- Captured client guards only; never proof of server acceptance.
+        local refreshDetails = {}
+        local lastSample, lastStop -- At most two scalar-only historical snapshots, never live tables.
+        local connections, leases = {}, {}
+        local held, press, pistolPress, windowFocused = false, 0, -1, true
+        local lastShot, lastReload = -math.huge, -math.huge
+        local startEngine
+        local function note(value)
+            if statusText == value then return end
+            statusText = value
+        end
+        local function stopEngine()
+            for _, connection in ipairs(connections) do connection:Disconnect() end
+            table.clear(connections)
+            held = false
+            if phase == "active" then phase = "bound" end
+        end
+        -- Value-based leases: restore only a value equal to our last write. An external
+        -- write of the same value is indistinguishable; strict ownership is NOT proved.
+        -- Remember differing external values; never compound our own TBS/Count patch.
+        local function restoreLease(lease)
+            if rawget(lease.target, lease.key) == lease.written then
+                rawset(lease.target, lease.key, lease.original)
+                stats.restores += 1
+            else stats.restoreConflicts += 1 end
+        end
+        local function restoreAll()
+            for _, lease in ipairs(leases) do restoreLease(lease) end
+            table.clear(leases)
+        end
+        local function getLease(target, key)
+            for _, lease in ipairs(leases) do if rawequal(lease.target, target) and lease.key == key then return lease end end
+        end
+        local function original(target, key)
+            local lease = getLease(target, key)
+            local current = rawget(target, key)
+            if lease then
+                if current ~= lease.written then lease.original = current end
+                return lease.original
+            end
+            return current
+        end
+        local function patchField(target, key, value)
+            local current = rawget(target, key)
+            if current == nil then return end -- Never invent fields.
+            local lease = getLease(target, key)
+            if not lease then
+                lease = { target = target, key = key, original = current }
+                table.insert(leases, lease)
+            elseif current ~= lease.written then lease.original = current end
+            lease.used = true
+            if current ~= value then rawset(target, key, value) end
+            lease.written = value
+        end
+        local function finishLeases()
+            for index = #leases, 1, -1 do
+                if not leases[index].used then restoreLease(leases[index]); table.remove(leases, index) end
+            end
+        end
+        local function numericValues()
+            local values = {}
+            if weapon then
+                for _, key in ipairs({ "TBS", "TBB", "Count", "CurrentAmmo", "Clip", "Ammo", "Reload" }) do
+                    local value = rawget(weapon, key)
+                    if finite(value) then values[key] = value end -- Do not export corrupt/live fields.
+                end
+            end
+            return values
+        end
+        -- The supplied build-2905 Controller returns from HandleShot BEFORE firing for
+        -- these inputs (including `return Player:Kick(...)`). Swallowing a Kick elsewhere
+        -- does not undo that return. Refuse the setting, never hide/change those guards.
+        local function rateRejection(tool, target)
+            local name = tool.Name
+            if (target == 0.05 and rawget(weapon, "Weight") == 0.1)
+                or (name ~= "Minigun" and target <= 0.04)
+                or (name == "Minigun" and target <= 0.015)
+                or (rawget(weapon, "Pistol") and target < 0.14)
+                or (name == "M4" and target < 0.0825)
+                or (name == "Pistol" and target <= 0.15) then
+                return "client-fire-guard: " .. name .. "; requested TBS=" .. tostring(target)
+                    .. " conflicts with captured Controller firing guards. Rate OFF; original TBS restored where owned."
+            end
+        end
+        -- Private Miku policy, not a standalone script. Uses the supplied build-2905
+        -- rateRejection predicate; it neither changes game checks nor proves live firing.
+        local function compatibleRateTarget(tool, base, multiplier)
+            local target = rateTarget(base, multiplier)
+            if not target then return nil, nil, "Invalid numeric rate target." end
+            local why = rateRejection(tool, target)
+            if not why then return target, multiplier, "" end
+            -- Search only the existing slider's 0.01 multiplier grid, bounded by x3.
+            -- Keep requested distinct from effective; never report the cap as server-safe.
+            for step = math.ceil(multiplier * 100) - 1, 100, -1 do
+                local effective = step / 100
+                local candidate = rateTarget(base, effective)
+                if candidate and not rateRejection(tool, candidate) then
+                    return candidate, effective, "Limited by captured client rate conditions; firing/server unverified."
+                end
+            end
+            return nil, nil, why -- Even the original base conflicts: do not invent a value.
+        end
+        local function rateState(contextOK, values)
+            local rate = { requested = options.fireRateMult, localApplied = false, serverVerified = false,
+                currentTBS = values.TBS, scope = "selected-table-only", liveReferenceVerified = false, ownershipVerified = false,
+                refusal = rateRefusal }
+            if weapon and finite(values.TBS) then
+                local lease = getLease(weapon, "TBS")
+                rate.baseTBS = lease and lease.original or values.TBS
+                if not finite(rate.baseTBS) then rate.baseTBS = nil end
+                local tool = read(weapon, "Obj")
+                if typeof(tool) == "Instance" and tool:IsA("Tool") then
+                    rate.targetTBS, rate.effectiveMult, rate.limitReason = compatibleRateTarget(tool, rate.baseTBS, options.fireRateMult)
+                end
+                rate.limited = rate.effectiveMult ~= nil and rate.effectiveMult < options.fireRateMult
+                rate.localApplied = contextOK and risk and options.fireRateMult ~= 1 and lease ~= nil
+                    and values.TBS == lease.written and lease.written == rate.targetTBS
+            end
+            return rate
+        end
+        local function observation(kind, reason, validatedTool)
+            local values = numericValues()
+            local tool = validatedTool or (weapon and read(weapon, "Obj"))
+            local name = typeof(tool) == "Instance" and read(tool, "Name") or nil
+            return { historical = true, kind = kind, reason = message(reason), clock = os.clock(), frame = stats.frames,
+                phase = phase, tool = type(name) == "string" and name:sub(1, 160) or nil,
+                contextValidatedAtSample = validatedTool ~= nil, runtimeReadyAtSample = runtimeReady, riskArmed = risk,
+                values = values, fireRate = rateState(validatedTool ~= nil, values) }
+        end
+        local function rememberStop(kind, reason)
+            if weapon or camera or dictionary or anyEnabled() or #leases > 0 then
+                lastStop = observation(kind, reason)
+            end
+        end
+        local function copyObservation(snapshot)
+            if not snapshot then return nil end
+            local copy = {}
+            for key, value in pairs(snapshot) do
+                if type(value) == "table" then
+                    local fields = {}
+                    for field, scalar in pairs(value) do fields[field] = scalar end
+                    copy[key] = fields
+                else copy[key] = value end
+            end
+            return copy
+        end
+        local function resetOptions(kind, reason)
+            if kind then rememberStop(kind, reason) end -- Capture BEFORE restoring/clearing anything.
+            for name, value in pairs(options) do
+                if type(value) == "boolean" then options[name] = false else options[name] = 1 end
+            end
+            held, risk = false, false
+            stopEngine()
+            restoreAll()
+        end
+        local function localController()
+            local scripts = player:FindFirstChild("PlayerScripts")
+            return scripts and scripts:FindFirstChild("Controller")
+        end
+        local function inspectTables()
+            refreshDetails = { stage = "controller" }
+            if localController() ~= controller then return false, "Controller changed; use Rebind." end
+            refreshDetails.stage = "upvalues"
+            local hs, herr = upvalues(core.HandleShot)
+            local rl, rerr = upvalues(core.Reload)
+            local sa, serr = upvalues(core.SetAim)
+            if dead then return false, "Unloaded." end
+            -- An executor call may yield; reject teardown observed during inspection too.
+            if localController() ~= controller then
+                refreshDetails.stage = "controller"
+                return false, "Controller changed during inspection; use Rebind."
+            end
+            if not hs then return false, "HandleShot getupvalues failed: " .. herr end
+            if not rl then return false, "Reload getupvalues failed: " .. rerr end
+            if not sa then return false, "SetAim getupvalues failed: " .. serr end
+            refreshDetails.stage = "shared-tables"
+            local w, werr, wc = commonTable({ hs, rl, sa }, weaponShape, "Weapon")
+            local c, cerr, cc = commonTable({ hs, sa }, cameraShape, "Camera")
+            local d, derr, dc = commonTable({ hs, rl, sa }, dictionaryShape, "dictionary")
+            refreshDetails.weaponMatches, refreshDetails.cameraMatches, refreshDetails.dictionaryMatches = wc, cc, dc
+            -- Camera/dictionary failures and ambiguous Weapons still fail closed. Only
+            -- zero valid Weapon matches is a non-writing wait, not proof Weapon is nil.
+            if not c or not d or wc > 1 then return false, cerr or derr or werr end
+            if not rawequal(w, weapon) or not rawequal(c, camera) or not rawequal(d, dictionary) then
+                if #leases > 0 then rememberStop("tables-changed", "Selected table references changed.") end
+                restoreAll()
+            end
+            weapon, camera, dictionary = w, c, d
+            if not w then return false, werr .. "; waiting without edits.", "waiting-weapon" end
+            refreshDetails.stage = "ready"
+            return true
+        end
+        local function loseBinding(reason)
+            lastBindingError, lastError = tostring(reason), tostring(reason)
+            stats.bindingFailures += 1
+            resetOptions("binding-lost", lastBindingError)
+            core, weapon, camera, dictionary = nil, nil, nil, nil
+            runtimeReady, waitingReason, phase = false, "", "binding-lost"
+            note("Binding lost; all OFF: " .. lastBindingError)
+            warn("[SCPWeaponLab] " .. statusText)
+        end
+        local function refresh()
+            if dead then return false, "Unloaded." end
+            if not core then
+                local reason = "Not bound; call Rebind() explicitly."
+                if lastBindingError ~= "" then reason ..= " Last failure: " .. lastBindingError end
+                return false, reason
+            end
+            local ok, reason, kind = inspectTables()
+            if dead then return false, "Unloaded." end
+            if ok then
+                runtimeReady, waitingReason = true, ""
+                if phase == "waiting-weapon" or phase == "waiting-context" then phase = anyEnabled() and "active" or "bound" end
+            elseif kind == "waiting-weapon" then
+                restoreAll()
+                runtimeReady, waitingReason, held = false, reason, false
+                if phase ~= kind then warn("[SCPWeaponLab] " .. reason) end
+                phase = kind
+                note(reason)
+            else loseBinding(reason) end
+            return ok, reason, kind
+        end
+        local function context()
+            if not runtimeReady or not weapon or not camera or not dictionary then return nil, "No validated live tables." end
+            if not weaponShape(weapon) or not cameraShape(camera) or not dictionaryShape(dictionary) then return nil, "Live table shape changed; no edits." end
+            local character = player.Character
+            -- Effective lookup is intentional: capture lacked raw Obj. Never substitute
+            -- a guessed Tool when the live API cannot resolve Weapon.Obj.
+            local tool = read(weapon, "Obj")
+            if typeof(tool) ~= "Instance" or not tool:IsA("Tool") or not character or tool.Parent ~= character then
+                return nil, "Weapon.Obj not equipped/resolvable; no edits."
+            end
+            local humanoid = character:FindFirstChildOfClass("Humanoid")
+            if not humanoid or humanoid.Health <= 0 then return nil, "Character is not alive." end
+            if rawget(weapon, "UnderbarrelMode") or tool.Name == "Minigun" or tool.Name == "Flamethrower" or tool.Name == "Limb" then
+                return nil, "Special/underbarrel weapon excluded."
+            end
+            return tool, humanoid
+        end
+        local function pauseContext(reason)
+            if phase ~= "waiting-context" or #leases > 0 then rememberStop("waiting-context", tostring(reason)) end
+            restoreAll()
+            waitingReason, held, phase = tostring(reason), false, "waiting-context"
+            note(waitingReason)
+        end
+        local function refuseRate(reason)
+            rememberStop("rate-refused", reason)
+            options.fireRateMult, rateRefusal = 1, reason
+            restoreAll()
+            if not anyEnabled() then stopEngine() end
+            note(reason)
+        end
+        local public = { version = VERSION }
+        public.Rebind = function()
+            if dead or binding or stepping or nativeBusy then return false, "Unloaded/busy." end
+            binding = true
+            phase = "binding"
+            print("[SCPWeaponLab] Phase=binding; explicit Rebind requested.")
+            resetOptions("rebind", "Explicit Rebind requested.")
+            rateRefusal = ""
+            core, weapon, camera, dictionary, controller = nil, nil, nil, nil, nil
+            runtimeReady, waitingReason, refreshDetails = false, "", {}
+            local waiting
+            local ok, result = pcall(function()
+                if type(api.info) ~= "function" or type(api.getupvalues) ~= "function" then error("debug.info/getupvalues required.", 0) end
+                controller = localController()
+                if not controller or not controller:IsA("LocalScript") then error("Observed local Controller not found.", 0) end
+                local source = controller:GetFullName()
+                local found, candidates = {}, { HandleShot = {}, Reload = {}, SetAim = {} }
+                if type(api.getsenv) == "function" then
+                    phase = "binding-environment"
+                    print("[SCPWeaponLab] Phase=binding-environment; getsenv.")
+                    local readOK, value = pcall(api.getsenv, controller)
+                    if readOK and type(value) == "table" then
+                        for name in pairs(candidates) do
+                            local fn = rawget(value, name)
+                            if type(fn) == "function" and info(fn, "s") == source then found[name] = fn end
+                        end
+                    end
+                end
+                local missing = not found.HandleShot or not found.Reload or not found.SetAim
+                if missing then
+                    if type(api.getgc) ~= "function" then error("No complete environment and getgc unavailable.", 0) end
+                    note("Scanning GC; no decompilation or edits...")
+                    phase = "binding-gc"
+                    print("[SCPWeaponLab] Phase=binding-gc; getgc/debug.info.")
+                    local objects = api.getgc(true)
+                    if type(objects) ~= "table" then error("getgc returned no table.", 0) end
+                    local seen, count, started = {}, 0, os.clock()
+                    for _, value in pairs(objects) do
+                        if dead then error("Unloaded during scan.", 0) end
+                        if count >= 500000 or os.clock() - started >= 20 then error("GC scan budget reached; binding refused.", 0) end
+                        count += 1
+                        if type(value) == "function" and not seen[value] then
+                            seen[value] = true
+                            if info(value, "s") == source then
+                                local name = info(value, "n")
+                                if candidates[name] then table.insert(candidates[name], value) end
+                            end
+                        end
+                        if count % 300 == 0 then task.wait() end
+                    end
+                    for name, list in pairs(candidates) do
+                        if not found[name] then
+                            if #list ~= 1 then error(name .. ": missing/ambiguous closures (" .. tostring(#list) .. ").", 0) end
+                            found[name] = list[1]
+                        end
+                    end
+                end
+                core = found
+                phase = "binding-upvalues"
+                print("[SCPWeaponLab] Phase=binding-upvalues; getupvalues.")
+                local valid, reason, kind = refresh()
+                if not valid and kind ~= "waiting-weapon" then error(reason, 0) end
+                if not valid then waiting = reason end
+                return true
+            end)
+            binding = false
+            if dead then core = nil; return false, "Unloaded." end
+            if not ok then
+                phase = "binding-refused"
+                core, weapon, camera, dictionary = nil, nil, nil, nil
+                runtimeReady, waitingReason = false, ""
+                lastError, lastBindingError = message(result), message(result)
+                note("Binding refused: " .. lastError)
+                warn("[SCPWeaponLab] " .. statusText)
+                return false, lastError
+            end
+            if waiting then return true, waiting end -- Closures bound, no usable Weapon yet.
+            phase = "bound"
+            local tool, reason = context()
+            note(tool and "Bound; all OFF. Equip a normal gun to test." or tostring(reason))
+            return true
+        end
+        public.Set = function(name, value)
+            if dead or binding or stepping or nativeBusy then return false, "Unloaded/busy." end
+            if unsupported[name] then return false, unsupported[name] end
+            if options[name] == nil then return false, "Unknown option." end
+            if type(options[name]) == "boolean" then
+                if type(value) ~= "boolean" then return false, "Boolean required." end
+            else
+                if not finite(value) then return false, "Finite number required." end
+                if name == "fireRateMult" and (value < 1 or value > 3) then return false, "Experimental range: 1..3, not a safe-game threshold." end
+                if name == "pelletMult" and (value < 1 or value > 3 or value % 1 ~= 0) then return false, "Integer 1..3 required." end
+                if value ~= 1 and not risk then return false, "ArmRisk(true) required; game checks can kick. No bypass." end
+            end
+            if value == true or type(value) == "number" and value ~= 1 then
+                local valid, reason = refresh()
+                if not valid then return false, reason end
+                local tool, why = context()
+                if not tool then pauseContext(why); return false, why end
+                if name == "fireRateMult" then
+                    local current, lease = rawget(weapon, "TBS"), getLease(weapon, "TBS")
+                    -- Inspect the unpatched base without changing a lease on a rejected Set.
+                    local base = lease and current == lease.written and lease.original or current
+                    if not rateTarget(base, value) then
+                        return false, "TBS / multiplier must remain finite and > 0; numeric guard, not a game threshold."
+                    end
+                    local compatible, _, rejection = compatibleRateTarget(tool, base, value)
+                    if not compatible then refuseRate(rejection); return false, rejection end
+                end
+                if name == "pelletMult" and value ~= 1 and (not rawget(weapon, "Shotgun") or rawget(weapon, "TBB") ~= 0) then
+                    return false, "Pellet test only for an actual Shotgun with TBB=0."
+                end
+            end
+            if #leases > 0 then rememberStop("option-change", name) end
+            options[name] = value
+            if name == "fireRateMult" then rateRefusal = "" end
+            -- Releasing leases immediately avoids a stale patch after an OFF request.
+            -- Other enabled fields are reapplied on the next frame.
+            restoreAll()
+            if anyEnabled() then
+                local ok, why = startEngine()
+                if not ok then resetOptions("engine-refused", why); lastError = why; note("Engine refused: " .. why); return false, why end
+            else stopEngine() end
+            return true
+        end
+        public.ArmRisk = function(value)
+            if dead or binding or stepping or nativeBusy or type(value) ~= "boolean" then return false, "Unloaded/busy or non-boolean." end
+            if not value and #leases > 0 then rememberStop("risk-disarmed", "ArmRisk(false).") end
+            risk = value
+            if not risk then options.fireRateMult, options.pelletMult = 1, 1; restoreAll() end
+            if risk then warn("[SCPWeaponLab] RISK armed: client/server checks remain; kicks and rejected effects are possible.") end
+            if not anyEnabled() then stopEngine() end
+            return true
+        end
+        public.DisableAll = function()
+            resetOptions("disabled", "Explicit DisableAll requested.")
+            local text = "All OFF; event subscriptions disconnected."
+            if lastBindingError ~= "" then text ..= " Last binding failure: " .. lastBindingError end
+            note(text)
+            return true
+        end
+        public.Status = function()
+            local copy, blocked = {}, {}
+            for key, value in pairs(options) do copy[key] = value end
+            for key, value in pairs(unsupported) do blocked[key] = value end
+            local tool, why = context()
+            local numbers = numericValues()
+            local counters = {}
+            for key, value in pairs(stats) do counters[key] = value end
+            local details = {}
+            for key, value in pairs(refreshDetails) do details[key] = value end
+            local rate = rateState(tool ~= nil, numbers)
+            return { version = VERSION, build = game.PlaceVersion, status = statusText, lastError = lastError,
+                phase = phase, headless = true, engineActive = #connections > 0,
+                runtimeReady = runtimeReady, waitingReason = waitingReason, lastBindingError = lastBindingError, refresh = details, fireRate = rate,
+                history = { lastSample = copyObservation(lastSample), lastStop = copyObservation(lastStop) },
+                bound = core ~= nil, contextOK = tool ~= nil, contextError = why, tool = tool and tool.Name or nil,
+                binding = binding, nativeBusy = nativeBusy, unloaded = dead, riskArmed = risk,
+                options = copy, unsupported = blocked, values = numbers, stats = counters }
+        end
+        public.Report = function()
+            local state = public.Status()
+            local lines = { "[SCPWeaponLab] v" .. VERSION .. " build=" .. tostring(state.build),
+                "phase=" .. state.phase .. " headless=true engineActive=" .. tostring(state.engineActive),
+                "bound=" .. tostring(state.bound) .. " contextOK=" .. tostring(state.contextOK) .. " tool=" .. tostring(state.tool),
+                "runtimeReady=" .. tostring(state.runtimeReady) .. " riskArmed=" .. tostring(state.riskArmed),
+                "status=" .. tostring(state.status), "error=" .. tostring(state.lastError),
+                "lastBindingError=" .. state.lastBindingError, "waitingReason=" .. state.waitingReason,
+                "refreshStage=" .. tostring(state.refresh.stage) .. " WeaponMatches=" .. tostring(state.refresh.weaponMatches)
+                    .. " CameraMatches=" .. tostring(state.refresh.cameraMatches) .. " dictionaryMatches=" .. tostring(state.refresh.dictionaryMatches) }
+            for _, name in ipairs({ "noRecoil", "instantAim", "autoReload", "fireWithoutAiming", "sprintFiring", "fireRateMult", "pelletMult" }) do
+                table.insert(lines, name .. "=" .. tostring(state.options[name]))
+            end
+            table.insert(lines, "fireRateLocalApplied=" .. tostring(state.fireRate.localApplied) .. " baseTBS=" .. tostring(state.fireRate.baseTBS)
+                .. " targetTBS=" .. tostring(state.fireRate.targetTBS) .. " currentTBS=" .. tostring(state.fireRate.currentTBS))
+            table.insert(lines, "fireRateScope=" .. state.fireRate.scope .. " liveReferenceVerified=false ownershipVerified=false serverVerified=false")
+            table.insert(lines, "fireRateRefusal=" .. state.fireRate.refusal)
+            table.insert(lines, "ratePolicy=captured-client-cap effectiveMult=" .. tostring(state.fireRate.effectiveMult)
+                .. " limited=" .. tostring(state.fireRate.limited) .. " limitReason=" .. tostring(state.fireRate.limitReason))
+            for _, name in ipairs({ "TBS", "TBB", "Count", "CurrentAmmo", "Clip", "Ammo", "Reload" }) do
+                table.insert(lines, name .. "=" .. tostring(state.values[name]))
+            end
+            table.insert(lines, "shotCalls=" .. tostring(stats.shotCalls) .. " reloadCalls=" .. tostring(stats.reloadCalls) .. " errors=" .. tostring(stats.errors))
+            for _, key in ipairs({ "lastSample", "lastStop" }) do
+                local snapshot = state.history[key]
+                if snapshot then
+                    table.insert(lines, "HISTORICAL " .. key .. " kind=" .. snapshot.kind .. " clock=" .. tostring(snapshot.clock)
+                        .. " frame=" .. tostring(snapshot.frame) .. " tool=" .. tostring(snapshot.tool) .. " reason=" .. snapshot.reason)
+                    table.insert(lines, "  contextValidatedAtSample=" .. tostring(snapshot.contextValidatedAtSample)
+                        .. " requested=" .. tostring(snapshot.fireRate.requested) .. " localAppliedAtSample=" .. tostring(snapshot.fireRate.localApplied)
+                        .. " baseTBS=" .. tostring(snapshot.fireRate.baseTBS) .. " targetTBS=" .. tostring(snapshot.fireRate.targetTBS)
+                        .. " observedTBS=" .. tostring(snapshot.fireRate.currentTBS))
+                end
+            end
+            table.insert(lines, "Native calls/changed fields do not prove server acceptance. No bypass.")
+            local report = table.concat(lines, "\n")
+            print(report)
+            return report
+        end
+        local function inputAllowed()
+            local shared = rawget(env, "shared") or (sharedEnv and rawget(sharedEnv, "shared"))
+            if type(shared) == "table" and (rawget(shared, "InMenu") or rawget(shared, "PlatformModalActive")) then return false end
+            return windowFocused and not Input:GetFocusedTextBox() and not rawget(dictionary, "CanMoveControls")
+                and not rawget(dictionary, "ReloadSession")
+        end
+        local function invoke(name)
+            if nativeBusy or dead then return end
+            nativeBusy = true
+            local fn = core[name]
+            local activeWeapon, oldAmmo, activePress = weapon, rawget(weapon, "CurrentAmmo"), press
+            task.spawn(function()
+                if dead then nativeBusy = false; return end
+                if name == "HandleShot" then stats.shotCalls += 1 else stats.reloadCalls += 1 end
+                local ok, err = pcall(fn) -- The game's own gates are deliberately preserved.
+                nativeBusy = false
+                if name == "HandleShot" and rawget(activeWeapon, "CurrentAmmo") ~= oldAmmo then pistolPress = activePress end
+                if not ok then
+                    stats.errors += 1; lastError = message(err)
+                    resetOptions("native-error", lastError)
+                    note("Native call error; all OFF: " .. lastError)
+                    warn("[SCPWeaponLab] " .. statusText)
+                end
+            end)
+        end
+        local function step()
+            if dead or binding or nativeBusy then return end
+            stats.frames += 1
+            if not core then return end
+            local now = os.clock()
+            if not anyEnabled() then
+                stopEngine()
+                return
+            end
+            -- Re-read shared references BEFORE every active frame, not from a 5Hz cache.
+            -- This is not an atomic game-state lock or proof of executor reference provenance.
+            local ok = refresh()
+            if not ok then return end
+            if not runtimeReady then return end
+            local tool, humanoid = context()
+            if not tool then pauseContext(humanoid); return end
+            waitingReason, phase = "", "active"
+            for _, lease in ipairs(leases) do lease.used = false end
+            if options.noRecoil then
+                patchField(camera, "RecoilOffset", Vector3.new())
+                patchField(camera, "_RecoilOffset", Vector3.new())
+            end
+            if options.instantAim then
+                for _, key in ipairs({ "AimingDistance", "FOV", "LookOffset", "Sensitivity" }) do
+                    local target = rawget(camera, key)
+                    if target ~= nil and typeof(target) == typeof(rawget(camera, "_" .. key)) then patchField(camera, "_" .. key, target) end
+                end
+            end
+            if risk and options.fireRateMult ~= 1 then
+                local base = original(weapon, "TBS")
+                local target = rateTarget(base, options.fireRateMult)
+                if not target then error("TBS / multiplier is not finite and > 0; numeric guard, all OFF.", 0) end
+                local compatible, _, rejection = compatibleRateTarget(tool, base, options.fireRateMult)
+                if not compatible then refuseRate(rejection); return end
+                target = compatible
+                patchField(weapon, "TBS", target)
+            end
+            if risk and options.pelletMult ~= 1 and rawget(weapon, "Shotgun") and rawget(weapon, "TBB") == 0 then
+                local base = original(weapon, "Count")
+                if finite(base) and base > 1 and base % 1 == 0 and base * options.pelletMult <= 64 then
+                    patchField(weapon, "Count", base * options.pelletMult)
+                end
+            end
+            finishLeases()
+            lastSample = observation("validated-frame", "Last validated lab frame; not a shot trace.", tool)
+            note("Bound: " .. tool.Name .. "; experimental, server unverified.")
+            if not inputAllowed() then return end
+            if options.autoReload and rawget(weapon, "CurrentAmmo") <= 0 and rawget(weapon, "Ammo") > 0 and now - lastReload >= 1 then
+                lastReload = now; invoke("Reload"); return
+            end
+            if not held or not Input:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then return end
+            local hip = options.fireWithoutAiming and rawget(camera, "AimingDistance") <= 0
+            -- Keyboard held-Shift experiment only; not a guessed v14/upvalue index.
+            local sprint = options.sprintFiring and Input:IsKeyDown(Enum.KeyCode.LeftShift) and humanoid.MoveDirection.Magnitude > 0
+            if not hip and not sprint then return end
+            if rawget(weapon, "Pistol") and pistolPress == press then return end
+            if rawget(weapon, "CurrentAmmo") <= 0 then return end
+            local interval = math.max(0.03, rawget(weapon, "TBS") + rawget(weapon, "Count") * math.max(0, rawget(weapon, "TBB")))
+            if now - lastShot >= interval then lastShot = now; invoke("HandleShot") end
+        end
+        startEngine = function()
+            if dead then return false, "Unloaded." end
+            if #connections > 0 then return true end
+            local ok, err = pcall(function()
+                RunService = game:GetService("RunService")
+                Input = game:GetService("UserInputService")
+                held = false -- A fresh physical press is required after enabling.
+                table.insert(connections, Input.InputBegan:Connect(function(event, processed)
+                    if event.UserInputType == Enum.UserInputType.MouseButton1 and not processed then held, press = true, press + 1 end
+                end))
+                table.insert(connections, Input.InputEnded:Connect(function(event)
+                    if event.UserInputType == Enum.UserInputType.MouseButton1 then held = false end
+                end))
+                table.insert(connections, Input.WindowFocusReleased:Connect(function() windowFocused, held = false, false end))
+                table.insert(connections, Input.WindowFocused:Connect(function() windowFocused = true end))
+                table.insert(connections, RunService.RenderStepped:Connect(function()
+                    if stepping then return end
+                    stepping = true
+                    local stepOK, stepError = pcall(step)
+                    stepping = false
+                    if not stepOK then
+                        stats.errors += 1; lastError = message(stepError); resetOptions("frame-error", lastError); note("Frame error; all OFF: " .. lastError)
+                    end
+                end))
+            end)
+            if not ok then stopEngine(); return false, message(err) end
+            phase = "active"
+            print("[SCPWeaponLab] Phase=active; explicitly enabled options; no UI.")
+            return true
+        end
+        public.Unload = function()
+            if dead then return true end
+            dead = true
+            phase = "unloaded"
+            resetOptions("unloaded", "Explicit Unload requested.")
+            if sharedEnv and rawequal(rawget(sharedEnv, GLOBAL), public) then rawset(sharedEnv, GLOBAL, nil) end
+            if nativeBusy or binding then warn("[SCPWeaponLab] Unloaded; an already-running native call cannot be cancelled.") end
+            core, weapon, camera, dictionary = nil, nil, nil, nil
+            runtimeReady, waitingReason = false, ""
+            print("[SCPWeaponLab] Unloaded; owned values restored where unchanged by another writer.")
+            return true
+        end
+        -- Private instance: no shared API publication.
+        print("[MikuFirerate] Private lab " .. VERSION .. "; all OFF.")
+        return public
+    end
+    local public = {}
+    local lab, heartbeat, attempted, fault
+    local selected, generation, nextTick = 1, 0, 0
+    local busy, dead = false, false
+    local phase, reason = "off", "1x: original fire rate."
+    local function notify()
+        if type(public.OnChange) == "function" then pcall(public.OnChange) end
+    end
+    local function release()
+        local old = lab
+        lab = nil
+        if old then old.Unload() end -- Also cancels a yielding bind before it can enable.
+    end
+    local function disconnect()
+        if heartbeat then heartbeat:Disconnect(); heartbeat = nil end
+    end
+    local function sameAttempt(character, controller, tool)
+        return attempted and rawequal(attempted.character, character)
+            and rawequal(attempted.controller, controller) and rawequal(attempted.tool, tool)
+    end
+    local function contextKey()
+        local character = LP and LP.Character
+        local scripts = LP and LP:FindFirstChild("PlayerScripts")
+        local controller = scripts and scripts:FindFirstChild("Controller")
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        local tool = character and character:FindFirstChildOfClass("Tool")
+        if not humanoid or humanoid.Health <= 0 then tool = nil end
+        return character, controller, tool
+    end
+    local function work(token)
+        if dead or selected == 1 or token ~= generation then return end
+        -- Never compete for TBS leases with a separately running user lab.
+        if rawget(GENV, "SCPWeaponLab2905") ~= nil then
+            release(); attempted = nil
+            phase, reason = "blocked", "Unload the standalone SCPWeaponLab2905 first."
+            return
+        end
+        local character, controller, tool = contextKey()
+        if not tool or not controller then
+            if lab then
+                local status = lab.Status()
+                if status.engineActive or status.riskArmed or status.options.fireRateMult ~= 1 then lab.DisableAll() end
+            end
+            phase, reason = "waiting", "Waiting for a living character, equipped gun and Controller."
+            return
+        end
+        if fault and sameAttempt(character, controller, tool) then return end
+        if fault then release(); fault, attempted = nil, nil end
+        if attempted and (not rawequal(attempted.character, character) or not rawequal(attempted.controller, controller)) then
+            release(); attempted = nil
+        end
+        if not lab then
+            lab = createLab()
+            if not lab then
+                attempted = {character = character, controller = controller, tool = tool}
+                fault, phase, reason = true, "blocked", "SCP: Roleplay build 2905 is required."
+                return
+            end
+        end
+        local current = lab
+        local status = current.Status()
+        if status.fireRate.refusal ~= "" then
+            current.DisableAll()
+            attempted = {character = character, controller = controller, tool = tool}
+            fault, phase, reason = "rate-refused", "blocked", status.fireRate.refusal
+            return
+        end
+        -- A frame/inspection failure is not permission for endless automatic retries.
+        -- A new character/controller/tool or the explicit Retry button may retry.
+        if status.stats.errors > 0 or status.phase == "binding-lost" then
+            current.DisableAll()
+            attempted = {character = character, controller = controller, tool = tool}
+            fault, phase, reason = true, "error", status.lastError
+            return
+        end
+        if not status.bound then
+            if sameAttempt(character, controller, tool) then return end
+            attempted = {character = character, controller = controller, tool = tool}
+            phase, reason = "binding", "Finding the held weapon automatically..."
+            notify()
+            local ok, why = current.Rebind()
+            if dead or token ~= generation or lab ~= current then return end
+            if not ok then phase, reason = "blocked", tostring(why); return end
+        end
+        status = current.Status()
+        if not status.riskArmed then
+            local ok, why = current.ArmRisk(true) -- Explicit slider >1 is the opt-in.
+            if not ok then phase, reason = "waiting", tostring(why); return end
+        end
+        if dead or token ~= generation or lab ~= current then return end
+        if status.options.fireRateMult ~= selected or not status.engineActive then
+            local ok, why = current.Set("fireRateMult", selected)
+            if dead or token ~= generation or lab ~= current then return end
+            if not ok then
+                status = current.Status()
+                if status.fireRate.refusal ~= "" then
+                    attempted = {character = character, controller = controller, tool = tool}
+                    fault, phase, reason = "rate-refused", "blocked", status.fireRate.refusal
+                    return
+                end
+                -- Restore any previous patch, but retain this slider opt-in's
+                -- risk acknowledgement: waiting must not re-warn four times/sec.
+                current.Set("fireRateMult", 1)
+                phase, reason = "waiting", tostring(why)
+                return
+            end
+        end
+        status = current.Status()
+        if status.fireRate.localApplied then
+            phase = status.fireRate.limited and "limited" or "local"
+            reason = tostring(status.tool) .. ": selected-table TBS changed; firing/server unverified."
+            if status.fireRate.limited then reason ..= " " .. status.fireRate.limitReason end
+        else
+            phase, reason = "waiting", status.waitingReason ~= "" and status.waitingReason or "Waiting for a validated weapon frame."
+        end
+    end
+    public.Set = function(value)
+        if dead then return false, "Unloaded." end
+        if type(value) ~= "number" or value ~= value or value < 1 or value > 3 then
+            return false, "Finite multiplier 1..3 required."
+        end
+        if value == selected then return true end -- Duplicate UI callbacks must not cancel a yielding bind.
+        selected, generation, nextTick = value, generation + 1, 0
+        Config.aim.fireRateMult = value
+        -- Executor inspection can yield even inside Set. Invalidate that whole
+        -- private instance so an older continuation cannot install a stale rate.
+        local refused = lab and lab.Status().fireRate.refusal ~= ""
+        if busy or fault == "rate-refused" or refused then release(); attempted, fault = nil, nil end
+        if value == 1 then
+            disconnect(); release(); attempted, fault = nil, nil
+            phase, reason = "off", "1x: original fire rate."
+        else
+            phase, reason = "waiting", "Automatic weapon binding requested."
+            if not heartbeat then
+                heartbeat = RunService.Heartbeat:Connect(function()
+                    if dead or busy or selected == 1 or clock() < nextTick then return end
+                    nextTick, busy = clock() + 0.25, true
+                    local token = generation
+                    local ok, err = pcall(work, token)
+                    busy = false
+                    if not ok and not dead and token == generation then
+                        release(); fault = true
+                        local character, controller, tool = contextKey()
+                        attempted = {character = character, controller = controller, tool = tool}
+                        phase, reason = "error", tostring(err):sub(1, 300)
+                    end
+                    notify()
+                end)
+            end
+        end
+        notify()
+        return true
+    end
+    public.Retry = function()
+        if dead then return false, "Unloaded." end
+        generation, attempted, fault, nextTick = generation + 1, nil, nil, 0
+        release()
+        phase, reason = selected == 1 and "off" or "waiting", "Retry requested; 1x remains OFF."
+        notify()
+        return true
+    end
+    public.Status = function()
+        return {selected = selected, phase = phase, reason = reason, busy = busy, policy = "captured-client-cap",
+            enabled = selected > 1 and not dead, unloaded = dead, lab = lab and lab.Status() or nil}
+    end
+    public.Text = function()
+        local state = public.Status()
+        local localApplied = state.lab and state.lab.fireRate.localApplied or false
+        local effective = state.lab and state.lab.fireRate.effectiveMult
+        local text = effective and string.format("%.2fx", effective) or "not applied"
+        if not localApplied then text = "not applied" end
+        return string.format("Requested: %.2fx | %s\nEffective TBS multiplier: %s\nLocal table applied: %s\n%s",
+            selected, phase, text, tostring(localApplied), reason)
+    end
+    public.Report = function()
+        print("[MikuFirerate] " .. public.Text())
+        print("[MikuFirerate] policy=captured-client-cap; effective multiplier may be lower; native game checks unchanged; firing/server unverified.")
+        if lab then return lab.Report() end
+        return public.Text()
+    end
+    public.Stop = function()
+        if dead then return end
+        dead, selected, generation = true, 1, generation + 1
+        Config.aim.fireRateMult = 1
+        disconnect(); release()
+        phase, reason = "off", "Unloaded; original values restored where unchanged by another writer."
+        notify(); public.OnChange = nil
+    end
+    return public
+end)()
+-- @MIKU_FIRERATE_END@
+
+-- Build-2905 standalone hooks, installed lazily and reused without stacking.
+diag.weaponExtras = (function()
+    local env = getfenv()
+    local globals = type(getgenv) == "function" and getgenv() or env
+    local public = {}
+    local spread, reload
+    local stopped = false
+    local function prerequisites()
+        assert(game.PlaceId == 5041144419 and game.PlaceVersion == 2905, "Unsupported place/build (requires 2905)")
+        local hook = globals.hookfunction or env.hookfunction
+        assert(type(hook) == "function" and debug and type(debug.info) == "function", "Requires hookfunction and debug.info")
+        local scripts = LP:FindFirstChild("PlayerScripts")
+        local controller = scripts and scripts:FindFirstChild("Controller")
+        assert(controller, "Controller unavailable; equip a weapon and retry")
+        return hook, debug.info, controller:GetFullName()
+    end
+    local function installSpread()
+        if globals.SCPNoSpread2905V2 then return globals.SCPNoSpread2905V2 end
+        local hook, info, source = prerequisites()
+        local old = globals.SCPNoSpread2905
+        if old and type(old.SetEnabled) == "function" then old.SetEnabled(false) end
+        for _, key in ipairs({ "SCPSpreadDiagnostic", "SCPSpreadDiagnosticV2" }) do
+            local capture = globals[key]
+            if capture and type(capture.Stop) == "function" then capture.Stop() end
+        end
+        local state = { Enabled = false, Hits = 0, CallerChecksFailed = 0 }
+        function state.SetEnabled(value) state.Enabled = value == true end
+        local original
+        original = hook(math.random, function(...)
+            if state.Enabled and select("#", ...) == 2 then
+                local low, high = ...
+                if low == -2 and high == 2 then
+                    for level = 2, 6 do
+                        local caller = info(level, "f")
+                        if not caller then break end
+                        local ok, src, line, name = pcall(info, caller, "sln")
+                        if ok and src == source and line == 6792 and name == "Shoot" then
+                            state.Hits += 1
+                            return 0
+                        end
+                        if not ok then state.CallerChecksFailed += 1 end
+                    end
+                end
+            end
+            return original(...)
+        end)
+        assert(type(original) == "function", "No spread hook installation failed")
+        globals.SCPNoSpread2905, globals.SCPNoSpread2905V2 = state, state
+        return state
+    end
+    local function installReload()
+        if globals.SCPFastReload2905 then return globals.SCPFastReload2905 end
+        local hook, info, source = prerequisites()
+        local getups = globals.getupvalues or env.getupvalues or debug.getupvalues
+        local state = { Enabled = false, Multiplier = 1, Hits = 0, AnimationAdjustments = 0 }
+        function state.SetEnabled(value) state.Enabled = value == true end
+        function state.SetMultiplier(value)
+            assert(type(value) == "number" and value == value and value >= 1 and value <= 3, "Multiplier must be 1..3")
+            state.Multiplier = value
+        end
+        local function speedAnimation(fn, multiplier)
+            if type(getups) ~= "function" then return end
+            local values = getups(fn)
+            if type(values) ~= "table" then return end
+            local weapon
+            for _, value in pairs(values) do
+                if type(value) == "table" and typeof(rawget(value, "Obj")) == "Instance"
+                    and type(rawget(value, "ReloadAnimTime")) == "number" and rawget(value, "ReloadAnim") ~= nil then
+                    weapon = value; break
+                end
+            end
+            local character = LP.Character
+            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+            local animator = humanoid and humanoid:FindFirstChildOfClass("Animator")
+            local target = weapon and tostring(weapon.ReloadAnim):match("%d+$")
+            if not animator or not target then return end
+            for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+                if track.Animation and track.Animation.AnimationId:match("%d+$") == target then
+                    track:AdjustSpeed(track.Speed * multiplier)
+                    state.AnimationAdjustments += 1
+                end
+            end
+        end
+        local original
+        original = hook(task.delay, function(duration, callback, ...)
+            if state.Enabled and type(duration) == "number" and duration > 0 and duration < math.huge
+                and type(callback) == "function" then
+                local ok, src, line = pcall(info, callback, "sl")
+                if ok and src == source and line == 6021 then
+                    for level = 2, 6 do
+                        local caller = info(level, "f")
+                        if not caller then break end
+                        local success, callerSource, callerLine = pcall(info, caller, "sl")
+                        if success and callerSource == source and callerLine == 5834 then
+                            pcall(speedAnimation, caller, state.Multiplier)
+                            state.Hits += 1
+                            return original(duration / state.Multiplier, callback, ...)
+                        end
+                    end
+                end
+            end
+            return original(duration, callback, ...)
+        end)
+        assert(type(original) == "function", "Fast reload hook installation failed")
+        globals.SCPFastReload2905 = state
+        return state
+    end
+    function public.SetSpread(value)
+        if stopped then return false end
+        local ok, err = pcall(function()
+            if value then spread = spread or installSpread() end
+            if spread then spread.SetEnabled(value == true) end
+        end)
+        Config.aim.noSpread = ok and value == true
+        if not ok then warn("[MikuWeapons] No spread: " .. tostring(err)) end
+        return ok
+    end
+    function public.SetReload(value)
+        if stopped then return false end
+        if type(value) ~= "number" or value ~= value or value < 1 or value > 3 then return false end
+        local ok, err = pcall(function()
+            if value > 1 then reload = reload or installReload() end
+            if reload then reload.SetMultiplier(value); reload.SetEnabled(value > 1) end
+        end)
+        Config.aim.fastReloadMult = ok and value or 1
+        if not ok then warn("[MikuWeapons] Fast reload: " .. tostring(err)) end
+        return ok
+    end
+    function public.Stop()
+        public.SetSpread(false); public.SetReload(1)
+        stopped = true
+    end
+    return public
+end)()
 
 local function bindToolConnections()
     for _, c in ipairs(toolConnections) do pcall(function() c:Disconnect() end) end
@@ -8687,7 +9710,7 @@ for _, n in ipairs(SA_HITBOXES) do SA_HITBOX_SET[n] = true end
 local saRayParams = RaycastParams.new()
 saRayParams.FilterType = Enum.RaycastFilterType.Exclude
 saRayParams.IgnoreWater = true
-local saRayChar = nil
+local saRayChar, saRayCamera = nil, nil
 
 local function getCharacterPart(ch, partName)
     if not ch then return nil end
@@ -8705,12 +9728,14 @@ end
 local function getVisibleHitPoint(part, targetChar)
     local localChar = LP and LP.Character
     if not localChar or not part or not targetChar then return nil end
-    if saRayChar ~= localChar then
-        saRayChar = localChar
-        saRayParams.FilterDescendantsInstances = { localChar }
-    end
     local cam = workspace.CurrentCamera
     if not cam then return nil end
+    -- The first-person viewmodel usually lives under CurrentCamera. Excluding
+    -- it prevents the player's own weapon from hiding every valid target.
+    if saRayChar ~= localChar or saRayCamera ~= cam then
+        saRayChar, saRayCamera = localChar, cam
+        saRayParams.FilterDescendantsInstances = { localChar, cam }
+    end
     local origin = cam.CFrame.Position
     local half = part.Size * 0.5
     local localCam = part.CFrame:PointToObjectSpace(origin)
@@ -8842,7 +9867,7 @@ end
 
 local aimSelectionStats = {}
 local function findTarget()
-    local stats = {players = 0, teamList = 0, sameTeam = 0, dead = 0, manual = 0, hitbox = 0, candidates = 0}
+    local stats = {players = 0, teamList = 0, sameTeam = 0, dead = 0, manual = 0, hitbox = 0, candidates = 0, errors = 0}
     aimSelectionStats = stats
     if not enabled then return nil end
     local hitChance = tonumber(config.hitChance) or 100
@@ -8884,21 +9909,67 @@ local function findTarget()
         }
     end
 
-    for _, plr in ipairs(Players:GetPlayers()) do
-        if plr ~= LP then consider(plr.Name, plr, plr.Character) end
+    -- One restricted/game-protected character must not abort the whole scan.
+    -- Otherwise a single bad entry can remove the target indicator and aim
+    -- for as long as that player stays in the server.
+    local function tryConsider(name, plr, ch)
+        local ok, err = pcall(consider, name, plr, ch)
+        if not ok then
+            stats.errors += 1
+            stats.error = tostring(err)
+        end
+    end
+
+    local okPlayers, playersList = pcall(function() return Players:GetPlayers() end)
+    if not okPlayers or type(playersList) ~= "table" then
+        stats.errors += 1
+        stats.error = tostring(playersList)
+        playersList = {}
+    end
+    for _, plr in ipairs(playersList) do
+        if plr ~= LP then
+            local ok, err = pcall(function()
+                tryConsider(plr.Name, plr, plr.Character)
+            end)
+            if not ok then
+                stats.errors += 1
+                stats.error = tostring(err)
+            end
+        end
     end
     if config.includeNPCs then
         for _, npc in ipairs(npcCache) do
-            if npc.character and npc.character.Parent then
-                consider(npc.name, nil, npc.character)
+            local ok, err = pcall(function()
+                if npc.character and npc.character.Parent then
+                    tryConsider(npc.name, nil, npc.character)
+                end
+            end)
+            if not ok then
+                stats.errors += 1
+                stats.error = tostring(err)
             end
         end
     end
     if config.targetSCPs then
-        local scpFolder = workspace:FindFirstChild("SCPs")
-        if scpFolder then
-            for _, model in ipairs(scpFolder:GetChildren()) do
-                if model:IsA("Model") then consider(model.Name, nil, model) end
+        local okFolder, scpFolder = pcall(function() return workspace:FindFirstChild("SCPs") end)
+        if not okFolder then
+            stats.errors += 1
+            stats.error = tostring(scpFolder)
+        elseif scpFolder then
+            local okChildren, models = pcall(function() return scpFolder:GetChildren() end)
+            if not okChildren or type(models) ~= "table" then
+                stats.errors += 1
+                stats.error = tostring(models)
+            else
+                for _, model in ipairs(models) do
+                    local ok, err = pcall(function()
+                        if model:IsA("Model") then tryConsider(model.Name, nil, model) end
+                    end)
+                    if not ok then
+                        stats.errors += 1
+                        stats.error = tostring(err)
+                    end
+                end
             end
         end
     end
@@ -8930,6 +10001,7 @@ local function computeAimRay(target)
         pcall(function() params.FilterType = Enum.RaycastFilterType.Exclude end)
         local filter = {}
         if lc then filter[#filter + 1] = lc end
+        filter[#filter + 1] = cam
         params.FilterDescendantsInstances = filter
         params.IgnoreWater = true
     end
@@ -9227,26 +10299,29 @@ local targetMarkerFx = (function()
     return api
 end)()
 
+local overlayLogged = false
 local function setupDrawing()
     -- Drawing API first (when the executor provides it).
-    pcall(function()
-        if Drawing == nil then return end
-        marker = Drawing.new("Circle")
-        marker.Thickness = 2
-        marker.Radius = 13
-        marker.Filled = false
-        marker.Color = Color3.fromRGB(0, 255, 130)
-        marker.Transparency = 1
-        marker.Visible = false
+    if marker == nil and fovRing == nil then
+        pcall(function()
+            if Drawing == nil then return end
+            marker = Drawing.new("Circle")
+            marker.Thickness = 2
+            marker.Radius = 13
+            marker.Filled = false
+            marker.Color = Color3.fromRGB(0, 255, 130)
+            marker.Transparency = 1
+            marker.Visible = false
 
-        fovRing = Drawing.new("Circle")
-        fovRing.Thickness = 1.5
-        fovRing.Radius = config.fovPx
-        fovRing.Filled = false
-        fovRing.Color = Color3.fromRGB(230, 230, 230)
-        fovRing.Transparency = 0.55
-        fovRing.Visible = true
-    end)
+            fovRing = Drawing.new("Circle")
+            fovRing.Thickness = 1.5
+            fovRing.Radius = config.fovPx
+            fovRing.Filled = false
+            fovRing.Color = Color3.fromRGB(230, 230, 230)
+            fovRing.Transparency = 0.55
+            fovRing.Visible = true
+        end)
+    end
     -- ScreenGui fallback: works on every executor even without Drawing.
     pcall(function()
         if fovGui then return end
@@ -9295,9 +10370,13 @@ local function setupDrawing()
         markerGui = targetMarkerFx.create(gui)
     end)
     if marker or fovRing or fovRingGui then
-        add("UI", "Aim overlay ready: drawing=" .. tostring(marker ~= nil or fovRing ~= nil)
-            .. " guiRing=" .. tostring(fovRingGui ~= nil), true)
-    else
+        if not overlayLogged then
+            overlayLogged = true
+            add("UI", "Aim overlay ready: drawing=" .. tostring(marker ~= nil or fovRing ~= nil)
+                .. " guiRing=" .. tostring(fovRingGui ~= nil), true)
+        end
+    elseif not overlayLogged then
+        overlayLogged = true
         add("UI", "Aim overlay failed: no Drawing and no ScreenGui parent", true)
     end
 end
@@ -9342,6 +10421,253 @@ local function updateIndicator(target)
         end
     end)
 end
+
+--==============================================================
+-- aim lifecycle: one owner for respawn/death/camera/overlay cleanup
+--==============================================================
+local aimRuntime = (function()
+    local characterAddedConn, characterRemovingConn, cameraConn, diedConn = nil, nil, nil, nil
+    local boundCharacter, boundHumanoid = nil, nil
+    local localDead, runtimeStopped = false, false
+    local overlayRetryAt = 0
+    local lastLoggedError, lastLossLogAt = nil, -100
+
+    local function targetLossDetail(previous)
+        local ok, detail, aliveAllowed = pcall(function()
+            local selected = table.concat(teamFilter.selection(config.targetTeams), " | ")
+            if selected == "" then selected = "(empty)" end
+            local allowedCount = 0
+            for _, plr in ipairs(Players:GetPlayers()) do
+                if plr ~= LP then
+                    local okPlayer, allowed = pcall(function()
+                        local ch = plr.Character
+                        local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+                        return hum ~= nil and hum.Health > 0 and selectedTeamAllows(config.targetTeams, plr, ch)
+                    end)
+                    if okPlayer and allowed then allowedCount += 1 end
+                end
+            end
+            return string.format(
+                "previous=%s selectedTeams=%s allowedAlive=%d selection[players=%d rejectedList=%d rejectedSameTeam=%d deadOrMissing=%d manual=%d hitboxFovWall=%d candidates=%d errors=%d error=%s]",
+                tostring(previous.name), selected, allowedCount,
+                aimSelectionStats.players or 0, aimSelectionStats.teamList or 0,
+                aimSelectionStats.sameTeam or 0, aimSelectionStats.dead or 0,
+                aimSelectionStats.manual or 0, aimSelectionStats.hitbox or 0,
+                aimSelectionStats.candidates or 0, aimSelectionStats.errors or 0,
+                tostring(aimSelectionStats.error)), allowedCount
+        end)
+        if not ok then return tostring(detail), 0 end
+        return detail, aliveAllowed
+    end
+
+    local function noteSelectionError(message)
+        local text = tostring(message)
+        aimSelectionStats.error = text
+        if text ~= lastLoggedError then
+            lastLoggedError = text
+            pcall(add, "AIM", "selection error isolated: " .. text:sub(1, 220), true)
+        end
+    end
+
+    local function resetRayFields()
+        aimRayCache = nil
+        aimRayReady = false
+        spoofRay = nil
+        camRef = nil
+        env.SCP_AIM_RAY = nil
+        env.SCP_AIM_CAM = nil
+    end
+
+    local function clearTransient()
+        aimMotion.clear()
+        resetRayFields()
+    end
+
+    local function clearTarget()
+        clearTransient()
+        currentTarget = nil
+        updateIndicator(nil)
+    end
+
+    local function refreshRayFilter()
+        saRayChar, saRayCamera = nil, nil
+    end
+
+    local function dropDead()
+        clearTarget()
+        wallbang.clear(true)
+    end
+
+    local function bindCharacter(character)
+        if diedConn then
+            pcall(function() diedConn:Disconnect() end)
+            diedConn = nil
+        end
+        boundCharacter, boundHumanoid = character, nil
+        localDead = false
+        if not character then return end
+        local ok, humanoid = pcall(function() return character:FindFirstChildOfClass("Humanoid") end)
+        if not ok or not humanoid then return end
+        boundHumanoid = humanoid
+        local okConn, conn = pcall(function()
+            return humanoid.Died:Connect(function()
+                if stopped or runtimeStopped then return end
+                localDead = true
+                dropDead()
+                pcall(add, "AIM", "local character died; aim paused until respawn", true)
+            end)
+        end)
+        if okConn and conn then diedConn = conn end
+    end
+
+    local function overlayHealthy()
+        if not fovGui or not fovGui.Parent then return false end
+        if not fovRingGui or not fovRingGui.Parent then return false end
+        if not markerGui or not markerGui.Parent then return false end
+        return true
+    end
+
+    local function ensureOverlay()
+        if overlayHealthy() then return end
+        local now = os.clock()
+        if now < overlayRetryAt then return end
+        overlayRetryAt = now + 1
+        if fovGui and not fovGui.Parent then pcall(function() fovGui:Destroy() end) end
+        fovGui, fovRingGui, markerGui = nil, nil, nil
+        pcall(setupDrawing)
+        if overlayHealthy() then
+            pcall(add, "UI", "Aim overlay rebuilt after parent loss", true)
+        end
+    end
+
+    local function update()
+        if stopped or runtimeStopped then return end
+        ensureOverlay()
+        if not enabled then
+            if currentTarget or aimRayCache or spoofRay or camRef then clearTarget() end
+            wallbang.clear(true)
+            return
+        end
+        local okCharacter, lcNow = pcall(function() return LP and LP.Character end)
+        if not okCharacter then lcNow = nil end
+        if lcNow ~= boundCharacter then
+            refreshRayFilter()
+            clearTarget()
+            bindCharacter(lcNow)
+        end
+        if not lcNow then
+            dropDead()
+            return
+        end
+        local alive = not localDead
+        if alive and boundHumanoid then
+            local okHealth, health = pcall(function() return boundHumanoid.Health end)
+            alive = okHealth and health > 0 and boundHumanoid.Parent ~= nil
+        end
+        if not alive then
+            dropDead()
+            return
+        end
+
+        local toolEquipped, equippedTool = false, nil
+        if lcNow then
+            local okT, toolNow = pcall(function() return lcNow:FindFirstChildOfClass("Tool") end)
+            toolEquipped = okT and toolNow ~= nil
+            equippedTool = okT and toolNow or nil
+        end
+
+        local previousTarget = currentTarget
+        local ok, target = pcall(findTarget)
+        if not ok then
+            noteSelectionError(target)
+            target = nil
+        elseif aimSelectionStats.error then
+            noteSelectionError(aimSelectionStats.error)
+        else
+            lastLoggedError = nil
+        end
+        currentTarget = target
+        -- Keep aimMotion's watched-part connections while the same target is
+        -- republished each frame; publish/clear below invalidates as needed.
+        resetRayFields()
+        if currentTarget then
+            local okRay, ray = pcall(computeAimRay, currentTarget)
+            if not okRay then
+                noteSelectionError(ray)
+            elseif ray then
+                local okPublish, published = pcall(aimMotion.publish, ray, currentTarget, workspace.CurrentCamera)
+                if not okPublish then
+                    noteSelectionError(published)
+                else
+                    ray = published
+                    aimRayCache = ray
+                    aimRayReady = ray ~= nil and ray.valid and ray.clear and ray.live == true and toolEquipped
+                    if config.raySpoof ~= false and aimRayReady then
+                        spoofRay = ray
+                        camRef = workspace.CurrentCamera
+                    end
+                end
+            end
+        end
+        if not aimRayReady then aimMotion.clear() end
+        local okWallbang, wallbangError = pcall(wallbang.update, currentTarget, aimRayCache, workspace.CurrentCamera, equippedTool)
+        if not okWallbang then
+            aimRayCache, aimRayReady, spoofRay, camRef = nil, false, nil, nil
+            aimMotion.clear()
+            noteSelectionError(wallbangError)
+        end
+        env.SCP_AIM_RAY = spoofRay
+        env.SCP_AIM_CAM = camRef
+        pcall(updateIndicator, currentTarget)
+        if previousTarget and not currentTarget and toolEquipped
+            and os.clock() - lastLossLogAt >= 3 then
+            local detail, allowedAlive = targetLossDetail(previousTarget)
+            if allowedAlive > 0 then
+                lastLossLogAt = os.clock()
+                pcall(add, "AIM", "target lost while selected team alive: " .. detail, true)
+            end
+        end
+    end
+
+    characterAddedConn = LP.CharacterAdded:Connect(function(character)
+        if stopped or runtimeStopped then return end
+        refreshRayFilter()
+        clearTarget()
+        bindCharacter(character or (LP and LP.Character))
+        pcall(add, "AIM", "local character added; aim state reset", true)
+    end)
+    characterRemovingConn = LP.CharacterRemoving:Connect(function()
+        if stopped or runtimeStopped then return end
+        refreshRayFilter()
+        clearTarget()
+        wallbang.clear(true)
+        bindCharacter(nil)
+        pcall(add, "AIM", "local character removed; aim state cleared", true)
+    end)
+    cameraConn = workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
+        if stopped or runtimeStopped then return end
+        local hadState = currentTarget ~= nil or aimRayCache ~= nil or spoofRay ~= nil
+        refreshRayFilter()
+        clearTarget()
+        if hadState then pcall(add, "AIM", "camera replaced; target and ray cleared", true) end
+    end)
+
+    local function stop()
+        runtimeStopped = true
+        for _, connection in ipairs({characterAddedConn, characterRemovingConn, cameraConn, diedConn}) do
+            if connection then pcall(function() connection:Disconnect() end) end
+        end
+        characterAddedConn, characterRemovingConn, cameraConn, diedConn = nil, nil, nil, nil
+        clearTarget()
+    end
+
+    return {
+        update = update,
+        clear = clearTarget,
+        stop = stop,
+        overlayHealthy = overlayHealthy,
+    }
+end)()
 
 --==============================================================
 -- Sakura ESP (lightweight ScreenGui: box, tracer, team, flower)
@@ -16740,55 +18066,11 @@ renderConn = RunService.RenderStepped:Connect(function(dt)
     end
     if config.weaponSkin then pcall(F.applyWeaponSkins, false) end
     if menuTick then pcall(menuTick, dt) end
-    if not enabled then
-        aimMotion.clear()
-        wallbang.clear(true)
-        currentTarget = nil
-        aimRayCache = nil
-        aimRayReady = false
-        spoofRay = nil
-        camRef = nil
-        env.SCP_AIM_RAY = nil
-        env.SCP_AIM_CAM = nil
-        updateIndicator(nil)
-        return
-    end
     if config.includeNPCs and os.clock() - npcCacheAt >= 1 then
         npcCacheAt = os.clock()
         pcall(refreshNPCs)
     end
-    local toolEquipped, equippedTool = false, nil
-    local lcNow = LP and LP.Character
-    if lcNow then
-        local okT, toolNow = pcall(function() return lcNow:FindFirstChildOfClass("Tool") end)
-        toolEquipped = okT and toolNow ~= nil
-        equippedTool = okT and toolNow or nil
-    end
-    local ok, target = pcall(findTarget)
-    if not ok then aimSelectionStats.error = tostring(target) end
-    currentTarget = ok and target or nil
-    aimRayCache = nil
-    aimRayReady = false
-    spoofRay = nil
-    camRef = nil
-    if currentTarget then
-        local okRay, ray = pcall(computeAimRay, currentTarget)
-        if not okRay then aimSelectionStats.error = tostring(ray) end
-        if okRay and ray then
-            ray = aimMotion.publish(ray, currentTarget, workspace.CurrentCamera)
-            aimRayCache = ray
-            aimRayReady = ray.valid and ray.clear and ray.live == true and toolEquipped
-            if config.raySpoof ~= false and aimRayReady then
-                spoofRay = ray
-                camRef = workspace.CurrentCamera
-            end
-        end
-    end
-    if not aimRayReady then aimMotion.clear() end
-    wallbang.update(currentTarget, aimRayCache, workspace.CurrentCamera, equippedTool)
-    env.SCP_AIM_RAY = spoofRay
-    env.SCP_AIM_CAM = camRef
-    updateIndicator(currentTarget)
+    aimRuntime.update(dt)
 end)
 
 --==============================================================
@@ -17064,11 +18346,12 @@ function api.report()
     out[#out + 1] = string.format("enabled=%s fovPx=%d radiusPx=%.0f teamCheck=%s wallCheck=%s includeNPCs=%s manual=%s",
         tostring(enabled), config.fovPx, fovRadiusPx(), tostring(config.teamCheck),
         tostring(config.wallCheck), tostring(config.includeNPCs), tostring(manualTarget))
-    out[#out + 1] = string.format("target=%s rayReady=%s rayValid=%s rayClear=%s rayLive=%s rayExpiresIn=%.3fs selectionError=%s",
+    out[#out + 1] = string.format("target=%s rayReady=%s rayValid=%s rayClear=%s rayLive=%s rayExpiresIn=%.3fs selectionError=%s selectionErrors=%d overlay=%s",
         tostring(currentTarget and currentTarget.name), tostring(aimRayReady),
         tostring(aimRayCache and aimRayCache.valid), tostring(aimRayCache and aimRayCache.clear),
         tostring(aimRayCache and aimRayCache.live), aimRayCache and (aimRayCache.expiresAt or 0) - os.clock() or 0,
-        tostring(aimSelectionStats.error))
+        tostring(aimSelectionStats.error), aimSelectionStats.errors or 0,
+        tostring(aimRuntime and aimRuntime.overlayHealthy and aimRuntime.overlayHealthy()))
     out[#out + 1] = string.format("wallbang=%s raySpoof=%s namecall=%s directHook=%s redirects=%d snapshot=%s focused=%s installError=%s",
         tostring(config.wallbang), tostring(config.raySpoof), tostring(env.SCP_WALLBANG_NAMECALL == true),
         tostring(wallbang.original ~= nil), wallbang.redirects, tostring(wallbang.snapshot ~= nil),
@@ -17109,6 +18392,7 @@ end
 function api.stop()
     if stopped then return end
     stopped = true
+    aimRuntime.stop()
     aimMotion.clear()
     wallbang.stop()
     RunService:UnbindFromRenderStep(espBindName)
@@ -27704,7 +28988,7 @@ local function buildMenu()
     -- tabs, grouped on their native pages
     __mkTab("Info", pageHome, "Info")
     __mkTab("HUD", pageHome, "HUD")
-    __mkTab("Aim", pageCombat, "Aim")
+    __mkTab("Aim", pageCombat, "Aimbot")
     __mkTab("ESP", pageVisuals, "Sakura ESP")
     __mkTab("Tracer", pageVisuals, "Tracer")
     __mkTab("Chams", pageVisuals, "Chams")
@@ -29016,6 +30300,37 @@ local function buildMenu()
             end),
         })
 
+        -- @MIKU_FIRERATE_UI_BEGIN@
+        local fireRate = diag.fireRate
+        local secRate = tabAim:Section({ Name = "Firerate", Side = "Right" })
+        local rateStatus = secRate:Label({Text = fireRate.Text()})
+        fireRate.OnChange = function() rateStatus:SetText(fireRate.Text()) end
+        local rateSlider = secRate:Slider({
+            Name = "Fire rate", Flag = "aim_firerate", Min = 1, Max = 3, Precise = 2, Unit = "x",
+            Value = Config.aim.fireRateMult,
+            Callback = function(v) fireRate.Set(v) end,
+        })
+        secRate:Button({Name = "Reset to 1x (OFF)", Callback = function()
+            fireRate.Set(1)
+            syncSlider(rateSlider, 1)
+        end})
+        secRate:Button({Name = "Retry weapon binding", Callback = function() fireRate.Retry() end})
+        secRate:Button({Name = "Print firerate report", Callback = function() fireRate.Report() end})
+        secRate:Label({Text = "1x = OFF. Above 1x binds the held gun automatically, including after respawn.\nRequested is capped per gun using captured client rate conditions. Effective TBS multiplier is shown above, not guaranteed RPM. Native game checks are unchanged.\nSCP: Roleplay build 2905 only. Table writes do not prove firing/server acceptance; kicks remain possible.\nUnload any standalone SCPWeaponLab2905 first."})
+        -- @MIKU_FIRERATE_UI_END@
+
+        local secWeapons = tabAim:Section({ Name = "Weapon extras", Side = "Right" })
+        secWeapons:Toggle({
+            Name = "No spread (shotgun)", Flag = "aim_nospread", Value = Config.aim.noSpread,
+            Callback = function(v) diag.weaponExtras.SetSpread(v) end,
+        })
+        secWeapons:Slider({
+            Name = "Fast reload", Flag = "aim_fastreload", Min = 1, Max = 3, Precise = 2, Unit = "x",
+            Value = Config.aim.fastReloadMult,
+            Callback = function(v) diag.weaponExtras.SetReload(v) end,
+        })
+        secWeapons:Label({Text = "Build 2905 only. 1x reload = OFF; changes apply to new reloads.\nNo spread: shotgun only. Other weapons' fast reload is unverified.\nDisabling leaves forwarding hooks; an active reload timer is not restored."})
+
         local secAim2 = tabAim:Section({ Name = "Hit chances", Side = "Right" })
         secAim2:Slider({
             Name = "Hit chance", Flag = "aim_hitchance", Min = 0, Max = 100, Precise = 0, Unit = "%",
@@ -29653,6 +30968,8 @@ local stop
 local function doStop()
     if stopped then return end
     stopped = true
+    diag.fireRate.Stop()
+    diag.weaponExtras.Stop()
     cosmeticStudio.destroy()
     cameraStretch.Stop()
     for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
@@ -29786,6 +31103,7 @@ GENV.BysterFX = {
     stop = stop,
     config = Config,
     diag = diag,
+    fireRate = diag.fireRate,
     modelRigReports = lockedExtras.rigReports,
     engine = ENGINE.api,
 }
