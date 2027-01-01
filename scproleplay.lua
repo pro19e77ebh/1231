@@ -358,7 +358,7 @@ local ACID_OUTDOOR = Color3.fromRGB(160, 205, 70)
 local Config = {
     circle = {
         on = false, variant = 9, platform = 3, position = 1,
-        outline = 1, motif = 1, density = 1,
+        outline = 1, motif = 1, density = 1, quality = 2,
         rainbow = false, customColor = false, color = DEFAULT_CHAMS_COLOR,
         glow = true, radius = 3, speed = 1.2, symbols = true,
         thickness = 8, hz = 30, transparency = 0.35, walkDelay = 0.0, tilt = true,
@@ -438,7 +438,7 @@ local Config = {
     },
     extras = {
         autoBuyItems = {"M9"}, autoBuyArmor = false, autoBuyDistance = true,
-        armorTextureOn = false, armorTextureId = "", armorColorOn = false, armorColor = "Pink",
+        armorTextureOn = false, armorTextureId = "", armorColorOn = false, armorColor = "Pink", armorSkinOn = false, armorSkin = "Cyber Circuit",
         antiNameTag = false, fallReducer = false,
         autoBuy = false, autoBuyItem = "M9", autoHatch = false,
         interactHack = false, interactPrompt = false,
@@ -680,16 +680,23 @@ local lastCircleCreateTry = -10
 local lastA, lastB
 local spin, spinAt = 0, nil
 local smoothCenter, lastCenterAt = nil, 0
+local centerRoot, centerMode
 local prevRootPos, prevTiltAt, tiltR, tiltF = nil, 0, 0, 0
-local lastGroundCenter, rayParams, rayParamsFor = nil, nil, nil
+local lastGroundCenter, rayParams, rayParamsFor, rayCamera = nil, nil, nil, nil
 local groundAt, groundRoot, groundResult = -100, nil, nil
-local groundUp, groundDown = Vector3.new(0, 1, 0), Vector3.new(0, -300, 0)
+local groundDown = Vector3.new(0, -300, 0)
 local groundShortDown, groundLongAt = Vector3.new(0, -14, 0), -100
+
+local function resetGround()
+    groundAt, groundRoot, groundResult, groundLongAt = -100, nil, nil, -100
+    lastGroundCenter = nil
+end
 
 -- Downward raycast to the floor under the character (character parts excluded).
 local function groundPointBelow(root, ch, now)
     if not root then return nil end
-    if not rayParams or rayParamsFor ~= ch then
+    local camera = Workspace.CurrentCamera
+    if not rayParams or rayParamsFor ~= ch or rayCamera ~= camera then
         local ok, rp = pcall(function() return RaycastParams.new() end)
         if not ok or not rp then return nil end
         pcall(function()
@@ -701,23 +708,33 @@ local function groundPointBelow(root, ch, now)
             end)
         end
         pcall(function() rp.IgnoreWater = true end)
-        rp.FilterDescendantsInstances = {ch}
-        rayParams, rayParamsFor = rp, ch
-        groundAt, groundRoot, groundResult = -100, nil, nil
+        -- Camera/viewmodel geometry and non-collidable cosmetics are not a floor.
+        pcall(function() rp.RespectCanCollide = true end)
+        rp.FilterDescendantsInstances = camera and {ch, camera} or {ch}
+        rayParams, rayParamsFor, rayCamera = rp, ch, camera
+        resetGround()
     end
     local pos = root.Position
     local delta = groundRoot and pos - groundRoot
     local moved = not delta or delta:Dot(delta) > 64
+    local maxFloorY = pos.Y - math.max(root.Size.Y * .5, .1) + .05
+    if moved or (groundResult and groundResult.Y > maxFloorY) then resetGround() end
     if not moved and now - groundAt < 1 / 30 then
         return groundResult and Vector3.new(pos.X, groundResult.Y, pos.Z) or nil
     end
     groundAt, groundRoot = now, pos
     local res = nil
+    local function floorHit(hit)
+        -- Never accept a shoulder/head-height hit or the side of nearby geometry.
+        return hit and hit.Normal.Y > .35 and hit.Position.Y <= maxFloorY
+    end
     pcall(function()
-        res = Workspace:Raycast(pos + groundUp, groundShortDown, rayParams)
+        res = Workspace:Raycast(pos, groundShortDown, rayParams)
+        if not floorHit(res) then res = nil end
         if not res and (moved or now - groundLongAt >= .12) then
             groundLongAt = now
-            res = Workspace:Raycast(pos + groundUp, groundDown, rayParams)
+            res = Workspace:Raycast(pos, groundDown, rayParams)
+            if not floorHit(res) then res = nil end
         elseif not res and groundResult then
             res = {Position = Vector3.new(pos.X, groundResult.Y, pos.Z)}
         end
@@ -774,6 +791,11 @@ local patternCache, arcCache = {}, {}
 local platformState, platformAt = {}, -100
 local platformScale, platformVisible = nil, false
 local platformColorAt = -100
+local platformBudgets, ringSegments, diskSegments = {96,160,224}, {48,72,108}, {32,40,56}
+local innerRingSegments, motifCounts = {18,24,36}, {6,10,16}
+local function geometrySegments(groups)
+    local total=0; for _,group in ipairs(groups) do total+=#group/4 end; return total
+end
 
 local function patternGeometry(style, n)
     local key = style .. ":" .. n
@@ -812,7 +834,9 @@ local function drawPlatform(cfg, variant, w, h, angle, cx, cy, a, b, phase, now)
     local opacity = 1 - clamp(cfg.transparency or .35, 0, 1)
     local weight = clamp(cfg.thickness or 8, 2, 10)
     local glow = cfg.glow == true
-    local hz = clamp(cfg.hz or 30, 5, 120)
+    local hz = clamp(cfg.hz or 30, 5, 60)
+    local quality=clamp(math.floor(tonumber(cfg.quality) or 2),1,3)
+    local budget=platformBudgets[quality]
     -- One parent transform follows the player/camera at native refresh rate.
     -- Its children stay in a fixed 512px coordinate system.
     w = math.floor(w * 2 + .5) / 2
@@ -834,11 +858,12 @@ local function drawPlatform(cfg, variant, w, h, angle, cx, cy, a, b, phase, now)
             lastA, lastB = a, b
             platformColorAt = now
         end
-        sheen.Rotation = (math.deg(phase) * .24 + 32) % 360
-        local transparency = 1 - opacity * (.30 + weight * .024 + (glow and .045 or 0))
+        local rotation=math.floor((math.deg(phase)*.24+32)%360*2)/2
+        if sheen.Rotation~=rotation then sheen.Rotation=rotation end
+        local transparency = 1 - opacity * (.18 + weight * .018 + (glow and .035 or 0))
         if fill.ImageTransparency ~= transparency then fill.ImageTransparency = transparency end
     end
-    if mode ~= 1 and (not symbols or w < 72 or h < 22) then
+    if mode == 4 and (not symbols or w < 72 or h < 22) then
         finishStrokes(0)
         platformState.count = nil
         return
@@ -846,11 +871,12 @@ local function drawPlatform(cfg, variant, w, h, angle, cx, cy, a, b, phase, now)
     if now - platformAt + 1e-6 < 1 / hz then return end
     platformAt = now
     if not visualCache.changed(platformState, mode, variant, w, ratio, a, b, phase,
-        opacity, weight, glow, cfg.outline, cfg.motif, cfg.density) then return end
+        opacity, weight, glow, cfg.outline, cfg.motif, cfg.density, quality) then return end
 
     local count = 0
     local ux, vy = 256, 256 * ratio
     local function stroke(x1, y1, x2, y2, color, alpha, width, overlap)
+        if count>=budget then return end
         local ax, ay = 256 + x1 * ux, 256 + y1 * vy
         local bx, by = 256 + x2 * ux, 256 + y2 * vy
         local dx, dy = bx - ax, by - ay
@@ -872,10 +898,11 @@ local function drawPlatform(cfg, variant, w, h, angle, cx, cy, a, b, phase, now)
         if glow then color = lerpColor(color, light, .7 * (.5 + .5 * cos(t - phase)) ^ 10) end
         return color
     end
-    if mode == 1 then
-        local outline = cfg.outline or 1
+    if mode ~= 4 then
+        local outline = mode==1 and (cfg.outline or 1) or 1
         local groups = outline == 4 and 18 or (outline == 2 and 4 or 1)
-        local n = math.ceil(clamp(math.sqrt(w) * 7, 64, 192) / groups) * groups
+        local limit=mode==1 and ringSegments[quality] or diskSegments[quality]
+        local n = math.ceil(clamp(math.sqrt(w)*3,24,limit)/groups)*groups
         local samples = arcCache[n]
         if not samples then
             samples = {}
@@ -907,12 +934,33 @@ local function drawPlatform(cfg, variant, w, h, angle, cx, cy, a, b, phase, now)
             end
             px, py = qx, qy
         end
-    else
+        -- A broken inner engraving plus sparse radial markers: no extra glow copies/particles.
+        local detail=mode==1 and innerRingSegments[quality] or innerRingSegments[quality]-6
+        local cr,sr=cos(-phase*.12),sin(-phase*.12)
+        for i=0,detail-1 do
+            if i%3~=2 then
+                local a0,a1=i*2*pi/detail,(i+1)*2*pi/detail
+                local x0,y0=cos(a0)*.935,sin(a0)*.935
+                local x1,y1=cos(a1)*.935,sin(a1)*.935
+                stroke(x0*cr-y0*sr,y0*cr+x0*sr,x1*cr-y1*sr,y1*cr+x1*sr,
+                    lerpColor(a,b,.7),opacity*.48,math.max(.65,width*.55),.15)
+            end
+        end
+        local ticks=quality==1 and 6 or 8
+        for i=0,ticks-1 do
+            local t=i*2*pi/ticks+phase*.08
+            local inner=i%2==0 and .875 or .895
+            stroke(cos(t)*inner,sin(t)*inner,cos(t)*.915,sin(t)*.915,light,opacity*.72,math.max(.7,width*.6),.1)
+        end
+    end
+    if symbols and w>=72 and h>=22 then
         local style = patternKeys[cfg.motif or 1] or "auto"
         if style == "auto" then style = variant.discStyle end
         local wanted = tonumber(densityNames[cfg.density or 1]) or (style == "rune" and 12 or 8)
-        local n = math.min(wanted, 2 * math.floor(clamp(math.min(w / 28, h / 12), 2, 8)))
+        local n = math.min(wanted,motifCounts[quality],2 * math.floor(clamp(math.min(w / 28, h / 12), 2, 8)))
         local geometry = patternGeometry(style, n)
+        -- Fit complete motifs into the remaining pool instead of cutting the last glyph in half.
+        while n>2 and geometrySegments(geometry)>budget-count do n-=2; geometry=patternGeometry(style,n) end
         local rotation = phase * .22
         local cr, sr = cos(rotation), sin(rotation)
         local width = clamp(math.min(w * .006, h * .018), 1, .85 + weight * .105)
@@ -1291,16 +1339,21 @@ local function createCircleObjects()
     ringCreated = true
     return true
 end
-local function hideCircle()
+local function hideCircle(resetFollow)
     if ringWrap and platformVisible then ringWrap.Visible = false end
     platformVisible = false
     platformAt, platformState.count = -100, nil
     finishStrokes(0)
     spinAt,prevRootPos,smoothCenter = nil,nil,nil
+    prevTiltAt, tiltR, tiltF = 0, 0, 0
+    if resetFollow then
+        centerRoot, centerMode = nil, nil
+        resetGround()
+    end
     disableSmoke()
 end
 local function destroyCircle()
-    hideCircle()
+    hideCircle(true)
     if ringWrap then ringWrap:Destroy() end
     for _,line in pairs(strokes) do lineDestroy(line) end
     table.clear(strokes)
@@ -1322,7 +1375,7 @@ end
 local function renderCircle(now)
     if registry.BysterPlatformOwner ~= owner then return end
     if not Config.circle.on then
-        hideCircle()
+        hideCircle(true)
         return
     end
     if not ringCreated then
@@ -1333,12 +1386,12 @@ local function renderCircle(now)
     local ch, root, hum = visualCache.rig(nil, now)
     if not root or (hum and hum.Health <= 0) then
         diag.root = false
-        hideCircle()
+        hideCircle(true)
         return
     end
     local cam = Workspace.CurrentCamera
     if not cam then
-        hideCircle()
+        hideCircle(true)
         return
     end
     diag.root = true
@@ -1347,6 +1400,11 @@ local function renderCircle(now)
     local ccfg = Config.circle
     local r = ccfg.radius
     local posMode = ccfg.position or 1
+    if centerRoot ~= root or centerMode ~= posMode then
+        centerRoot, centerMode, smoothCenter, prevRootPos = root, posMode, nil, nil
+        tiltR, tiltF = 0, 0
+        resetGround()
+    end
     local targetCenter
     if posMode == 2 then
         targetCenter = root.Position + Vector3.new(0, 2.55, 0)
@@ -1377,13 +1435,15 @@ local function renderCircle(now)
             local dt = clamp(now - (lastCenterAt or now), 0, 0.1)
             local k = 1 - math.exp(-dt / math.max(delayCfg * 0.65, 0.02))
             smoothCenter = smoothCenter:Lerp(targetCenter, k)
+            -- Walk delay trails horizontally only; floor height must never lag behind stairs/slopes.
+            if posMode == 1 then smoothCenter = Vector3.new(smoothCenter.X, targetCenter.Y, smoothCenter.Z) end
         end
     end
     lastCenterAt = now
     local center = smoothCenter or targetCenter
 
     local pc = cam:WorldToViewportPoint(center)
-    if pc.Z <= 0 then
+    if pc.Z <= .01 then
         hideCircle()
         return
     end
@@ -1400,16 +1460,21 @@ local function renderCircle(now)
     local fm = math.sqrt(fx * fx + fz * fz)
     if fm < 0.001 then fx, fz = -rz, rx else fx, fz = fx / fm, fz / fm end
 
-    local pR = cam:WorldToViewportPoint(center + Vector3.new(rx * r, 0, rz * r))
-    local pL = cam:WorldToViewportPoint(center - Vector3.new(rx * r, 0, rz * r))
-    local pF = cam:WorldToViewportPoint(center + Vector3.new(fx * r, 0, fz * r))
-    local pB = cam:WorldToViewportPoint(center - Vector3.new(fx * r, 0, fz * r))
+    -- Probe locally: full-radius samples can cross behind a close/moving camera.
+    -- Averaging their projected endpoints moves the centre away from the feet.
+    local probe = math.min(r, math.max(.001, pc.Z * .15 / math.max(lv.Magnitude, 1)))
+    local right, forward = Vector3.new(rx * probe, 0, rz * probe), Vector3.new(fx * probe, 0, fz * probe)
+    local pR = cam:WorldToViewportPoint(center + right)
+    local pL = cam:WorldToViewportPoint(center - right)
+    local pF = cam:WorldToViewportPoint(center + forward)
+    local pB = cam:WorldToViewportPoint(center - forward)
+    if math.min(pR.Z, pL.Z, pF.Z, pB.Z) <= .01 then hideCircle(); return end
 
-    local cx = (pR.X + pL.X) * 0.5
-    local cy = (pF.Y + pB.Y) * 0.5
-    local W = math.abs(pR.X - pL.X)
-    local H = math.abs(pF.Y - pB.Y)
-    if W ~= W or H ~= H or cx ~= cx or cy ~= cy then
+    local cx, cy = pc.X, pc.Y
+    local W = math.abs(pR.X - pL.X) * r / probe
+    local H = math.abs(pF.Y - pB.Y) * r / probe
+    if W ~= W or H ~= H or cx ~= cx or cy ~= cy
+        or math.max(math.abs(W), math.abs(H), math.abs(cx), math.abs(cy)) == math.huge then
         hideCircle()
         return
     end
@@ -4132,6 +4197,7 @@ function Item:Set(v, silent)
 			self.col = col
 		end
 	elseif t == "d" then
+		if self.resolveValues then v = self.resolveValues(v) end
 		local list = type(v) == "table" and v or { v }
 		local sel = {}
 		for _, n in ipairs(list) do
@@ -4209,6 +4275,36 @@ local function CreateEsp()
 
 	local Module = { Cfg = Cfg }
 	function Module.Refresh() end
+
+	-- Цвет ника по команде: SCP:RP карта, для остальных игр — фолбэк на TeamColor
+	-- Цвет ника: приоритет — TeamColor самой команды; карта только для
+	-- серверов, где команда живёт в атрибуте персонажа (без объекта Team)
+	local TEAM_COLORS = {
+		["Chaos Insurgency"] = Color3.fromRGB(26, 26, 26),
+		["Rapid Response Team"] = Color3.fromRGB(255, 120, 120),
+		["Nine-Tailed Fox"] = Color3.fromRGB(0, 115, 255),
+		["Mobile Task Force"] = Color3.fromRGB(0, 115, 255),
+		["Intelligence Agency"] = Color3.fromRGB(255, 40, 40),
+		["Class-D"] = Color3.fromRGB(255, 140, 40),
+		["Class D"] = Color3.fromRGB(255, 140, 40),
+		["Medical Department"] = Color3.fromRGB(240, 240, 240),
+	}
+	function Module.TeamColor(player)
+		local team = player.Team
+		if team then
+			local ok, brick = pcall(function() return team.TeamColor end)
+			if ok and brick and brick.Color then return brick.Color end
+			local mapped = TEAM_COLORS[team.Name]
+			if mapped then return mapped end
+		end
+		local character = player.Character
+		local teamName = character and character:GetAttribute("Team")
+		if teamName then
+			local mapped = TEAM_COLORS[tostring(teamName)]
+			if mapped then return mapped end
+		end
+		return Cfg.NameColor
+	end
 
 	local EspGui = New("ScreenGui", {
 		Name = "FlixEsp",
@@ -4361,7 +4457,7 @@ local function CreateEsp()
 		setVisible(obj.Name, Cfg.Name)
 		if Cfg.Name then
 			setText(obj.Name, d.name)
-			obj.Name.TextColor3 = Cfg.NameColor
+			obj.Name.TextColor3 = d.nameColor or Cfg.NameColor
 			obj.Name.Position = UDim2.fromOffset(cx, top - 9)
 		end
 
@@ -4465,6 +4561,7 @@ local function CreateEsp()
 			h = h,
 			cx = cx,
 			name = player.DisplayName,
+			nameColor = Module.TeamColor(player),
 			ratio = math.clamp(humanoid.Health / math.max(humanoid.MaxHealth, 1), 0, 1),
 			hp = humanoid.Health,
 			dist = math.floor(distance) .. "m",
@@ -4605,7 +4702,7 @@ function Library:CreateWindow(opts)
 	}, Main)
 	local PageBody = New("Frame", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1) }, Canvas)
 
-	local Overlay = New("Frame", { BackgroundTransparency = 1, Size = UDim2.fromOffset(562, 366), ZIndex = 100 }, Root)
+	local Overlay = New("Frame", { BackgroundTransparency = 1, Size = UDim2.fromOffset(562, 366), ZIndex = 100, ClipsDescendants = false }, Root)
 	local Catcher = New("TextButton", {
 		BackgroundTransparency = 1,
 		Text = "",
@@ -4615,19 +4712,24 @@ function Library:CreateWindow(opts)
 		Visible = false,
 		ZIndex = 1,
 	}, Overlay)
-	local Pop = New("CanvasGroup", {
+	-- A plain Frame avoids offscreen CanvasGroup textures and page-fade races hiding the list.
+	local Pop = New("Frame", {
+		Name = "FlixDropdownPopup",
 		BackgroundTransparency = 1,
 		Size = UDim2.fromOffset(222, 60),
 		Visible = false,
 		ZIndex = 2,
 	}, Overlay)
+	Pop:SetAttribute("BysterTransientPopup", true)
 	local Picker = New("CanvasGroup", {
+		Name = "FlixColorPopup",
 		BackgroundColor3 = C.Black,
 		BorderSizePixel = 0,
 		Size = UDim2.fromOffset(135, 111),
 		Visible = false,
 		ZIndex = 2,
 	}, Overlay)
+	Picker:SetAttribute("BysterTransientPopup", true)
 	local PickerEdge = Fill(Picker, 1, 1, 133, 109, C.Line)
 	Fill(PickerEdge, 1, 1, 131, 107, C.B05)
 	Grad(Fill(Picker, 2, 2, 131, 2, C.White), C.Dark, C.Accent, 0)
@@ -4761,15 +4863,15 @@ function Library:CreateWindow(opts)
 		OpenBox = bx
 		bx.BackgroundColor3 = C.Accent
 		local ap = (bx.AbsolutePosition - Root.AbsolutePosition) / Scale.Scale
-		local rows = math.min(#it.o, 8)
+		local rows = math.clamp(#it.o, 1, 8)
 		local h = rows * 16 + 24
+		local px = math.clamp(ap.X, 2, 562 - 222 - 2)
 		local py, dir = ap.Y + 16, 1
 		if py + h > 360 then
 			py, dir = math.max(ap.Y - h + 4, 2), -1
 		end
 		Pop:ClearAllChildren()
-		Pop.Position = UDim2.fromOffset(ap.X, py - 8 * dir)
-		Pop.GroupTransparency = 1
+		Pop.Position = UDim2.fromOffset(px, py - 8 * dir)
 		Pop.Size = UDim2.fromOffset(222, h)
 		Box(Pop, 0, 0, 222, h, { C.Black, C.Line }, nil, G.d)
 		local sb = Box(Pop, 2, 2, 218, 17, { C.Line }, nil, G.p)
@@ -4887,7 +4989,7 @@ function Library:CreateWindow(opts)
 		Draw(true)
 		Pop.Visible = true
 		Catcher.Visible = true
-		Tw(Pop, 0.16, { Position = UDim2.fromOffset(ap.X, py), GroupTransparency = 0 })
+		Tw(Pop, 0.16, { Position = UDim2.fromOffset(px, py) })
 	end
 
 	local function RenderItem(p, X, y, it, sc)
@@ -6332,6 +6434,7 @@ return Library
         elseif it.t == "i" or it.t == "k" then
             it:Set(tostring(value))
         elseif it.t == "d" then
+            if it.resolveValues then it:Set(value); return end
             if type(value) == "table" then
                 local names = {}
                 for _, v in ipairs(value) do names[#names + 1] = tostring(v) end
@@ -7702,6 +7805,54 @@ end
 --==============================================================
 -- SCP.txt feature engine (ported verbatim, lines 1-7511) inside its own scope
 --==============================================================
+local teamFilter = (function()
+    local function normalize(value)
+        if typeof(value) == 'Instance' and value:IsA('Team') then value=value.Name end
+        if type(value)~='string' and type(value)~='number' then return '' end
+        return (tostring(value):gsub('\194\160',' '):gsub('\226\128\139',''):gsub('^%s+',''):gsub('%s+$',''):gsub('%s+',' '):lower())
+    end
+    local function selection(values)
+        if type(values)=='string' then values={values} end
+        local out,seen={},{}
+        if type(values)~='table' then return out end
+        for key,value in pairs(values) do
+            local name=type(key)=='string' and value==true and key or value
+            if typeof(name)=='Instance' and name:IsA('Team') then name=name.Name end
+            local norm=normalize(name)
+            if norm~='' and not seen[norm] then
+                seen[norm]=true
+                out[#out+1]=(tostring(name):gsub('\194\160',' '):gsub('\226\128\139',''):gsub('^%s+',''):gsub('%s+$',''):gsub('%s+',' '))
+            end
+        end
+        table.sort(out)
+        return out
+    end
+    local function name(player,character)
+        local team=player and player.Team
+        if team and player.Neutral~=true and normalize(team.Name)~='' then return tostring(team.Name),true,'Player.Team' end
+        local attribute=player and player:GetAttribute('Team')
+        if normalize(attribute)~='' then return tostring(attribute),true,'Player.Team attribute' end
+        attribute=character and character:GetAttribute('Team')
+        if normalize(attribute)~='' then return tostring(attribute),true,'Character.Team attribute' end
+        return 'Neutral',false,'unassigned'
+    end
+    local function allows(values,player,character)
+        local target=normalize(name(player,character))
+        if type(values)=='string' then values={values} end
+        if type(values)~='table' then return true,false end
+        local explicit=false
+        for key,value in pairs(values) do
+            local wanted=normalize(type(key)=='string' and value==true and key or value)
+            if wanted~='' then
+                explicit=true
+                if wanted==target then return true,true end
+            end
+        end
+        return not explicit,explicit
+    end
+    return {normalize=normalize,selection=selection,name=name,allows=allows}
+end)()
+
 local ENGINE
 local okEngine, engineOrErr = pcall(function()
 return (function()
@@ -7906,7 +8057,7 @@ local config = {
 }
 local UI_DEFAULTS = {
     targetTeams = {}, espTeams = {}, autoBuyItems = {"M9"}, autoBuyArmor = false, autoBuyDistance = true,
-    armorTextureOn = false, armorTextureId = "", armorColorOn = false, armorColor = "Pink", fpsBoost = 0, sector3Textures = false,
+    armorTextureOn = false, armorTextureId = "", armorColorOn = false, armorColor = "Pink", armorSkinOn = false, armorSkin = "Cyber Circuit", fpsBoost = 0, sector3Textures = false,
     menuNX = -1, menuNY = -1,
     palette = 1, motion = true, sparks = true, fps = true, watermark = true, zoom = 85,
     -- aim
@@ -8053,22 +8204,8 @@ local function findHead(character)
     return nil
 end
 
-local function normalizedTeamName(value)
-    if typeof(value) == "Instance" and value:IsA("Team") then value = value.Name end
-    if type(value) ~= "string" and type(value) ~= "number" then return "" end
-    return (tostring(value):gsub("^%s+", ""):gsub("%s+$", ""):gsub("%s+", " "):lower())
-end
-
-local function teamNameForFilter(plr, character)
-    -- A replicated Roblox Team is authoritative; attributes are fallback data.
-    local team = plr and plr.Team
-    if team and normalizedTeamName(team.Name) ~= "" then return tostring(team.Name), true end
-    local attribute = plr and type(plr.GetAttribute) == "function" and plr:GetAttribute("Team")
-    if normalizedTeamName(attribute) ~= "" then return tostring(attribute), true end
-    attribute = character and character:GetAttribute("Team")
-    if normalizedTeamName(attribute) ~= "" then return tostring(attribute), true end
-    return "Neutral", false
-end
+local normalizedTeamName = teamFilter.normalize
+local teamNameForFilter = teamFilter.name
 
 local function sameTeam(plr, character)
     local localName, localKnown = teamNameForFilter(LP, LP and LP.Character)
@@ -8077,20 +8214,7 @@ local function sameTeam(plr, character)
 end
 
 --===== Silent-aim config helpers (own hook stays) =====
-local function selectedTeamAllows(selection, plr, character)
-    if type(selection) ~= "table" then return true, false end
-    local name = normalizedTeamName(teamNameForFilter(plr, character))
-    local explicit = false
-    for key, value in pairs(selection) do
-        local wanted = type(key) == "string" and value == true and key or value
-        wanted = normalizedTeamName(wanted)
-        if wanted ~= "" then
-            explicit = true
-            if wanted == name then return true, true end
-        end
-    end
-    return not explicit, explicit
-end
+local selectedTeamAllows = teamFilter.allows
 
 local SA_HITBOXES = {
     "Head", "HumanoidRootPart", "Torso", "UpperTorso", "LowerTorso",
@@ -11281,6 +11405,53 @@ local ClientVisuals = (function()
     local armorPbr, armorFailures, armorParts = {}, {}, {}
     local armorRoots, armorReferences, armorCandidates = {}, {}, {}
     local armorPink = false
+    local armorSkinName, armorSkinId, armorSkinError
+    local armorSkinCache = {}
+-- BEGIN GENERATED ARMOR SKIN TILES
+    local armorSkinTiles = {
+        ["Cyber Circuit"] = {file="cyber_circuit", material=Enum.Material.Metal, tile=2.8, data="iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAIAAABMXPacAAACMklEQVR42u3dO24CMRQF0GnTpCYtVGlZQBYRsU5WxBrYAinSjPKV8NiXJx/JTRp0nw8zYzto3rLbH43gWHb749PzS7/h8/8eAAAAMEEAAJggAABMEAAAJggAABM0EuBwvfQbAwqonr8vwOF6KQ0wIH93gM/vUV2A3vn7PgMG1FA9/zLsFlH0Idk7/4hVUNcaqucftAztV0P1/OP2AZ1qqJ5/6EasRw3V84/eCW9eQ/X8gaOIbWuonj9zFrRhDdXzxw7jtqqhev7kaegmNVTPHz6Obq+hev78/wMaa6ieHwAAAADCANmx/t9TxdGY3xXgFgQAAAAAAAAAAPAYAK9v7z+OKgC18gMAAAAAAAAAAACwDwAAAMCMALfTuTRAS/4wwO10Xo9yAO35kwBf0t9XQ/X8eYDf/qwC0Jg/BvD9K3Pfl6h6flfArFeAZ4BV0PSroHUZRX+e3p7f62rCnw8AAAATBGBuAEP/ALcgEwQAgAkCAMAEAQBgggAAMEEAAJgg/QP+H/oH6B/w2AD6BySfAfoH5B/C+gfkV0H6B+SXofoH5PcB+gfkN2L6B+R3wvoH5I8i9A/InwXpH5A/jNM/IH8aqn+A/gH5/F5VEM4PAAAAAGEA/QP0D3ALAgAAAAAAAAAAmB7Am3MBAAAAAAAAAAAA2AfYiAEAAKBvAfoHxArw5lzvjg7n9/b0cH79A8L5XQGzXgGeAVZB06+C1mUU/Xl6e36vqwl/PgAAAEwQgHk//wMLWe4OuFvpGQAAAABJRU5ErkJggg=="},
+        ["Carbon Weave"] = {file="carbon_weave", material=Enum.Material.Metal, tile=1.5, data="iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAIAAABMXPacAAACTklEQVR42u3dQWoCQRCFYQ+RRVYJrtwMgrNR3Ak5Ro7lkTxYFuO2x+4JWFXwQa+G0PPgYb0C3x93vz/fTuDZPe7nx/28Pxw7z8fn1/5wnObr6XI7XW7TfF0etp7337zt/ur6nwZM87XzjL6g/+Zt91fX/zRgedpzRl/Qf/O2+6vrZ0AOA4yg4BEkhINDePmLzjP0gg1ngwF19a8ZkEpo61TX3xxB2T6qrXuq62+GcLawat1TXX9zDc22rrXuqa6fATkMMIKCR5AQDg5ha2jwGppf6LoBdfUPGxD1UV0fQXX1DxsQFVYvQ7io/mEDota19TW0rn4GVDPACAoeQUI4OIStoe9bQ1MJffmVZFH9TQOyfVRHDaiiv2lAtrAaNaCK/qYB2da1UQOq6GdAVgOMoOARJISDQ9ga+tY1VDEruJilmogPwAeop+MD8AFGED4AH2ANxQfgA1QT8QH4APV0fAA+wAjCB+ADrKH4AHyAaiI+QDlXPR0fwAAjCB+AD7CG4gPwAaqJ+AB8gHo6PgAfYAThA/AB1tB/raH+g7/fD1BNVM7FB+ADGIAPwAcIYXwAPkAxCx+AD1DOxQfgAxiAD8AHCGF8AD5AMQsfoJqonIsPUE9nAD7ACBLC+AB8gGIWPgAfoJyLD8AHMAAfgA8QwvgAvx+gmOX3A/AByrn4AHwAA/AB+AAhjA/AByhm4QPwAcq5+AB8AAPwAfgAIYwPwAcoZuED8AHKufgAfAAD8AH4ACGMD8AHKGapJuIDlHPV0/EBDDCC8AFC2Boarv8PhZqvF4HBUcwAAAAASUVORK5CYII="},
+        ["Digital Forest"] = {file="digital_forest", material=Enum.Material.SmoothPlastic, tile=3.2, data="iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAIAAABMXPacAAABbUlEQVR42u3csQ3CMBCG0SxAGRoqKioaJkAUDMAUSOzfZ4G4uMjiT+QnXe3D32txpvl6WZ3v77U678+jNK3zT+e5NK3z789baar3rXZond+aCQAAAAAAAAAAAACAAIBw28JV79saAAAAAAAAAAAAAAASAMJtC1e9b2svAAAAAAAAAAAAAAB7AqiG6PWDRtsLAAAAIQAAAAAAAIAEgHDZvQAAABACAAAAAAAASAAIl90LAAAAIQAAAAAAAAAA/fYe5QE6AAAAAAAAAAAAAAAJAOGyD9ABAAAAAAAAAAAAAEgACJd9gA4AAAAAAAAAAAAAQAJgtA8kHf6PWQAAAAAAAAAAAAAAdAAQLrsXAAAAAAAAAAAAAIAEgHDZvQAAABACAAAAAAAAAAAAAAAAAAAAAAAAAIB/AAiXfYAOAAAAAAAAAAAAAEACQLjsA3QAAAAAAAAAAAAAABIAo30gaW8P0AEAAAAAAAAAAAAACAAspC3DLPsDeKMAAAAASUVORK5CYII="},
+        ["Molten Obsidian"] = {file="molten_obsidian", material=Enum.Material.SmoothPlastic, tile=3.5, data="iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAIAAABMXPacAAAG/UlEQVR42u1dWW4cOQx9B5jJzwTwh/2R4+UKOUIOmnM4cHrSi1oLRT6SqrKAguHE3RKLpCSuT3j/9eP9+9ePn5dfvn/9+e3Lz29f/v3nv8vz9vL69vJ6/efzc/3A5YuXQW4D/vlZjNkaQf6B21wj+uVTDOmfJbLzgetcuJ/s8r867t+Pe2NNlyl07j/Tr9OhKfot3H//9QMF9UbWlNy5PgbF7HF/NL5ah+TjW7j/RwANCRO4f1nLbQ3lcL+roSbuj+i3c/9DACzFrIz+l+LqcmZxn7i5TdFP4f7HGcDi/mWCqr60uCY/lvvjEI+WWfr1R8vfceDK/VLyNVXqLOqSBc4HO4v+wqzqfx0s7j+/QP0Dje2785Tf8tH9LPph535ffYSvcX1uHyjOQDfu59IPCvf76nM/QlMpipep/qk7Ptd2aI1Apx9G7gtfoGlvtMit6pdAwB7758Dnt9EPI/ertrPEUi63yPYzHJ+5ghvjDwwzA/2wxzf6E0hWj+SZFbByBU8K2E4/7PGNzgSKIExh2xkF7LeCOxZnYZsqBaAJgj7ucXbWVAT8uIdSpuifAWQBVw9hihP/bMZxg7fV8VlTtMxQog61zFx4xIe5wdvW+B7ReT8BV/nz9vKKeFPaw1P1CMN5Cfhu/FIABGd4tAissSbBIjM5w54pvOr4cDHmZO6Yn78d445RNglwzYmOElHMib6S2nVouAjomwS2vShfBB6bBFzsRU9zoqqkZHuxtgicNgmcxpzg24shTiWyYuseqasjOpU4jTlxUJ8DjuYEuyJodhF45LfpmwQc7UV2ydcpBQx1ANkpQxAWQHbKEMw6ldgB5FyHADuAPBtAZjoEhQCOa8wdV8CIqd/fGYKWx4dtree69DhZdPdwAsa21nPdMezwfW6OD9taz83xYdfz5AoYQmu9U/l1CGtdTn+wOwZJY8LwWTY/M0t/fH4GLSHPVv+2VDsrP6OgP8WlRzXyp6h/H3eVdIu/iY2xFvrHTeFshwBVISs7QBpiiHcI4ulXvwWq4XtlD1TjHeLD98H0W94CFXPC2AX4+BrB0V06/d45Pqj7YIV9vNXyYK454Uq/d44PCmyKljnY72R3Mif69E/5jC36XTMEeMZCUNuLVVUq7EJuhqCK5aAWsIJ+++mFiv1gCCD38XaIAeQWs4wB5Fn67Xl5dJBBCNBTT8uZEkA2jj8dhpsff6Yqouq8mM/6noYaAsgiDWUEkNX0C9tab3VBxVnPLfCv79FaAff3aI8MwSz90ixhUZzrWpxdx7iaFLAQL8gjBSSnf+5ouccL8q7FaPk792Z4n24JXlDf3ePoUJv+PpxBDy8oJnzPxNtpY2v6+dt+9COt94EXq8lJwJHoR1YtGytamVWsyKIfiakre74hF6+Cki9BFvfVGatFuG+nv5eQCSvU1eVs10n9q+m/ToGpFn0990cxslm6V2uMrdIvmQIrcP8ztyVjcz+3KRy7fn8W4Yd7sMOj1KKawPPjvq/PyE6gFmYVNvcTuV9HT9/cD+P+hwA2UkeuQwcW988HoxHj0GFzP9eddoCtPBeqoffmRoOt3BhBuuUFCvd3S7B6eRFgK3dLsEXA7Bs02NXbWS0efqgNzjdoLHPBwlEEjA2flCtg7H7dXNBluHoZh4NP8kVtEN4f8Jmj834Cbo2P7anm3sIC4lmfgr9/9AQqXM767Y6JNwlwzYkTAPgEX9KBbS/mXtKBo+PvHx3lC0JzQohSs+ylbkKUmninEn1zQlj7uGzqSl67meVUNstS1NW/i4TvufT7+RwY4IOo6t8j8fdz6bcn4DC+wH6+AyQR0TOSfkqG9aE00XpnevUdAgPIkfSznEqUffi8LsBghyCSfqJDgDrMVxtvp4VJ+Pz14ADyFF5QgVIzRT8X1xmVnj9BW5awEzynZ3HUltVBFR3ST88QoJiJA2JyP2BIhkBC/8TR0qDfI0MAoeKYoKcCMgQCxZfrUIt+nwYNB2tdAqzhxH2vpn6qS/90CDtY61MaOssaBcgdUYcsalrBCwoK349wNtQgUEHh+9EZowaBQpy1XlMlO6phXPi+vRSUR8slHB0ZevXA9YzMz3jQj2hrnYq3E1zP40E/4ss9KLGaxEs6iNjUvfsDXHsfjNHK9NYiCl7Q/w0aKcXZlnj9Co2x9vsVHho0UsL3uozVOg1SFryghxs0cuu/p/B2FizwV+AFVW7QyC0PFlYtLH5rnwJn6qFBoyPkfce26yaBfQVzbg8BNsJPbg8Bdrd7bg8Bwu5r2g31YgGcq/578SaRaQHsAn+ugOcEsDs46ALGIt2a3GKbA12ijk/SjrusgLEvwM5tkML2VHOXFxZvLTr98sLmfu7mhh2Gy93ccA4M8uM2xmJzP7ctGZv7uU3hvwGcuHxUVmq1mgAAAABJRU5ErkJggg=="},
+        ["Porcelain Kintsugi"] = {file="porcelain_kintsugi", material=Enum.Material.SmoothPlastic, tile=3.6, data="iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAIAAABMXPacAAAD7klEQVR42u2dy23kQAxEKyEn4UA2Jd82IAfi6560C2wEPhgwBGmGYreaLBIuQLehGq8pSkP2r/Dx5++//5v/kv1ae8g7XHvIO1x7yDtce8g7XHvIO1x7yDtce7Smf3976c6PpvTvby9fV3d+tKZ/9gAa8UOxz+VHI/rLwO/ID3mfy49e9E1zHoMfxek9gd+aH/I+lx/16ZvWuk5+XFrk0zsD/8u+Oz88dmXpv+378qPUd9aJXvZ/YoIfRSp7f+DUHJmY5sdlH4p7vzs/7GGWTPr77XfkhxFK0fRDgeNsvx0/7rdbx/sd+ZHsnaEipeDTXc6P5Fp0IjxL1dLL+ZGZ4WV6vws/0jK8hO9yR34kZHg5/4pN+RGd4VXwfmV+hMbCBHpo9VSQH0EZ3lzgJNSu1fgRkeGV9X5BfizP8NJGAoIy1GR+LMzwMsdhIjJUCv/d/QF76Jv0r79+n6/op0Xnx9oMb847Buv5p9AMNZ8fazO8UXoD/aFZdIaaz79sf8BE2nCgt19hZ1fb8a/cHzDUgT2QQbyPnaFn0IV/5f6AoXnRA72/q0XWNKziX7w/wDn+7qc/x47HvhE/gqqby4xt1JvOW9rxI6i6cdL7vel5CTryr98fcDn74ezAof3LB9CUP2R/wLkDh1i4fH8ftm/c2Jc/ZH/AIYjOsTD3JXl2Y2v+qP0BRmU//SV5eGN3fuRX9sY31KY/d4AyMrGWP/C8oGfpxLMO2O2fO5AzdxbND0plPxHLyd5P4489L8gZRB76/S3JM5eh/LHnBTmDaGgsJX9/byh/7HlBRmW/jx3PaGLCiDSFP/y8IDuI6swHsPjDzwuyK/vRGaX8Wf5o/ozzguzK3uZz/sv15c84L8iu7C9fYfoKl1D+pPOC7qw5qGAfx590XlDxlYpE/rzzgiqsUC/In3deUOiuub78yF+T3NH7cfzQ2bVce+kHkO2lH0C2l34A2V76AWR76QeQ7aUfQLaXfgCZX/oBZH7pB2zSD/ihsZ86H7BwjYL0A+T9lfzSDyDzSz+AzC/9ADK/9API/NIPIPNLP4DML/0AMr/0A8j80g8g80s/gMwv/QAyv/QDyPzSD9ikH9CplpZ+ADNDlX4AM0OVfgAtQ5V+ADNDlX4AM0OVfgAtQ5V+ADNDlX4AM0OVfgAtQ5V+gPQDbmd40g8Y5Zd+AJlf+gFkfukHkPmlH7BJP0D6Aem7J6QfELg/QPoBQ/zSDyDzSz+AzC/9ADK/9API/NIPIPNLP4DML/0AMr/0A8j80g8g80s/gMwv/QAyv/QDyPzSD9ikH3DxCks/ILayb3ESgfQDqqzqXd6+9API/NIPIPNLP4DM/wnoK52z7g9j4QAAAABJRU5ErkJggg=="},
+        ["Sakura Night"] = {file="sakura_night", material=Enum.Material.SmoothPlastic, tile=3.6, data="iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAIAAABMXPacAAACy0lEQVR42u2dwXGDQBAENwU7CTIgEpSVE3AUTsFOwkH477f9UJWKByBAx86s6Kp9S61tne4OTky8vHaUsIIWIAABFAIQQCEAAa3q9/2zdFMy+aM5+rhavezbx3da65P54wju5h8gue+Z/HEcfRUBWv5jBZTQoOVvL+Dv56uWAy1/NJn0xvTX0gooxM8IsBwBzAGF5wBWQYKNGPuAJ98Jz9WlH6rzV70WdOmHa1XnjxJfzEn0494lk7+SgITW5/OXEZDW/WR+FwELP7uZrc/nj+PG2uMLj/zW5/PLBCwvvVWtz+fXCFjefGq7n8wfkp/Ru5dfVK3P57cQYHgBNY0/VAsJt1sIKn5GwClHgP8thDT+yF9IXPrB/xZCGn+2gNv6rKiA5vx5AuZWx1UEHMSfIWDNxsTt9lka/x4BK99szC3fWNnyx1b09cPNsPuG/LGD++4HcGu9M3/spp/8AP7fejf+hwT4XECuy79ZwOS227b7/vzb5oC5C0+erS/B32YEcPZWPwdw9tZiFcTZW4t9AGdvGwuYuwRYRYAzf6ynv60Tav0P25w/al3MsT3N2FgArZcJoPVKAXRfJoDWywTQegsBFdF3HCUvswqiEIAACgEIoBCAAAoBCKAQgAAKAQigEIAAyl8A+QEyAeQHbOXnuaEd+QGnPr3Ls6PJDzj3PzjID+jID2AEMAeQH8AqiH0A+QG7ziVW5yc/QMxPfoCYn/wAMT/5AWJ+8gPE/OQHiPnJDxDzkx8g5ic/QMzP09PF/OQHiPkZAaccAeQHZAggP8BRAPkBMgHkB8gEkB/QWAD5AbJbkuQHaASQH6AUQH6ArwDyAwQCyA9QzgHkB5iOAM7e6ucAzt5arII4e2uxD+DsbWMB5AcoBZAfIBPAU41lAmi9TACtVwqg+zIBtF4mgNZbCKiIvuMoeZlVEIUABFAIQACFAARQCHjm+gfoiIrMnw0e6gAAAABJRU5ErkJggg=="},
+        ["Arctic Shards"] = {file="arctic_shards", material=Enum.Material.SmoothPlastic, tile=3.2, data="iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAIAAABMXPacAAAEU0lEQVR42u1dsZEbQQxDWd/G1/FFuQ/nn7iEj5x86MQVeJzoZenE43KJgTjGzOXLBbR3S4Ck8PPX78zz7fuP2vP+8Zl5kmHcPy+vb5knGcb9k9xmMoz7B/mtUgkoc5DfKpWAMgdY2u0q+qvbXkV/ddur6K9ueRX9949PFPa8FE1hz0uRFPa8FEnhN7cUCQqnfimOwqlfiqFw6pdiKLx1l2JA7c2bj6D25s2vXnvz5levffnyq6N8/UiuXb5+JNctXz+S65avf8l16wQcBtd4/zvkoPH+dxhb4/07icYWAZm3wQ4BmbfBDgE34fUmQMm38S4Bp7eRTQJObyObBFwibM9Ak7fBBgLibGifgDgb2ifg5fWNIQEks1GfgOEnwN8A5TfAtyDlLch5gDIPcCaszIStBSm1IKuhSjXUfoDSD7AjpnTE7AkrPWFSFr6PfpIAkgrSkouAin6GAJ4M1ZKKU9E/J4CqQ+2jf0oAVQdsUaIgFAItxEYEtKAfENCCfkBAC/oBAS3oPySgC/1HBHSh/4iALvQfEdCF/jEBjegfEtCI/iEBjegfEtCI/gEBvejfE9CL/j0BvejfE9CL/i0B7ejfENCO/g0B7ejfENCO/j8EMNC/JoCB/jUBDPSvCWCg/0UACf0LAST0LwSQ0L8QQEL/LwFsrcNaU/yArfZZbW0joKZ322+I4wHb8bHjFkcCtudpzzmOAWzX31UX8epg17247iheF+zKL1fexSuCXfvo2tMYCrCrf119HeMA217a/gOfgOEnwN8A5TfAtyDlLch5gDIPcCaszIStBSm1IKuhSjXUfoDSD7AjpnTE7AkrPWFSFu7+gxQBPBnE/QfnBFB1KPcfnBAwfRDJCCEW7Pp39x9UCGgsvXP/wTIBvbWP7j9YI6C9+NT9BwsEMKp/3X+QJYBUfu3+gxQBvPp39x+cEDB91sJ0rQlstc9qaxsBzzlvZ7rfALbjY8ctjgRsz9OecxwD2K6/qy7i1cGue3HdUbwu2JVfrryLVwS79tG1pzEUYFf/uvo6xgG2vbT9Bz4Bw0+AvwHKb4BvQcpbkPMAZR7gTFiZCVsLUmpBVkOVaqj9AKUfYEdM6YjZE1Z6ws88f396/wHY9e/uP9gi4Pnn70/vP4D/CFUrxGL6/P3p/QeYPn9/ev8Bps/fn95/gOnz96f3H2D6/P3p/QeYPn9/ev8Bps/fn95/AP/Xo1ZrAlvts9raRsD/+X+/bL8BbMfHjlscCdiepz3nOAawXX9XXcSrg1334rqjeF2wK79ceRevCHbto2tPYyjArv519XWMA2x7afsPfAKGnwB/A5TfAN+ClLcg5wHKPMCZsDITthak1IKshirVUPsBSj/AjpjSEbMnrPSEn3n+/vT+A7Dr391/sEXA88/fn95/AP8RqlaIxfT5+9P7DzB9/v70/gNMn78/vf8A0+fvT+8/wPT5+9P7DzB9/v70/gNMn78/vf/gD4U/p8z7xa1WAAAAAElFTkSuQmCC"},
+        ["Hazard Hex"] = {file="hazard_hex", material=Enum.Material.Metal, tile=2.8, data="iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAIAAABMXPacAAABX0lEQVR42u3dsQnCUAAE0BtCLGJhYaZJkyzrQk6SBRISgnCCD37nccU9TCF8k897PDy3+3B49FzridW6PbFatydW6/bEat2eWK3bE6t1e2K1bk+s1u2J1bo9sVq3J1br9uTxfG2eaV72PpL/Yh4AAAAGagJM8+IUj2+ARxAAAwEAYCAAAAwEAICBAAAwEAAABgIAwEAAABgUAACDAgBgUAAADAoAgEEBAJAHAEAeAAB59wPcD5D3CAIgDwCAPAAA8gAAyAMAIA8AgDwAAPJnAPy7XrcnVuv2xGrdnlit2xOrdXtitW5PrNbtidW6PbGa94h5j5jVvEfsf98j5scyv4YCMBAA9wMc9wM8ggwEAICBAAAwEAAABgIAwEAAABgUAACDAgBgUAAADAoAgDwAAPIAAMgDACAPAIA8AADyANwPcNwP8AiSBwBAHgAAeQAA5AEAkAcAQB4AAHkAP5tfAUxu3FAE60csAAAAAElFTkSuQmCC"},
+    }
+-- END GENERATED ARMOR SKIN TILES
+    local armorSkinList = {"Cyber Circuit","Carbon Weave","Digital Forest","Molten Obsidian","Porcelain Kintsugi","Sakura Night","Arctic Shards","Hazard Hex"}
+    local function normalizeArmorSkin(name) return armorSkinTiles[name] and name or "Cyber Circuit" end
+    local function decodeSkinTile(text)
+        local alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        local values={}; for i=1,#alphabet do values[alphabet:sub(i,i)]=i-1 end
+        local bytes={}
+        for i=1,#text,4 do
+            local a,b,c,d=values[text:sub(i,i)],values[text:sub(i+1,i+1)],values[text:sub(i+2,i+2)],values[text:sub(i+3,i+3)]
+            local n=a*262144+b*4096+(c or 0)*64+(d or 0)
+            bytes[#bytes+1]=string.char(math.floor(n/65536)%256)
+            if c then bytes[#bytes+1]=string.char(math.floor(n/256)%256) end
+            if d then bytes[#bytes+1]=string.char(n%256) end
+        end
+        return table.concat(bytes)
+    end
+    local function loadArmorSkin(name)
+        if armorSkinCache[name] then return armorSkinCache[name] end
+        if not HAS_FILES or type(getcustomassetFn)~="function" then return nil,"writefile/getcustomasset unavailable" end
+        local tile=armorSkinTiles[name]
+        local ok,result=pcall(function()
+            local directory="BysterFX_ArmorSkins"
+            if not isfolderFn(directory) then makefolderFn(directory) end
+            local file=directory.."/v1_"..tile.file..".png"
+            local bytes=decodeSkinTile(tile.data)
+            if not isfileFn(file) or readfileFn(file)~=bytes then writefileFn(file,bytes) end
+            local asset=getcustomassetFn(file)
+            assert(type(asset)=="string" and asset~="","empty local asset")
+            return asset
+        end)
+        if not ok then return nil,tostring(result) end
+        armorSkinCache[name]=result
+        return result
+    end
     local armorColors, armorColorList = {}, {}
     local function colorPreset(name, ...)
         local stops = {}
@@ -11403,6 +11574,7 @@ local ClientVisuals = (function()
         table.clear(armorRoots); table.clear(armorReferences); table.clear(armorCandidates)
         for _, list in pairs(overlays) do for _, item in ipairs(list) do pcall(function() item:Destroy() end) end end
         table.clear(overlays)
+        armorSkinName,armorSkinId,armorSkinError=nil,nil,nil
     end
     local function armorMarker(object)
         local name = normalized(object.Name)
@@ -11490,7 +11662,9 @@ local ClientVisuals = (function()
     end
     local function applyArmor()
         local ch = currentCharacter()
-        if (not armorId and not armorPink) or not ch then return end
+        if (not armorId and not armorPink and not armorSkinId) or not ch then return end
+        local texture=armorSkinId or armorId
+        local skin=armorSkinName and armorSkinTiles[armorSkinName]
         collectArmor(ch)
         table.clear(armorFailures); table.clear(armorParts)
         local function armorWrite(object, property, value)
@@ -11518,12 +11692,12 @@ local ClientVisuals = (function()
         end
         for _, object in ipairs(armorCandidates) do
             if armorOwner(object, ch) and not object:GetAttribute("BysterArmorOverlay") then
-                if object:IsA("MeshPart") then armorWrite(object, "TextureID", armorPink and "" or armorId)
+                if object:IsA("MeshPart") then armorWrite(object, "TextureID", armorPink and "" or texture)
                 elseif object:IsA("SpecialMesh") then
-                    armorWrite(object, "TextureId", armorPink and "" or armorId); armorWrite(object, "VertexColor", Vector3.new(1, 1, 1))
+                    armorWrite(object, "TextureId", armorPink and "" or texture); armorWrite(object, "VertexColor", Vector3.new(1, 1, 1))
                 elseif object:IsA("Decal") or object:IsA("Texture") then
-                    if not armorPink then armorWrite(object, "Texture", armorId) end
-                    armorWrite(object, "Transparency", armorPink and 1 or 0)
+                    if not armorPink and not skin then armorWrite(object, "Texture", texture) end
+                    armorWrite(object, "Transparency", (armorPink or skin) and 1 or 0)
                     armorWrite(object, "Color3", Color3.new(1, 1, 1))
                 elseif object:IsA("SurfaceAppearance") then
                     -- ColorMap may be write-restricted and overrides MeshPart.TextureID.
@@ -11536,18 +11710,19 @@ local ClientVisuals = (function()
                 if object:IsA("BasePart") then
                     armorParts[object] = true
                     armorWrite(object, "Color", armorPink and armorColorAt(armorColorName, os.clock()) or Color3.new(1, 1, 1))
-                    armorWrite(object, "Material", Enum.Material.SmoothPlastic)
-                    armorWrite(object, "Reflectance", 0)
+                    armorWrite(object, "Material", skin and skin.material or Enum.Material.SmoothPlastic)
+                    armorWrite(object, "Reflectance", skin and skin.material==Enum.Material.Metal and .08 or 0)
                 end
-                if not armorPink and object:IsA("BasePart") and not overlays[object] then
+                if not armorPink and object:IsA("BasePart") and not overlays[object]
+                    and (not skin or (not object:IsA("MeshPart") and not object:FindFirstChildOfClass("SpecialMesh"))) then
                     -- Overlay also works when imported/PBR texture properties are write-restricted.
                     local list = {}; overlays[object] = list
                     for _, face in ipairs(Enum.NormalId:GetEnumItems()) do
                         local overlay = Instance.new("Texture")
                         overlay.Name = "BysterArmorTexture"; overlay:SetAttribute("BysterArmorOverlay", true)
-                        overlay.Face = face; overlay.Texture = armorId
-                        overlay.StudsPerTileU = math.max(object.Size.X, object.Size.Z, 0.1)
-                        overlay.StudsPerTileV = math.max(object.Size.Y, 0.1)
+                        overlay.Face = face; overlay.Texture = texture
+                        overlay.StudsPerTileU = skin and skin.tile or math.max(object.Size.X, object.Size.Z, 0.1)
+                        overlay.StudsPerTileV = skin and skin.tile or math.max(object.Size.Y, 0.1)
                         overlay.Parent = object; list[#list + 1] = overlay
                     end
                 end
@@ -11600,14 +11775,18 @@ local ClientVisuals = (function()
     end
     local function apply()
         local ch = currentCharacter()
-        local pink = config.armorColorOn == true
+        local skinOn=config.armorSkinOn==true
+        local skinName=normalizeArmorSkin(config.armorSkin)
+        local pink = not skinOn and config.armorColorOn == true
         local colorName = normalizeArmorColor(config.armorColor)
-        local id = not pink and config.armorTextureOn and textureId(config.armorTextureId) or nil
-        local nextArmorKey = tostring(config.armorTextureOn) .. ":" .. tostring(id) .. ":color=" .. tostring(pink) .. ":" .. colorName
+        local id = not skinOn and not pink and config.armorTextureOn and textureId(config.armorTextureId) or nil
+        local nextArmorKey = tostring(config.armorTextureOn) .. ":" .. tostring(id) .. ":color=" .. tostring(pink) .. ":" .. colorName..":skin="..tostring(skinOn)..":"..skinName
         if nextArmorKey ~= armorKey or ch ~= armorCharacter then
             clearArmor(); armorId, armorPink, armorKey, armorCharacter = id, pink, nextArmorKey, ch
             armorColorName = colorName
-            armorLoad = pink and ("not required (" .. colorName .. " color)") or not config.armorTextureOn and "off" or not id and "invalid image ID" or "loading"
+            if skinOn then armorSkinName=skinName; armorSkinId,armorSkinError=loadArmorSkin(skinName) end
+            armorLoad = skinOn and (armorSkinId and "embedded PNG / local asset" or "skin unavailable: "..tostring(armorSkinError))
+                or pink and ("not required (" .. colorName .. " color)") or not config.armorTextureOn and "off" or not id and "invalid image ID" or "loading"
             if id then
                 local token = armorLoadGeneration
                 task.spawn(function()
@@ -11652,7 +11831,7 @@ local ClientVisuals = (function()
                 pcall(applyMapObject, object)
             end
         end
-        if (config.armorTextureOn or config.armorColorOn) and os.clock() - lastArmor >= 1 then
+        if (config.armorTextureOn or config.armorColorOn or config.armorSkinOn or armorKey) and os.clock() - lastArmor >= 1 then
             lastArmor = os.clock(); apply(); pcall(applyArmor)
         end
         local now = os.clock()
@@ -11681,7 +11860,7 @@ local ClientVisuals = (function()
             if #details < 12 then details[#details + 1] = part:GetFullName() .. " [" .. part.ClassName .. "]" end
         end
         for _, text in ipairs(armorReferences) do details[#details + 1] = "Reference: " .. text end
-        if count == 0 and (config.armorTextureOn or config.armorColorOn) then
+        if count == 0 and (config.armorTextureOn or config.armorColorOn or config.armorSkinOn) then
             details[#details + 1] = "No recognized armor geometry. Character children:"
             local ch = currentCharacter()
             for index, object in ipairs(ch and ch:GetChildren() or {}) do
@@ -11690,10 +11869,11 @@ local ClientVisuals = (function()
             end
         end
         return string.format("FPS level=%d; modified properties=%d; Sector 3 roots=%d (exact hierarchy name, no coordinate guess); armor parts=%d; texture=%s; image load=%s; preserved PBR=%d; hidden parts=%d; write errors=%d",
-            activeLevel, changedCount, sectorCount, count, armorPink and armorColorName or armorId or "off/invalid ID", armorLoad, pbrCount, hidden, #armorFailures)
+            activeLevel, changedCount, sectorCount, count, armorSkinName or armorPink and armorColorName or armorId or "off/invalid ID", armorLoad, pbrCount, hidden, #armorFailures)
             .. "\n" .. table.concat(details, "\n") .. (#armorFailures > 0 and ("\n" .. table.concat(armorFailures, "\n")) or "")
     end
     return {apply = apply, cleanup = cleanup, report = report,
+        armorSkinList=armorSkinList,normalizeArmorSkin=normalizeArmorSkin,
         armorColorList = armorColorList, normalizeArmorColor = normalizeArmorColor, armorColorAt = armorColorAt}
 end)()
 
@@ -15923,6 +16103,8 @@ applyState = function()
     config.armorTextureId = tostring(state.armorTextureId or "")
     config.armorColorOn = state.armorColorOn == true
     config.armorColor = ClientVisuals.normalizeArmorColor(state.armorColor)
+    config.armorSkinOn = state.armorSkinOn == true
+    config.armorSkin = ClientVisuals.normalizeArmorSkin(state.armorSkin)
     config.fpsBoost = math.clamp(math.floor(tonumber(state.fpsBoost) or 0), 0, 2)
     config.sector3Textures = state.sector3Textures == true
     ClientVisuals.apply()
@@ -16403,8 +16585,9 @@ function api.report()
         if player ~= LP then
             local allowed, explicit = selectedTeamAllows(config.targetTeams, player, player.Character)
             local blocked = not allowed or (not explicit and config.teamCheck and sameTeam(player, player.Character))
-            out[#out + 1] = string.format("team player=%s resolved=%s explicit=%s allowed=%s", player.Name,
-                teamNameForFilter(player, player.Character), tostring(explicit), tostring(not blocked))
+            local resolved,known,source=teamNameForFilter(player,player.Character)
+            out[#out + 1] = string.format("team player=%s resolved=%s source=%s known=%s explicit=%s allowed=%s", player.Name,
+                resolved,tostring(source),tostring(known),tostring(explicit),tostring(not blocked))
         end
     end
     out[#out + 1] = string.format("gunPayloads=%d redirected=%d shotsWithTarget=%d lastTarget=%s kick=%s guard=%d",
@@ -17293,6 +17476,8 @@ local function engineApply()
     st.armorTextureId = tostring(ex.armorTextureId or "")
     st.armorColorOn = ex.armorColorOn == true
     st.armorColor = ENGINE.clientVisuals.normalizeArmorColor(ex.armorColor)
+    st.armorSkinOn = ex.armorSkinOn == true
+    st.armorSkin = ENGINE.clientVisuals.normalizeArmorSkin(ex.armorSkin)
     st.fpsBoost = wx.fpsBoost or 0
     st.sector3Textures = wx.sector3Textures == true
     st.autoHatch = ex.autoHatch == true
@@ -26194,6 +26379,750 @@ end
 return ui
 end)()
 
+-- Local cosmetic studio. No targeting, remote calls or executor hooks.
+local cosmeticStudio = (function()
+    local S = {afterimage=false, footsteps=false, ribbons=false, orbit=false, wings=false,
+        weather=1, spawn=false, landing=false, crosshair=1, weapon=false, arms=false,
+        weaponMaterial=1, offset=false, x=0, y=0, z=0, cinema=1, vignette=false,
+        bars=false, menu=false, intensity=1, wingStyle=1, wingScale=1, wingMotion=.8,
+        halo=false, feathers=false, wingAuto=true}
+    Config.studio = S
+    local api, cons, fading, decorations, ribbonObjects = {}, {}, {}, {}, {}
+    local orbitParts, wingParts, fallingFeathers = {}, {}, {}
+    local haloPart, mountBody, mountHead, wingOpen, wasAirborne
+    local lastFeather, featherSide = -100, 1
+    local folder, gui, weatherPart, emitter, rig, humanoid, stateConn, fallConn, lastPos
+    local rainDrops = {}
+    local lastGhost, lastStep, lastScan = 0, 0, 0
+    local color = Color3.fromRGB(110, 235, 230)
+    local pink = Color3.fromRGB(255, 135, 205)
+    local savedParts = setmetatable({}, {__mode='k'})
+    local viewModel, viewApplied, viewBase, viewTime
+    local grading, rays, bloom, oldLighting, preset
+    local cinemaTweens = {}
+    local menuRoot, menuLayer
+    local SPARK = 'rbxasset://textures/particles/sparkles_main.dds'
+    local SMOKE = 'rbxasset://textures/particles/smoke_main.dds'
+    local tweenService = game:GetService('TweenService')
+    local random = Random.new()
+    local stoppedStudio = false
+    local clickAt = -100
+    local function new(class, props, parent)
+        local o = Instance.new(class)
+        for k,v in pairs(props or {}) do o[k] = v end
+        o.Parent = parent
+        return o
+    end
+    local function own(o) decorations[#decorations+1] = o; return o end
+    local function clear(list)
+        for _,o in ipairs(list) do o:Destroy() end
+        table.clear(list)
+    end
+    local function part(parent, size, cf, tint, material)
+        return new('Part',{Shape=Enum.PartType.Ball,Size=size,CFrame=cf,Color=tint or color,Material=material or Enum.Material.Neon,
+            Anchored=true,CanCollide=false,CanTouch=false,CanQuery=false,CastShadow=false},parent)
+    end
+    local function fade(o, life, alpha, expand)
+        fading[#fading+1] = {o=o,born=clock(),life=life,alpha=alpha or 0,size=o.Size,expand=expand or 0}
+        o.Transparency = alpha or 0
+        while #fading > 220 do table.remove(fading,1).o:Destroy() end
+    end
+    local function burst(position, count, power)
+        local anchor=part(folder,Vector3.new(.1,.1,.1),CFrame.new(position),color)
+        anchor.Transparency=1
+        local sparks=new('ParticleEmitter',{Texture=SPARK,Enabled=false,Rate=0,
+            Lifetime=NumberRange.new(.45,.9),Speed=NumberRange.new(power*.35,power),
+            SpreadAngle=Vector2.new(180,180),Drag=3,Acceleration=Vector3.new(0,-3,0),
+            LightEmission=.85,LightInfluence=0,Color=ColorSequence.new(color,pink),
+            Size=NumberSequence.new({NumberSequenceKeypoint.new(0,.04),NumberSequenceKeypoint.new(.15,.22),NumberSequenceKeypoint.new(1,0)}),
+            Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,1),NumberSequenceKeypoint.new(.08,.1),NumberSequenceKeypoint.new(1,1)})},anchor)
+        sparks:Emit(count)
+        local mist=new('ParticleEmitter',{Texture=SMOKE,Enabled=false,Rate=0,
+            Lifetime=NumberRange.new(.6,1.1),Speed=NumberRange.new(.4,1.4),SpreadAngle=Vector2.new(180,180),
+            LightEmission=.25,Color=ColorSequence.new(color,pink),Rotation=NumberRange.new(0,360),RotSpeed=NumberRange.new(-25,25),
+            Size=NumberSequence.new(.25,2.5),Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,1),NumberSequenceKeypoint.new(.2,.88),NumberSequenceKeypoint.new(1,1)})},anchor)
+        mist:Emit(5)
+        fading[#fading+1]={o=anchor,born=clock(),life=1.2,alpha=1,size=anchor.Size,expand=0}
+    end
+    local function groundSeal(base)
+        local anchor=part(folder,Vector3.new(1.3,.02,1.3),base,color)
+        anchor.Transparency=1
+        local surface=new('SurfaceGui',{Face=Enum.NormalId.Top,CanvasSize=Vector2.new(256,256),
+            SizingMode=Enum.SurfaceGuiSizingMode.FixedSize,LightInfluence=0,AlwaysOnTop=false},anchor)
+        local group=new('CanvasGroup',{Size=UDim2.fromScale(1,1),BackgroundTransparency=1},surface)
+        local function ring(diameter,thickness,alpha)
+            local f=new('Frame',{AnchorPoint=Vector2.new(.5,.5),Position=UDim2.fromScale(.5,.5),
+                Size=UDim2.fromScale(diameter,diameter),BackgroundTransparency=1},group)
+            new('UICorner',{CornerRadius=UDim.new(1,0)},f)
+            new('UIStroke',{Color=pink,Thickness=thickness,Transparency=alpha},f)
+        end
+        ring(.78,9,.92); ring(.78,2,.12); ring(.62,1,.5)
+        for i=0,5 do
+            local a=i*pi/3
+            local f=new('Frame',{AnchorPoint=Vector2.new(.5,.5),Position=UDim2.fromScale(.5+cos(a)*.29,.5+sin(a)*.29),
+                Size=UDim2.fromOffset(2,12),Rotation=math.deg(a)+90,BorderSizePixel=0,BackgroundColor3=color},group)
+            new('UICorner',{CornerRadius=UDim.new(1,0)},f)
+        end
+        local dot=new('Frame',{AnchorPoint=Vector2.new(.5,.5),Position=UDim2.fromScale(.5,.5),
+            Size=UDim2.fromScale(.1,.1),Rotation=45,BorderSizePixel=0,BackgroundColor3=Color3.fromRGB(230,255,255)},group)
+        new('UICorner',{CornerRadius=UDim.new(.3,0)},dot)
+        fading[#fading+1]={o=anchor,born=clock(),life=1.65,alpha=1,size=anchor.Size,expand=.12,group=group}
+    end
+    local function restoreView()
+        if viewModel and viewModel.Parent and viewApplied and viewModel:GetPivot() == viewApplied then
+            viewModel:PivotTo(viewBase)
+        end
+        viewApplied, viewBase = nil, nil
+    end
+    local function restoreParts()
+        for p,v in pairs(savedParts) do
+            if p.Parent then
+                if p.Color == v.appliedColor then p.Color = v.color end
+                if p.Material == v.appliedMaterial then p.Material = v.material end
+            end
+            savedParts[p] = nil
+        end
+    end
+    local function resetCharacter()
+        if stateConn then stateConn:Disconnect(); stateConn=nil end
+        if fallConn then fallConn:Disconnect(); fallConn=nil end
+        clear(decorations); clear(ribbonObjects)
+        for _,f in ipairs(fallingFeathers) do f.model:Destroy() end
+        table.clear(fallingFeathers); table.clear(orbitParts); table.clear(wingParts)
+        haloPart, mountBody, mountHead, wingOpen, wasAirborne = nil,nil,nil,nil,nil
+        lastFeather=-100
+        rig, humanoid, lastPos = nil,nil,nil
+    end
+    local function bindCharacter(ch, hum, root)
+        resetCharacter()
+        rig, humanoid = ch, hum
+        if S.spawn then burst(root.Position,28,7) end
+        local minVelocity = 0
+        stateConn = hum.StateChanged:Connect(function(_,state)
+            if state == Enum.HumanoidStateType.Freefall then minVelocity = root.AssemblyLinearVelocity.Y end
+            if state == Enum.HumanoidStateType.Landed and S.landing then
+                local strength = math.clamp(-minVelocity/35,.4,2)
+                burst(root.Position-Vector3.new(0,hum.HipHeight+root.Size.Y/2,0),math.floor(12*strength),5*strength)
+            end
+        end)
+        fallConn = RunService.Heartbeat:Connect(function()
+            if rig == ch and root.Parent and hum:GetState() == Enum.HumanoidStateType.Freefall then
+                minVelocity = math.min(minVelocity,root.AssemblyLinearVelocity.Y)
+            end
+        end)
+    end
+    local wingNames = {'Seraph feathers','Eclipse membrane','Astral ribbons'}
+    local function triangle(parent,a,b,c,tint,alpha)
+        local ab,ac,bc=b-a,c-a,c-b
+        if ab:Dot(ab)>ac:Dot(ac) and ab:Dot(ab)>bc:Dot(bc) then
+            a,c=c,a
+        elseif ac:Dot(ac)>ab:Dot(ab) and ac:Dot(ac)>bc:Dot(bc) then
+            a,b=b,a
+        end
+        ab,ac,bc=b-a,c-a,c-b
+        local normal=ac:Cross(ab)
+        if normal.Magnitude<1e-5 or bc.Magnitude<1e-5 then return end
+        local right,back=normal.Unit,bc.Unit
+        local up=back:Cross(right).Unit
+        local height=math.abs(ab:Dot(up))
+        for _,v in ipairs({{(a+b)*.5,right,back,math.abs(ab:Dot(back))},
+            {(a+c)*.5,-right,-back,math.abs(ac:Dot(back))}}) do
+            if v[4]>.001 then
+                new('WedgePart',{Size=Vector3.new(.025,height,v[4]),CFrame=CFrame.fromMatrix(v[1],v[2],up,v[3]),
+                    Color=tint,Material=Enum.Material.SmoothPlastic,Transparency=alpha,
+                    Anchored=true,CanCollide=false,CanTouch=false,CanQuery=false,CastShadow=false},parent)
+            end
+        end
+    end
+    local function curve(parent,a,b,c,d,tint,width,alpha)
+        -- Attachment X axes are the two cubic-Bezier endpoint tangents.
+        local host=new('Part',{Size=Vector3.new(.05,.05,.05),Transparency=1,Anchored=true,
+            CanCollide=false,CanTouch=false,CanQuery=false,CastShadow=false},parent)
+        local function tangentFrame(p,delta)
+            local x=delta.Unit
+            local z=x:Cross(Vector3.new(0,0,1))
+            if z.Magnitude<.01 then z=x:Cross(Vector3.new(0,1,0)) end
+            z=z.Unit
+            return CFrame.fromMatrix(p,x,z:Cross(x).Unit,z)
+        end
+        local at0=new('Attachment',{CFrame=tangentFrame(a,b-a)},host)
+        local at1=new('Attachment',{CFrame=tangentFrame(d,d-c)},host)
+        return new('Beam',{Attachment0=at0,Attachment1=at1,CurveSize0=(b-a).Magnitude,CurveSize1=(d-c).Magnitude,
+            Width0=width,Width1=width*.15,FaceCamera=true,Segments=24,LightEmission=.8,LightInfluence=0,
+            Color=ColorSequence.new(tint,pink),Transparency=NumberSequence.new(alpha,math.min(.95,alpha+.25))},host)
+    end
+    local function mountModel(model,body,offset)
+        -- Physical joints follow the animated torso/head without a one-frame world-pivot chase.
+        -- Build at the authored origin, place once, then release every part before joining the rig.
+        local anchor=new('Part',{Name='StudioAnchor',Size=Vector3.new(.05,.05,.05),CFrame=CFrame.new(),
+            Transparency=1,Anchored=true,Massless=true,RootPriority=-127,
+            CanCollide=false,CanTouch=false,CanQuery=false,CastShadow=false},model)
+        model.PrimaryPart=anchor
+        model:PivotTo(body.CFrame*offset)
+        for _,p in ipairs(model:GetDescendants()) do
+            if p:IsA('BasePart') then
+                p.Massless=true; p.RootPriority=-127
+                if p~=anchor then new('WeldConstraint',{Part0=anchor,Part1=p},anchor) end
+                p.Anchored=false
+            end
+        end
+        local weld=new('Weld',{Name='StudioMount',Part0=body,Part1=anchor,C0=offset,C1=CFrame.new()},anchor)
+        return anchor,weld
+    end
+    local function wingPose(side,base,openness,now,airborne)
+        local motion=math.clamp(tonumber(S.wingMotion) or .8,0,1.5)
+        local flap=sin(now*(airborne and 4.8 or 1.55))*(.035+.11*openness)*motion
+        local bank=sin(now*.77)*.025*motion
+        return base*CFrame.Angles(0,side*(lerp(-1.16,.18,openness)+flap),side*(lerp(-.22,.02,openness)+bank))
+    end
+    local function buildWing(side,body)
+        local model=own(new('Model',{Name='StudioWing_'..side},folder))
+        local scale=math.clamp(tonumber(S.wingScale) or 1,.5,1.8)
+        local style=math.clamp(math.floor(tonumber(S.wingStyle) or 1),1,#wingNames)
+        -- Surfaces share one authored plane; animation changes only the torso joint's local pose.
+        local function p(x,y,z) return Vector3.new(x*side,y,z or 0)*scale end
+        local function face(a,b,c,tint,alpha) triangle(model,a,b,c,tint,alpha) end
+        local function line(a,b,c,d,tint,width,alpha) curve(model,a,b,c,d,tint,width*scale,alpha) end
+        if style==1 then
+            for layer=1,2 do
+                local count=layer==1 and 9 or 5
+                for i=1,count do
+                    local t=(i-1)/(count-1)
+                    local x=.18+t*(layer==1 and 2.65 or 1.95)
+                    local y=.65+sin(t*pi*.8)*.95
+                    local length=(layer==1 and 2.25 or 1.1)*(1-t*.32)
+                    local angle=-.45+t*1.35
+                    local z=layer==1 and .06 or -.035
+                    local function fp(u,v)
+                        return p(x+u*cos(angle)-v*sin(angle),y+u*sin(angle)+v*cos(angle),z)
+                    end
+                    local width=layer==1 and .26 or .23
+                    local a,l1,l2,tip,r2,r1=fp(0,0),fp(-width,-length*.24),fp(-width*.68,-length*.66),
+                        fp(.035,-length),fp(width*.46,-length*.65),fp(width*.7,-length*.2)
+                    local tint=Color3.fromRGB(222,248,255):Lerp(layer==1 and color or pink,t*.6+.15)
+                    face(a,l1,l2,tint,.13); face(a,l2,tip,tint,.18)
+                    face(a,tip,r2,tint:Lerp(pink,.16),.26); face(a,r2,r1,tint,.16)
+                    line(a,fp(0,-length*.25),fp(.015,-length*.75),tip,tint,.022,.28)
+                end
+            end
+            line(p(0,.3),p(.8,1.9),p(2.1,2),p(3.15,1.05),color,.055,.2)
+        elseif style==2 then
+            local origin=p(0,.35)
+            local tips={p(.65,2.35),p(1.95,2.9),p(3.5,1.95),p(3.15,.15),p(2.1,-1.05),p(.95,-1.3)}
+            for i=1,#tips-1 do
+                local a,b=tips[i],tips[i+1]
+                local notch=(a+b)*.39+origin*.22
+                local tint=color:Lerp(pink,(i-1)/5)
+                face(origin,a,notch,tint,.6); face(origin,notch,b,tint,.68)
+                line(a,a:Lerp(notch,.8),b:Lerp(notch,.8),b,tint,.035,.25)
+            end
+            for i,tip in ipairs(tips) do
+                line(origin,origin:Lerp(tip,.28)+p(.12,.4),origin:Lerp(tip,.75),tip,
+                    color:Lerp(pink,(i-1)/5),.065,.18)
+            end
+        else
+            for i=1,8 do
+                local t=(i-1)/7
+                local a=p(.05,.35-t*.12)
+                local b=p(.8,2.1-t*.8,.15)
+                local c=p(2.2+t,2.45-t*3,.25)
+                local d=p(3.45-t*.55,1.75-t*3.35,.1)
+                local tint=color:Lerp(pink,t)
+                line(a,b,c,d,tint,.12-t*.045,.56)
+                line(a,b,c,d,Color3.fromRGB(230,255,255):Lerp(tint,.5),.025,.16)
+            end
+        end
+        model.PrimaryPart=nil
+        -- Fix the authored origin; WorldPivot must not be inferred from the bounding box.
+        model.WorldPivot=CFrame.new()
+        local base=CFrame.new(side*math.min(body.Size.X*.2,.4),body.Name=='HumanoidRootPart' and .65 or body.Size.Y*.12,body.Size.Z*.5+.14)
+        local anchor,weld=mountModel(model,body,wingPose(side,base,wingOpen or .08,clock(),false))
+        wingParts[#wingParts+1]={model=model,side=side,base=base,anchor=anchor,weld=weld}
+    end
+    local function buildHalo(head)
+        local model=own(new('Model',{Name='StudioHalo'},folder))
+        for layer=1,2 do
+            local radius=layer==1 and .78 or .96
+            local y=layer==1 and 0 or .045
+            for i=0,3 do
+                local a,b=i*pi/2,(i+1)*pi/2
+                local start=Vector3.new(cos(a)*radius,y,sin(a)*radius)
+                local finish=Vector3.new(cos(b)*radius,y,sin(b)*radius)
+                local tangent0=Vector3.new(-sin(a),0,cos(a))*radius*.55228475
+                local tangent1=Vector3.new(-sin(b),0,cos(b))*radius*.55228475
+                local beam=curve(model,start,start+tangent0,finish-tangent1,finish,
+                    layer==1 and Color3.fromRGB(225,255,250) or pink,layer==1 and .045 or .018,layer==1 and .12 or .4)
+                beam.Width1=beam.Width0
+            end
+        end
+        for i=0,7 do
+            local a=i*pi/4
+            local center=Vector3.new(cos(a)*.96,.045,sin(a)*.96)
+            local tangent=Vector3.new(-sin(a),0,cos(a))*.065
+            local tip=center+Vector3.new(0,i%2==0 and .24 or .15,0)
+            triangle(model,center-tangent,tip,center+tangent,color:Lerp(pink,i/8),.28)
+        end
+        local base=CFrame.new(0,head.Size.Y*.5+.52,0)
+        local anchor,weld=mountModel(model,head,base)
+        new('PointLight',{Color=color,Brightness=.35,Range=4,Shadows=false},anchor)
+        haloPart={model=model,weld=weld,base=base}
+    end
+    local function clearFeathers()
+        for _,f in ipairs(fallingFeathers) do f.model:Destroy() end
+        table.clear(fallingFeathers)
+    end
+    local function dropFeather(now,velocity)
+        if #wingParts==0 or #fallingFeathers>=24 then return end
+        featherSide=-featherSide
+        local wing=wingParts[featherSide==1 and 2 or 1]
+        local scale=math.clamp(tonumber(S.wingScale) or 1,.5,1.8)
+        local origin=wing.weld.Part0.CFrame*wing.weld.C0*CFrame.new(wing.side*random:NextNumber(1.2,2.8)*scale,random:NextNumber(-.8,.6)*scale,.08)
+        local model=new('Model',{Name='StudioFallingFeather'},folder)
+        local size=random:NextNumber(.55,.85)*scale
+        local function p(x,y) return Vector3.new(x*size,y*size,0) end
+        local top,left,lower,tip,right,upper=p(0,.38),p(-.15,.18),p(-.1,-.16),p(.025,-.64),p(.11,-.14),p(.12,.19)
+        local tint=Color3.fromRGB(235,255,255):Lerp(featherSide==1 and color or pink,.4)
+        triangle(model,top,left,lower,tint,.18); triangle(model,top,lower,tip,tint,.24)
+        triangle(model,top,tip,right,tint,.3); triangle(model,top,right,upper,tint,.2)
+        curve(model,top,p(-.02,.1),p(0,-.35),tip,tint,.018*size,.22)
+        model.WorldPivot=CFrame.new(); model:PivotTo(origin)
+        local surfaces,beams={},{}
+        for _,o in ipairs(model:GetDescendants()) do
+            if o:IsA('BasePart') then
+                surfaces[#surfaces+1]={o=o,alpha=o.Transparency}; o.Transparency=1
+            elseif o:IsA('Beam') then beams[#beams+1]=o; o.Transparency=NumberSequence.new(1) end
+        end
+        fallingFeathers[#fallingFeathers+1]={model=model,origin=origin,born=now,life=random:NextNumber(3.6,4.8),
+            velocity=Vector3.new(velocity.X*.12+random:NextNumber(-.5,.5),0,velocity.Z*.12+random:NextNumber(-.5,.5)),
+            phase=random:NextNumber(0,2*pi),spin=Vector3.new(random:NextNumber(-.3,.3),random:NextNumber(-.8,.8),random:NextNumber(-.4,.4)),
+            surfaces=surfaces,beams=beams}
+    end
+    local function renderFeathers(now)
+        if not S.feathers or not S.wings then clearFeathers(); return end
+        for i=#fallingFeathers,1,-1 do
+            local f=fallingFeathers[i]
+            local age=now-f.born
+            if age>=f.life then f.model:Destroy(); table.remove(fallingFeathers,i)
+            else
+                local fadeOut=math.clamp((age/f.life-.6)/.4,0,1)
+                local alpha=math.max(1-math.clamp(age/.15,0,1),fadeOut*fadeOut*(3-2*fadeOut))
+                local sway=Vector3.new((sin(age*2.7+f.phase)-sin(f.phase))*.35,-.65*age-.28*age*age,
+                    (cos(age*1.9+f.phase)-cos(f.phase))*.22)
+                f.model:PivotTo(CFrame.new(f.origin.Position+f.velocity*age+sway)*f.origin.Rotation*
+                    CFrame.Angles(sin(age*2+f.phase)*.35+f.spin.X*age,f.spin.Y*age,sin(age*2.8+f.phase)*.4+f.spin.Z*age))
+                for _,v in ipairs(f.surfaces) do v.o.Transparency=v.alpha+(1-v.alpha)*alpha end
+                for _,beam in ipairs(f.beams) do beam.Transparency=NumberSequence.new(.22+.78*alpha,.47+.53*alpha) end
+            end
+        end
+    end
+    local previousDecor, previousRibbon
+    local function rebuildDecor(ch,body,head)
+        clear(decorations); table.clear(orbitParts); table.clear(wingParts)
+        haloPart=nil; mountBody=body; mountHead=head
+        if S.orbit then
+            for i=1,5 do
+                local tint=color:Lerp(pink,(i-1)/4)
+                local p = own(part(folder,Vector3.new(.22,.55,.22),CFrame.new(),tint,Enum.Material.Glass))
+                p.Transparency=.18
+                local core=own(part(folder,Vector3.new(.09,.4,.09),CFrame.new(),tint))
+                local a=new('Attachment',{Position=Vector3.new(0,.19,0)},p)
+                local b=new('Attachment',{Position=Vector3.new(0,-.19,0)},p)
+                new('Trail',{Attachment0=a,Attachment1=b,FaceCamera=true,Lifetime=.65,MinLength=.03,
+                    LightEmission=.7,Color=ColorSequence.new(tint,pink),WidthScale=NumberSequence.new(.7,0),
+                    Transparency=NumberSequence.new(.55,1)},p)
+                new('PointLight',{Color=tint,Brightness=.25,Range=3,Shadows=false},p)
+                orbitParts[#orbitParts+1]={shell=p,core=core}
+            end
+        end
+        if S.wings then
+            for side=-1,1,2 do
+                buildWing(side,body)
+            end
+        end
+        if S.halo then buildHalo(head) end
+    end
+    local function rebuildRibbons(ch)
+        clear(ribbonObjects)
+        if not S.ribbons then return end
+        for _,name in ipairs({'LeftHand','RightHand','LeftFoot','RightFoot','Left Arm','Right Arm','Left Leg','Right Leg'}) do
+            local limb=ch:FindFirstChild(name)
+            if limb and limb:IsA('BasePart') then
+                local a=new('Attachment',{Position=Vector3.new(-.18,-limb.Size.Y/2,0)},limb)
+                local b=new('Attachment',{Position=Vector3.new(.18,-limb.Size.Y/2,0)},limb)
+                ribbonObjects[#ribbonObjects+1]=new('Trail',{Attachment0=a,Attachment1=b,Lifetime=.48,
+                    MinLength=.025,FaceCamera=true,LightEmission=.65,LightInfluence=0,Color=ColorSequence.new({
+                        ColorSequenceKeypoint.new(0,Color3.fromRGB(225,255,255)),ColorSequenceKeypoint.new(.25,color),ColorSequenceKeypoint.new(1,pink)}),
+                    WidthScale=NumberSequence.new({NumberSequenceKeypoint.new(0,.35),NumberSequenceKeypoint.new(.12,1),NumberSequenceKeypoint.new(1,0)}),
+                    Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,.8),NumberSequenceKeypoint.new(.12,.35),NumberSequenceKeypoint.new(1,1)})},limb)
+                ribbonObjects[#ribbonObjects+1]=a; ribbonObjects[#ribbonObjects+1]=b
+            end
+        end
+    end
+    local crossLines, vignette, bars, menuDots, cursorGlow = {}, {}, {}, {}, {}
+    local cursorHalos, pageTweens = {}, {}
+    local barBlend, lastRender = 0, nil
+    local styles = {'Off','Dot','Cross','Diamond','Spinning arcs'}
+    local weatherNames = {'Off','Rain','Snow','Ash','Fireflies','Sakura'}
+    local cinemaNames = {'Off','Soft light','Sunset','Cold night','Retro'}
+    local materials = {Enum.Material.Neon,Enum.Material.Glass,Enum.Material.ForceField,Enum.Material.SmoothPlastic}
+    local function makeGui()
+        gui = newScreenGui(2147482100)
+        if not gui then error('FX Studio: no GUI parent') end
+        cons[#cons+1]=UserInputService.InputBegan:Connect(function(input,processed)
+            if not processed and input.UserInputType==Enum.UserInputType.MouseButton1 then clickAt=clock() end
+        end)
+        for i=1,96 do
+            crossLines[i]=new('Frame',{AnchorPoint=Vector2.new(.5,.5),BorderSizePixel=0,BackgroundColor3=color,Visible=false},gui)
+            new('UICorner',{CornerRadius=UDim.new(1,0)},crossLines[i])
+            new('UIStroke',{Color=Color3.fromRGB(9,16,24),Thickness=1,Transparency=.3},crossLines[i])
+        end
+        for side=1,4 do
+            local vertical=side<=2
+            local f=new('Frame',{BorderSizePixel=0,BackgroundColor3=Color3.fromRGB(5,8,18),
+                Position=vertical and UDim2.fromScale(side==1 and 0 or .8,0) or UDim2.fromScale(0,side==3 and 0 or .77),
+                Size=vertical and UDim2.fromScale(.2,1) or UDim2.fromScale(1,.23),Visible=false},gui)
+            new('UIGradient',{Rotation=side==1 and 0 or side==2 and 180 or side==3 and 90 or 270,
+                Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,.55),NumberSequenceKeypoint.new(.3,.76),NumberSequenceKeypoint.new(.65,.94),NumberSequenceKeypoint.new(1,1)})},f)
+            vignette[#vignette+1]=f
+        end
+        for i=1,2 do bars[i]=new('Frame',{BorderSizePixel=0,BackgroundColor3=Color3.new(),Size=UDim2.fromScale(1,.09),Position=UDim2.fromScale(0,i==1 and 0 or .91),Visible=false},gui) end
+    end
+    local function renderWeather(camera)
+        if S.weather~=2 and S.weather~=6 and #rainDrops>0 then clear(rainDrops) end
+        if S.weather==2 or S.weather==6 then
+            if weatherPart then weatherPart:Destroy(); weatherPart=nil; emitter=nil end
+            local petal=S.weather==6
+            local count=math.floor((petal and 40 or 60)*S.intensity)
+            while #rainDrops>count do table.remove(rainDrops):Destroy() end
+            while #rainDrops<count do rainDrops[#rainDrops+1]=part(folder,Vector3.new(.025,1.1,.025),CFrame.new(),Color3.fromRGB(180,215,255),Enum.Material.Glass) end
+            local t=clock()
+            for i,p in ipairs(rainDrops) do
+                local x=sin(i*127.1)*18; local z=cos(i*311.7)*18
+                p.Size=petal and Vector3.new(.2,.035,.32) or Vector3.new(.025,1.1,.025)
+                p.Color=petal and pink or Color3.fromRGB(180,215,255)
+                p.Material=petal and Enum.Material.SmoothPlastic or Enum.Material.Glass
+                local sway=petal and sin(t+i)*2 or 0
+                p.CFrame=CFrame.new(camera.CFrame.Position+Vector3.new(x+sway,18-((t*(petal and 4 or 38)+i*7.13)%36),z))*CFrame.Angles(petal and t+i or 0,petal and i or 0,petal and t*.7 or .08)
+                local phase=((t*(petal and 4 or 38)+i*7.13)%36)/36
+                local edge=math.clamp(math.min(phase,1-phase)*8,0,1)
+                p.Transparency=1-edge*(petal and .8 or .55)
+            end
+            return
+        end
+        if S.weather==1 then if weatherPart then weatherPart:Destroy(); weatherPart=nil; emitter=nil end; return end
+        local created=false
+        if not weatherPart then
+            created=true
+            weatherPart=part(folder,Vector3.new(40,1,40),CFrame.new(),color); weatherPart.Transparency=1
+            emitter=new('ParticleEmitter',{Texture=SPARK,
+                LightEmission=.4,EmissionDirection=Enum.NormalId.Bottom,SpreadAngle=Vector2.new(12,12),
+                Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,1),NumberSequenceKeypoint.new(.15,.25),NumberSequenceKeypoint.new(.8,.4),NumberSequenceKeypoint.new(1,1)})},weatherPart)
+        end
+        weatherPart.CFrame=CFrame.new(camera.CFrame.Position+Vector3.new(0,16,0))
+        local w=S.weather
+        if created or api.weatherKey~=w or api.weatherDensity~=S.intensity then
+            api.weatherKey=w; api.weatherDensity=S.intensity
+            emitter:Clear()
+            local firefly=w==5
+            weatherPart.Size=firefly and Vector3.new(35,18,35) or Vector3.new(40,1,40)
+            emitter.Texture=w==4 and SMOKE or SPARK
+            emitter.Rate=(firefly and 12 or 38)*S.intensity
+            emitter.Lifetime=NumberRange.new(3,5)
+            emitter.Speed=NumberRange.new(firefly and .1 or 1,firefly and .5 or 2.5)
+            emitter.Acceleration=Vector3.new(.25,firefly and .1 or -.3,.15)
+            emitter.Drag=.4; emitter.LightEmission=firefly and 1 or .15
+            emitter.Size=NumberSequence.new(firefly and .1 or w==4 and .24 or .12)
+            emitter.Color=ColorSequence.new(firefly and Color3.fromRGB(220,255,135) or w==4 and Color3.fromRGB(168,158,164) or Color3.fromRGB(235,245,255))
+            emitter.Rotation=NumberRange.new(0,360); emitter.RotSpeed=NumberRange.new(-18,18)
+        end
+        if w==5 then weatherPart.CFrame=CFrame.new(camera.CFrame.Position) end
+    end
+    local function renderCinema()
+        if preset==S.cinema then return end
+        for _,tween in ipairs(cinemaTweens) do tween:Cancel() end
+        table.clear(cinemaTweens)
+        if grading then grading:Destroy(); grading=nil end
+        if rays then rays:Destroy(); rays=nil end
+        if bloom then bloom:Destroy(); bloom=nil end
+        if oldLighting then
+            if Lighting.ClockTime==oldLighting.applied then Lighting.ClockTime=oldLighting.time end
+            oldLighting=nil
+        end
+        preset=S.cinema
+        if preset==1 then return end
+        local settings={
+            {Color3.fromRGB(255,248,241),.015,.06,-.04,14},
+            {Color3.fromRGB(255,226,204),.015,.11,.04,17.7},
+            {Color3.fromRGB(193,214,255),-.015,.1,-.12,0},
+            {Color3.fromRGB(255,237,208),.01,.16,-.24,15},
+        }
+        local v=settings[preset-1]
+        oldLighting={time=Lighting.ClockTime,applied=v[5]}; Lighting.ClockTime=v[5]
+        grading=new('ColorCorrectionEffect',{Name='StudioGrading'},Lighting)
+        rays=new('SunRaysEffect',{Name='StudioRays',Intensity=preset==4 and .012 or .035,Spread=.8},Lighting)
+        bloom=new('BloomEffect',{Name='StudioBloom',Intensity=0,Size=20,Threshold=1.4},Lighting)
+        cinemaTweens[1]=tweenService:Create(grading,TweenInfo.new(.55,Enum.EasingStyle.Sine,Enum.EasingDirection.Out),
+            {TintColor=v[1],Brightness=v[2],Contrast=v[3],Saturation=v[4]})
+        cinemaTweens[2]=tweenService:Create(bloom,TweenInfo.new(.55),{Intensity=.14})
+        for _,tween in ipairs(cinemaTweens) do tween:Play() end
+    end
+    local function renderView(camera, now)
+        if now-lastScan>.4 then
+            lastScan=now
+            local candidate
+            for _,child in ipairs(camera:GetChildren()) do
+                if child:IsA('Model') then
+                    local name=child.Name:lower()
+                    if name:find('viewmodel',1,true) or name=='arms' or name=='weapon' then candidate=child; break end
+                end
+            end
+            if candidate~=viewModel then restoreView(); restoreParts(); viewModel=candidate end
+        end
+        if not viewModel or not viewModel.Parent then restoreParts(); return end
+        if S.offset then
+            local current=viewModel:GetPivot()
+            -- Do not accumulate offsets if the game's animator did not write a new pose.
+            local base=current==viewApplied and viewBase or current
+            viewBase=base; viewApplied=base*CFrame.new(S.x,S.y,S.z); viewModel:PivotTo(viewApplied)
+        else restoreView() end
+        if viewTime and now-viewTime<1/30 then return end
+        viewTime=now
+        restoreParts()
+        if not S.weapon and not S.arms then return end
+        for _,p in ipairs(viewModel:GetDescendants()) do
+            if p:IsA('BasePart') then
+                local n=p.Name:lower()
+                local arm=n:find('arm',1,true) or n:find('hand',1,true)
+                if (arm and S.arms) or (not arm and S.weapon) then
+                    local localY=viewModel:GetPivot():PointToObjectSpace(p.Position).Y
+                    local c=arm and pink:Lerp(Color3.fromRGB(240,215,240),.5) or color:Lerp(pink,.5+.5*sin(now*.6+localY*.7))
+                    savedParts[p]={color=p.Color,material=p.Material,appliedColor=c,appliedMaterial=materials[S.weaponMaterial]}
+                    p.Color=c; p.Material=materials[S.weaponMaterial]
+                end
+            end
+        end
+    end
+    function api.attachMenu(rootGui)
+        if not rootGui then return end
+        for _,f in ipairs(rootGui:GetDescendants()) do
+            if f:IsA('Frame') and f.Size==UDim2.fromOffset(562,366) then menuRoot=f; break end
+        end
+        if not menuRoot then warn('[FX Studio] Menu decorations unavailable: root not recognized'); return end
+        menuLayer=new('Frame',{Size=UDim2.fromScale(1,1),BackgroundTransparency=1,ClipsDescendants=true,Active=false,ZIndex=1,Visible=false},menuRoot)
+        for i=1,18 do
+            menuDots[i]=new('Frame',{Size=UDim2.fromOffset(2+i%3,2+i%3),BorderSizePixel=0,BackgroundColor3=i%2==0 and pink or color,BackgroundTransparency=.5,ZIndex=1},menuLayer)
+            new('UICorner',{CornerRadius=UDim.new(1,0)},menuDots[i])
+        end
+        cursorGlow=new('Frame',{Size=UDim2.fromOffset(0,0),BackgroundTransparency=1,ZIndex=1},menuLayer)
+        for i=1,12 do
+            local size=100-i*6
+            local halo=new('Frame',{Size=UDim2.fromOffset(size,size),AnchorPoint=Vector2.new(.5,.5),
+                BackgroundColor3=color,BackgroundTransparency=.994-i*.0005,BorderSizePixel=0,ZIndex=1},cursorGlow)
+            new('UICorner',{CornerRadius=UDim.new(1,0)},halo)
+            cursorHalos[#cursorHalos+1]=halo
+        end
+        for _,f in ipairs(rootGui:GetDescendants()) do
+            if f:IsA('CanvasGroup') and not f:GetAttribute('BysterTransientPopup') then
+                cons[#cons+1]=f:GetPropertyChangedSignal('Visible'):Connect(function()
+                    if S.menu and f.Visible then
+                        if pageTweens[f] then pageTweens[f].tween:Cancel() end
+                        local target=pageTweens[f] and pageTweens[f].target or f.GroupTransparency
+                        f.GroupTransparency=1
+                        local tween=tweenService:Create(f,TweenInfo.new(.24,Enum.EasingStyle.Quad,Enum.EasingDirection.Out),{GroupTransparency=target})
+                        pageTweens[f]={tween=tween,target=target}
+                        tween:Play()
+                    end
+                end)
+            end
+        end
+    end
+    function api.menu(tab)
+        local left=tab:Section({Name='Movement cosmetics',Side='Left'})
+        local right=tab:Section({Name='Atmosphere and camera',Side='Right'})
+        local function toggle(sec,key,name)
+            sec:Toggle({Name=name,Flag='studio_'..key,Value=S[key],Callback=function(v) S[key]=v end})
+        end
+        local function dropdown(sec,key,name,list)
+            sec:Dropdown({Name=name,Flag='studio_'..key,List=singleSelectList(list,S[key],function(i) S[key]=i end)})
+        end
+        for _,v in ipairs({{'afterimage','Afterimages'},{'footsteps','Rune footsteps'},{'ribbons','Limb ribbons'},
+            {'orbit','Orbit crystals'},{'wings','Holographic wings'},{'halo','Luminous halo'},
+            {'feathers','Falling feathers'},{'wingAuto','Jump spread / idle fold'},
+            {'spawn','Spawn particles'},{'landing','Landing sparks'}}) do toggle(left,v[1],v[2]) end
+        dropdown(left,'wingStyle','Wing design',wingNames)
+        left:Slider({Name='Wingspan',Flag='studio_wingScale',Min=.5,Max=1.8,Precise=2,Value=S.wingScale,Callback=function(v) S.wingScale=v end})
+        left:Slider({Name='Wing motion',Flag='studio_wingMotion',Min=0,Max=1.5,Precise=2,Value=S.wingMotion,Callback=function(v) S.wingMotion=v end})
+        dropdown(right,'weather','Local weather',weatherNames)
+        dropdown(right,'cinema','Cinema preset',cinemaNames)
+        dropdown(right,'crosshair','Crosshair',styles)
+        toggle(right,'vignette','Vignette'); toggle(right,'bars','Letterbox')
+        local weapon=tab:Section({Name='First person model (game dependent)',Side='Left'})
+        toggle(weapon,'weapon','Weapon gradient'); toggle(weapon,'arms','Arm material'); toggle(weapon,'offset','Model offset')
+        dropdown(weapon,'weaponMaterial','Material',{'Neon','Glass','ForceField','SmoothPlastic'})
+        for _,axis in ipairs({'x','y','z'}) do
+            local key=axis
+            weapon:Slider({Name='Offset '..key,Flag='studio_'..key,Min=-2,Max=2,Precise=2,Value=S[key],Callback=function(v) S[key]=v end})
+        end
+        local ui=tab:Section({Name='Presentation',Side='Right'})
+        toggle(ui,'menu','Menu particles and transitions')
+        ui:Slider({Name='Weather density',Flag='studio_intensity',Min=.2,Max=2,Precise=1,Value=1,Callback=function(v) S.intensity=v end})
+    end
+    function api.render(now,dt)
+        if stoppedStudio then return end
+        if not folder then folder=new('Folder',{Name='LocalCosmeticStudio'},Workspace); makeGui() end
+        local camera=Workspace.CurrentCamera
+        if not camera then return end
+        local elapsed=math.clamp(lastRender and now-lastRender or 1/60,0,.1)
+        lastRender=now
+        renderCinema(); renderWeather(camera); renderView(camera,now)
+        for _,f in ipairs(vignette) do f.Visible=S.vignette end
+        barBlend=lerp(barBlend,S.bars and 1 or 0,1-math.exp(-elapsed*9))
+        for i,f in ipairs(bars) do
+            f.Visible=barBlend>.001
+            f.Size=UDim2.fromScale(1,.09*barBlend)
+            f.Position=UDim2.fromScale(0,i==1 and 0 or 1-.09*barBlend)
+        end
+        local viewport=camera.ViewportSize
+        local used=0
+        local clickScale=1+.35*math.max(0,1-(now-clickAt)/.18)
+        local function line(ax,ay,bx,by)
+            ax*=clickScale; ay*=clickScale; bx*=clickScale; by*=clickScale
+            used+=1
+            local f=crossLines[used]; local delta=Vector2.new(bx-ax,by-ay)
+            f.Position=UDim2.fromOffset(viewport.X/2+(ax+bx)/2,viewport.Y/2+(ay+by)/2)
+            f.Size=UDim2.fromOffset(math.max(2,delta.Magnitude+.6),1.6); f.Rotation=math.deg(math.atan2(delta.Y,delta.X)); f.Visible=true
+        end
+        if S.crosshair==2 then line(-1,0,1,0)
+        elseif S.crosshair==3 then for i=0,3 do local a=i*pi/2; line(cos(a)*4,sin(a)*4,cos(a)*11,sin(a)*11) end
+        elseif S.crosshair==4 then for i=0,3 do local a=i*pi/2; local b=a+pi/2; line(cos(a)*9,sin(a)*9,cos(b)*9,sin(b)*9) end
+        elseif S.crosshair==5 then for i=0,95 do if i%32<21 then local a=i*pi/48+now*.65; local b=a+pi/48; line(cos(a)*11,sin(a)*11,cos(b)*11,sin(b)*11) end end end
+        for i=used+1,#crossLines do crossLines[i].Visible=false end
+        if menuLayer and menuLayer.Parent then
+            menuLayer.Visible=S.menu
+            if S.menu then
+                for i,f in ipairs(menuDots) do
+                    local phase=(now*.025+i*.13)%1
+                    f.Position=UDim2.fromScale((i*.618+sin(now*.2+i)*.03)%1,1-phase)
+                    f.BackgroundTransparency=1-.5*math.clamp(math.min(phase,1-phase)*8,0,1)*(.65+.35*sin(now+i)^2)
+                end
+                local m=UserInputService:GetMouseLocation()-menuRoot.AbsolutePosition
+                cursorGlow.Position=cursorGlow.Position:Lerp(UDim2.fromOffset(m.X,m.Y),1-math.exp(-elapsed*18))
+            end
+        end
+        for i=#fading,1,-1 do
+            local f=fading[i]; local t=(now-f.born)/f.life
+            if t>=1 then f.o:Destroy(); table.remove(fading,i)
+            else
+                local eased=t*t*(3-2*t)
+                f.o.Transparency=f.alpha+(1-f.alpha)*eased
+                if f.group then f.group.GroupTransparency=math.max(1-math.min(1,t/.12),eased) end
+                f.o.Size=f.size*(1+t*f.expand)
+                if f.velocity then f.o.Position=f.origin+f.velocity*(now-f.born)+Vector3.new(0,-4*(now-f.born)^2,0) end
+            end
+        end
+        renderFeathers(now)
+        local ch,root,hum=visualCache.rig(nil,now)
+        if not ch or not root or not hum or hum.Health<=0 then if rig then resetCharacter() end; return end
+        if rig~=ch or humanoid~=hum then bindCharacter(ch,hum,root); previousDecor=nil; previousRibbon=nil end
+        local body=ch:FindFirstChild('UpperTorso') or ch:FindFirstChild('Torso')
+        if not body or not body:IsA('BasePart') then body=root end
+        local head=ch:FindFirstChild('Head')
+        if not head or not head:IsA('BasePart') then head=body end
+        local state=hum:GetState()
+        local airborne=state==Enum.HumanoidStateType.Jumping or state==Enum.HumanoidStateType.Freefall
+        local velocity=root.AssemblyLinearVelocity
+        local moving=Vector3.new(velocity.X,0,velocity.Z).Magnitude>2 or hum.MoveDirection.Magnitude>.05
+        local targetOpen=not S.wingAuto and 1 or airborne and 1 or moving and .68 or .08
+        wingOpen=wingOpen and lerp(wingOpen,targetOpen,1-math.exp(-elapsed*(targetOpen>wingOpen and 11 or 3.5))) or targetOpen
+        local decor=tostring(S.orbit)..tostring(S.wings)..tostring(S.halo)..':'..tostring(S.wingStyle)..':'..tostring(S.wingScale)
+        if previousDecor~=decor or mountBody~=body or mountHead~=head then
+            previousDecor=decor; rebuildDecor(ch,body,head)
+        end
+        if previousRibbon~=S.ribbons then previousRibbon=S.ribbons; rebuildRibbons(ch) end
+        for i,p in ipairs(orbitParts) do
+            local a=now*.65+i*2*pi/5
+            local cf=CFrame.new(root.Position+Vector3.new(cos(a)*2.7,.5+sin(a*2)*.45,sin(a)*2.7))*CFrame.Angles(.15*sin(now+i),a,.2*sin(now*.8+i))
+            p.shell.CFrame=cf; p.core.CFrame=cf
+        end
+        for _,w in ipairs(wingParts) do
+            w.weld.C0=wingPose(w.side,w.base,wingOpen,now,airborne)
+        end
+        if haloPart then haloPart.weld.C0=haloPart.base*CFrame.new(0,sin(now*1.7)*.045,0)*CFrame.Angles(.1,now*.3,.06) end
+        if S.feathers and S.wings and (now-lastFeather>(airborne and .24 or moving and .4 or .85) or airborne and not wasAirborne) then
+            local count=airborne and not wasAirborne and 4 or 1
+            for _=1,count do dropFeather(now,velocity) end
+            lastFeather=now
+        end
+        wasAirborne=airborne
+        if S.afterimage and moving and now-lastGhost>.12 then
+            lastGhost=now
+            local count=0
+            for _,p in ipairs(ch:GetChildren()) do
+                if p:IsA('BasePart') and p.Name~='HumanoidRootPart' then
+                    local ghost=p:Clone()
+                    if ghost then
+                        for _,child in ipairs(ghost:GetChildren()) do
+                            if not child:IsA('DataModelMesh') then child:Destroy() end
+                        end
+                        for _,child in ipairs(ghost:GetChildren()) do
+                            if child:IsA('SpecialMesh') then child.TextureId='' end
+                        end
+                        if ghost:IsA('MeshPart') then ghost.TextureID='' end
+                        if ghost:IsA('Part') and ghost.Shape==Enum.PartType.Block and not ghost:FindFirstChildWhichIsA('DataModelMesh') then
+                            new('SpecialMesh',{MeshType=Enum.MeshType.Sphere,Scale=Vector3.new(.94,1,.94)},ghost)
+                        end
+                        ghost.Anchored=true; ghost.CanCollide=false; ghost.CanTouch=false; ghost.CanQuery=false
+                        ghost.CastShadow=false; ghost.Color=color:Lerp(pink,.5+.5*sin(now*.7)); ghost.Material=Enum.Material.Glass
+                        ghost.Parent=folder
+                        fade(ghost,.48,.76,.025)
+                    end
+                    count+=1; if count>=16 then break end
+                end
+            end
+        end
+        if S.footsteps and moving and hum.FloorMaterial~=Enum.Material.Air and now-lastStep>.22 then
+            lastStep=now
+            local params=RaycastParams.new(); params.FilterType=Enum.RaycastFilterType.Exclude; params.FilterDescendantsInstances={ch,folder}
+            local hit=Workspace:Raycast(root.Position,Vector3.new(0,-8,0),params)
+            if hit then
+                api.stepSide=-(api.stepSide or 1)
+                local up=hit.Normal
+                local right=Vector3.new(0,0,1):Cross(up)
+                if right.Magnitude<.01 then right=Vector3.new(1,0,0):Cross(up) end
+                local base=CFrame.fromMatrix(hit.Position+up*.04+root.CFrame.RightVector*api.stepSide*.38,right.Unit,up)
+                groundSeal(base)
+            end
+        end
+        lastPos=root.Position
+    end
+    local renderBind
+    function api.start()
+        if stoppedStudio or renderBind then return end
+        renderBind='BysterCosmeticStudio_'..rnd(12)
+        -- Run after the local model's late pose (+20); follow joints themselves stay unsmoothed.
+        RunService:BindToRenderStep(renderBind,Enum.RenderPriority.Last.Value+40,function()
+            local ok,err=pcall(api.render,clock())
+            if not ok then diag.err='FX Studio: '..tostring(err):sub(1,160) end
+        end)
+    end
+    function api.destroy()
+        stoppedStudio=true
+        if renderBind then RunService:UnbindFromRenderStep(renderBind); renderBind=nil end
+        resetCharacter(); restoreView(); restoreParts()
+        for _,c in ipairs(cons) do c:Disconnect() end
+        for f,entry in pairs(pageTweens) do
+            entry.tween:Cancel()
+            if f.Parent then f.GroupTransparency=entry.target end
+        end
+        table.clear(pageTweens)
+        if folder then folder:Destroy() end
+        if gui then gui:Destroy() end
+        if menuLayer then menuLayer:Destroy() end
+        S.cinema=1; preset=nil; renderCinema()
+    end
+    return api
+end)()
+
 local function buildMenu()
     local okLoad, Bracket = pcall(loadBracket)
     if not okLoad or type(Bracket) ~= "table" then
@@ -26277,6 +27206,7 @@ local function buildMenu()
     __mkTab("Chams", pageVisuals, "Chams")
     __mkTab("World", pageVisuals, "World")
     __mkTab("Camera", pageVisuals, "Camera")
+    cosmeticStudio.menu(__mkTab("FX Studio", pageCosmetics, "FX Studio"))
     __mkTab("Movement", pageGameplay, "Movement")
     __mkTab("Roleplay", pageGameplay, "Roleplay")
     __mkTab("Circle", pageCosmetics, "Circle")
@@ -26543,6 +27473,9 @@ local function buildMenu()
     })
 
     local secShape = tabCircle:Section({ Name = "Shape", Side = "Left" })
+    secShape:Dropdown({Name="Detail / FPS budget",Flag="fx_circle_quality",
+        List=singleSelectList({"Lite (96 strokes)","Balanced (160 strokes)","High (224 strokes)"},Config.circle.quality or 2,
+            function(i) Config.circle.quality=i end)})
     secShape:Slider({
         Name = "Radius", Flag = "fx_circle_radius", Min = 1, Max = 16, Precise = 1, Unit = " m",
         Value = Config.circle.radius,
@@ -27451,11 +28384,12 @@ local function buildMenu()
     end
 
     local function addTeamPicker(section, settings, key, flag)
+        settings[key]=teamFilter.selection(settings[key])
         local function teamNames()
             local names, seen = {}, {}
             local function add(name)
-                name = tostring(name)
-                if not seen[name] then seen[name] = true; names[#names + 1] = name end
+                local norm=teamFilter.normalize(name)
+                if norm~='' and not seen[norm] then seen[norm] = true; names[#names + 1] = tostring(name) end
             end
             for _, team in ipairs(game:GetService("Teams"):GetTeams()) do add(team.Name) end
             for _, player in ipairs(game:GetService("Players"):GetPlayers()) do
@@ -27466,19 +28400,72 @@ local function buildMenu()
                     add(player.Team and player.Team.Name or (ch and ch:GetAttribute("Team")) or "Neutral")
                 end
             end
-            for _, name in ipairs(settings[key] or {}) do add(name) end
+            for _, name in ipairs(teamFilter.selection(settings[key])) do add(name) end
             table.sort(names)
             return names
         end
-        local list = {}
+        local list,selected = {},{}
+        for _,name in ipairs(settings[key]) do selected[teamFilter.normalize(name)]=true end
         for _, name in ipairs(teamNames()) do
-            list[#list + 1] = {Name = name, Value = table.find(settings[key] or {}, name) ~= nil}
+            list[#list + 1] = {Name = name, Value = selected[teamFilter.normalize(name)]==true}
         end
         local picker = section:Dropdown({Name = "Selected teams (multiple)", Flag = flag, Multi = true, List = list,
-            Callback = function(values) settings[key] = values; engineApply() end})
-        section:Button({Name = "Refresh team list", Callback = function() picker:SetOptions(teamNames()) end})
+            Callback = function(values) settings[key] = teamFilter.selection(values); engineApply() end})
+        local function resolveValues(values)
+            local names=teamNames()
+            local byKey={}
+            for _,name in ipairs(names) do byKey[teamFilter.normalize(name)]=name end
+            local resolved={}
+            for _,name in ipairs(teamFilter.selection(values)) do
+                local norm=teamFilter.normalize(name)
+                if not byKey[norm] then names[#names+1]=name; byKey[norm]=name end
+                resolved[#resolved+1]=byKey[norm]
+            end
+            table.sort(names)
+            -- Called by Item:Set BEFORE option lookup, including native config loads.
+            picker.Item.o=names
+            return resolved
+        end
+        picker.Item.resolveValues=resolveValues
+        picker:SetValue(settings[key])
+        local status=section:Label({Text='Team list: live'})
+        local function refreshTeams()
+            local names=teamNames()
+            local old=picker.Item.o
+            local changed=#names~=#old
+            if not changed then for i,name in ipairs(names) do if old[i]~=name then changed=true; break end end end
+            if changed then
+                -- Preserve by team name, never by the indices of the previous options.
+                picker:SetOptions(names)
+                picker:SetValue(settings[key])
+            end
+            local allowed,blocked,unknown=0,0,0
+            for _,player in ipairs(Players:GetPlayers()) do
+                if player~=LP then
+                    local name,known=teamFilter.name(player,player.Character)
+                    if not known then unknown+=1 end
+                    local accept,explicit=teamFilter.allows(settings[key],player,player.Character)
+                    if accept and (key~='targetTeams' or not explicit) then
+                        local localName,localKnown=teamFilter.name(LP,LP and LP.Character)
+                        local check=key=='targetTeams' and settings.teamCheck or key=='espTeams' and settings.espTeamCheck
+                        if check and known and localKnown and teamFilter.normalize(name)==teamFilter.normalize(localName) then accept=false end
+                    end
+                    if accept then allowed+=1 else blocked+=1 end
+                end
+            end
+            local text=string.format('Team filter only: %d allowed / %d excluded / %d unassigned\nFOV, visibility, health and distance are checked separately.',allowed,blocked,unknown)
+            if status.Text~=text then status:SetText(text) end
+        end
+        local nextRefresh=0
+        connections[#connections+1]=RunService.Heartbeat:Connect(function()
+            local now=clock()
+            if stopped or now<nextRefresh then return end
+            nextRefresh=now+1
+            refreshTeams()
+        end)
+        section:Button({Name = "Refresh team list", Callback = refreshTeams})
         section:Label({Text = key == "targetTeams"
-            and "Selected teams are an explicit target allowlist, including your own team.\nEmpty list uses Team check. Roblox Team takes priority over fallback Team attributes."
+            and "Selected teams are an explicit target allowlist, including your own team.\nEmpty list uses Team check. Active Roblox Team takes priority; Neutral players use Team attributes if present.\nTeam names refresh automatically; saved selections are retained even before a team appears."
             or "Empty list = all teams. Team check still excludes your own team when enabled.\nNPCs use their Team attribute, or Neutral if absent."})
     end
 
@@ -27781,8 +28768,17 @@ local function buildMenu()
             if ENGINE.F.buyQueue then print("[Auto buy] " .. ENGINE.F.buyQueue.status()) end
         end})
         secRp:Label({Text = "ixa GUI path: Utility > Jerry/Alex > Content > item > Purchase (or its action button).\nGuns + Vest start together only with an open nearby shop (12 studs max, or a smaller prompt range).\nOpen via the shop prompt after loading. Print auto buy status shows API, cards and exact blockers."})
-        local secArmor = tabExtra:Section({Name = "Armor textures", Side = "Right"})
-        secArmor:Toggle({Name = "Custom armor color", Flag = "ex_armorcoloron", Value = Config.extras.armorColorOn,
+        local secArmor = tabExtra:Section({Name = "Custom armor skins", Side = "Right"})
+        secArmor:Toggle({Name = "Custom armor skin", Flag = "ex_armorskinon", Value = Config.extras.armorSkinOn,
+            Callback = function(v) Config.extras.armorSkinOn = v; engineApply() end})
+        local armorSkinOptions={}
+        for _,name in ipairs(ENGINE.clientVisuals.armorSkinList) do
+            armorSkinOptions[#armorSkinOptions+1]={Name=name,Value=Config.extras.armorSkin==name,
+                Callback=function() Config.extras.armorSkin=name; engineApply() end}
+        end
+        secArmor:Dropdown({Name="Armor skin",Flag="ex_armorskin",List=armorSkinOptions})
+        secArmor:Label({Text="8 original patterned PNG skins, not a solid tint. Skin mode has priority.\nEmbedded artwork; needs writefile + getcustomasset. No downloads; local-only."})
+        secArmor:Toggle({Name = "Legacy armor tint", Flag = "ex_armorcoloron", Value = Config.extras.armorColorOn,
             Callback = function(v) Config.extras.armorColorOn = v; engineApply() end})
         local armorColorOptions = {}
         for _, name in ipairs(ENGINE.clientVisuals.armorColorList) do
@@ -28139,6 +29135,7 @@ local function buildMenu()
         end)
     end
 
+    cosmeticStudio.attachMenu(Bracket.Gui)
     return Bracket
 end
 
@@ -28150,6 +29147,7 @@ local stop
 local function doStop()
     if stopped then return end
     stopped = true
+    cosmeticStudio.destroy()
     cameraStretch.Stop()
     for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
     connections = {}
@@ -28225,6 +29223,7 @@ if not okMenu or not menuOrErr then
     showNotice("BysterFX menu failed", tostring(menuOrErr))
 end
 pcall(engineApply)
+cosmeticStudio.start()
 
 local worldRenderStep = "BysterWorldFX_" .. rnd(12)
 RunService:BindToRenderStep(worldRenderStep, Enum.RenderPriority.Last.Value + 30, function()
@@ -28232,6 +29231,20 @@ RunService:BindToRenderStep(worldRenderStep, Enum.RenderPriority.Last.Value + 30
 end)
 connections[#connections + 1] = {Disconnect = function()
     RunService:UnbindFromRenderStep(worldRenderStep)
+end}
+-- Project the platform only after the final camera/stretch and local-model poses.
+-- An unordered RenderStepped callback can otherwise use the previous camera while running.
+local circleRenderStep = "BysterCircleFX_" .. rnd(12)
+RunService:BindToRenderStep(circleRenderStep, Enum.RenderPriority.Last.Value + 50, function()
+    if stopped then return end
+    local ok, err = pcall(circleFx.render, clock())
+    if not ok then
+        diag.err = tostring(err):sub(1, 60)
+        circleFx.hide()
+    end
+end)
+connections[#connections + 1] = {Disconnect = function()
+    RunService:UnbindFromRenderStep(circleRenderStep)
 end}
 local visualTicks = {chams = -100}
 connections[#connections + 1] = RunService.RenderStepped:Connect(function()
@@ -28244,11 +29257,6 @@ connections[#connections + 1] = RunService.RenderStepped:Connect(function()
         circleFx.hideJump()
     end
     pcall(processPendingShots, now)
-    local okCircle, errCircle = pcall(circleFx.render, now)
-    if not okCircle then
-        diag.err = tostring(errCircle):sub(1, 60)
-        circleFx.hide()
-    end
     pcall(renderTracers, now)
     if now - visualTicks.chams >= 1 / 30 then
         visualTicks.chams = now
