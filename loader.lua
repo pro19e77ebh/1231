@@ -1,6 +1,6 @@
 -- Byster Hub · cinematic startup loader. Standalone LocalScript for StarterPlayerScripts.
 -- One loader for RoChess!, DOORS, SCP: Roleplay, Violence District,
--- Hypershot, Forsaken, Bee Swarm Simulator, Evade and Fisch: every bound game is gated
+-- Hypershot, Forsaken, Bee Swarm Simulator, Evade, Fisch and Infectious Smile: every bound game is gated
 -- by its places list (and by universe ID for secondary places), DOORS is allowed
 -- only outside listed games (no Place ID binding), and any other unbound script
 -- can add its own places list here.
@@ -97,7 +97,7 @@ end
 -- Each script entry can list the places where it may run. DOORS has no Place
 -- ID binding at all: its entry sets anyPlace and stays the fallback for every
 -- place not listed in another entry. RoChess, SCP: Roleplay, Violence District,
--- Hypershot, Forsaken, Bee Swarm Simulator, Evade and Fisch are bound to their places lists.
+-- Hypershot, Forsaken, Bee Swarm Simulator, Evade, Fisch and Infectious Smile are bound to their places lists.
 -- Fisch: https://apis.roblox.com/universes/v1/places/16732694052/universe
 -- https://games.roblox.com/v1/games?universeIds=5750914919
 -- https://games.roblox.com/v1/games?universeIds=10773907070,2440500124,1742264997,6739698191,5995470825,6331902150,601130232,3647333358
@@ -106,7 +106,37 @@ end
 -- https://develop.roblox.com/v1/universes/6331902150/places?limit=100
 -- https://develop.roblox.com/v1/universes/601130232/places?limit=100
 -- https://develop.roblox.com/v1/universes/3647333358/places?limit=100
+-- Infectious Smile (verified 2027-01-01):
+-- https://apis.roblox.com/universes/v1/places/5985232436/universe
+-- https://games.roblox.com/v1/games?universeIds=2157872230
+-- https://develop.roblox.com/v1/universes/2157872230/places?limit=100
 local entries = {
+    {
+        key = "infectioussmile",
+        name = "Infectious Smile",
+        title = "Infectious Smile",
+        publisher = "laughablehaha",
+        universeId = 2157872230,
+        places = {
+            {id = 5985232436, name = "Infectious Smile"},
+            {id = 7072692208, name = "Elimination Mode"},
+            {id = 9017053164, name = "Build and Survive"},
+            {id = 11160015407, name = "Infectious Smile 100 Players"},
+            {id = 15419220458, name = "VC Only"},
+            {id = 17432303854, name = "S"},
+            {id = 92074315855165, name = "Infectious Smile - New Players"},
+            {id = 95098997648249, name = "Testing"},
+            {id = 108381349234168, name = "Pros"},
+        },
+        iconName = "InfectiousSmileIcon",
+        scriptUrl = "https://raw.githubusercontent.com/pro19e77ebh/1231/refs/heads/main/inceft.lua",
+        chunkName = "@BysterInfectiousSmile",
+        assistant = "Infectious Smile assistant",
+        openText = "Infectious Smile is open",
+        startingText = "Starting the Infectious Smile helper…",
+        accent = "A9E65B",
+        accent2 = "63D9AD",
+    },
     {
         key = "fisch",
         name = "Fisch",
@@ -366,12 +396,12 @@ local unsupported = {
     key = "hub",
     name = "Byster Hub",
     title = "Byster Hub",
-    publisher = "RoChess! · DOORS · SCP: Roleplay · Violence District · Hypershot · Forsaken · Bee Swarm Simulator · Evade · Fisch",
+    publisher = "RoChess! · DOORS · SCP: Roleplay · Violence District · Hypershot · Forsaken · Bee Swarm Simulator · Evade · Fisch · Infectious Smile",
     universeId = 0,
     places = {},
     iconName = "LoaderIcon",
     chunkName = "@BysterHub",
-    assistant = "RoChess! · DOORS · SCP · Violence · Hypershot · Forsaken · Bee Swarm Simulator · Evade · Fisch loader",
+    assistant = "RoChess! · DOORS · SCP · Violence · Hypershot · Forsaken · Bee Swarm Simulator · Evade · Fisch · Infectious Smile loader",
     openText = "Unsupported place",
     startingText = "Starting the script…",
     accent = "FF9CBD",
