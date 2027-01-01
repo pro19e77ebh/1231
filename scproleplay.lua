@@ -25,6 +25,9 @@ local DIRECT_API = {
     makefolder = function() return makefolder end,
     listfiles = function() return listfiles end,
     delfile = function() return delfile end,
+    setclipboard = function() return setclipboard end,
+    toclipboard = function() return toclipboard end,
+    CopyToClipboard = function() return CopyToClipboard end,
     sethiddenproperty = function() return sethiddenproperty end,
 }
 local function getApi(name)
@@ -5168,6 +5171,7 @@ function Library:CreateWindow(opts)
 			if ProggyFont then
 				tb.FontFace = ProggyFont
 			end
+			it.textbox = tb
 			tb.Focused:Connect(function()
 				Close()
 				Tw(bx, 0.12, { BackgroundColor3 = C.Accent })
@@ -6043,7 +6047,10 @@ function Library:CreateWindow(opts)
 	end
 
 	local function FsReady()
-		return writefile and readfile and isfile and listfiles and makefolder and isfolder and delfile
+		for _, name in ipairs({"writefile", "readfile", "isfile", "listfiles", "makefolder", "isfolder", "delfile"}) do
+			if type(getApi(name)) ~= "function" then return false end
+		end
+		return true
 	end
 
 	local ConfigDir = Folder .. "/configs"
@@ -6085,10 +6092,11 @@ function Library:CreateWindow(opts)
 	end
 
 	local function Restore(data)
+		local restored, failed = 0, 0
 		for flag, e in pairs(data) do
 			local it = Library.Items[flag]
 			if it and type(e) == "table" then
-				pcall(function()
+				local ok = pcall(function()
 					if it.t == "t" then
 						if type(e.v) == "boolean" then
 							it:Set(e.v)
@@ -6113,8 +6121,142 @@ function Library:CreateWindow(opts)
 						it:Set(e.sel)
 					end
 				end)
+				if ok then restored += 1 else failed += 1 end
 			end
 		end
+		return restored, failed
+	end
+
+	-- Portable data-only configs. No network storage, Lua evaluation or short cloud IDs.
+	local ConfigTransfer = { prefix = "MIKUCFG1:", maxJson = 98304, maxCode = 131084 }
+	do
+		local alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+		function ConfigTransfer.base64Encode(text)
+			local out = {}
+			for i = 1, #text, 3 do
+				local a, b, c = text:byte(i, i + 2)
+				local value = a * 65536 + (b or 0) * 256 + (c or 0)
+				local x, y = math.floor(value / 262144) % 64 + 1, math.floor(value / 4096) % 64 + 1
+				local z, w = math.floor(value / 64) % 64 + 1, value % 64 + 1
+				out[#out + 1] = alphabet:sub(x, x) .. alphabet:sub(y, y)
+					.. (b and alphabet:sub(z, z) or "=") .. (c and alphabet:sub(w, w) or "=")
+			end
+			return table.concat(out)
+		end
+		function ConfigTransfer.base64Decode(text)
+			if #text == 0 or #text % 4 ~= 0 then return nil, "Invalid config code length" end
+			local out = {}
+			for i = 1, #text, 4 do
+				local chars = {text:sub(i, i), text:sub(i + 1, i + 1), text:sub(i + 2, i + 2), text:sub(i + 3, i + 3)}
+				local values = {}
+				for j = 1, 4 do
+					local at = alphabet:find(chars[j], 1, true)
+					if chars[j] == "=" and j >= 3 and i + 3 == #text then values[j] = 0
+					elseif at then values[j] = at - 1
+					else return nil, "Invalid character or padding in config code" end
+				end
+				if chars[3] == "=" and chars[4] ~= "=" then return nil, "Invalid config padding" end
+				if (chars[3] == "=" and values[2] % 16 ~= 0) or (chars[4] == "=" and values[3] % 4 ~= 0) then
+					return nil, "Invalid config padding bits"
+				end
+				local value = values[1] * 262144 + values[2] * 4096 + values[3] * 64 + values[4]
+				out[#out + 1] = string.char(math.floor(value / 65536) % 256)
+					.. (chars[3] ~= "=" and string.char(math.floor(value / 256) % 256) or "")
+					.. (chars[4] ~= "=" and string.char(value % 256) or "")
+			end
+			return table.concat(out)
+		end
+		local function finite(value)
+			return type(value) == "number" and value == value and math.abs(value) < math.huge
+		end
+		local function color(value)
+			if type(value) ~= "string" then return false end
+			return value:gsub("^#", ""):match("^%x%x%x%x%x%x$") ~= nil
+		end
+		function ConfigTransfer.validate(data)
+			if type(data) ~= "table" then return nil, "Config must be a JSON object" end
+			if data.format ~= nil then
+				if data.format ~= "MikuConfig" or data.version ~= 1 then return nil, "Unsupported config format/version" end
+				data = data.items
+			end
+			if type(data) ~= "table" then return nil, "Missing config items" end
+			local clean, count, ignored, total = {}, 0, 0, 0
+			for flag, entry in pairs(data) do
+				total += 1
+				if total > 4096 then return nil, "Too many config entries" end
+				if type(flag) ~= "string" or #flag > 256 then return nil, "Invalid config flag" end
+				local it = Library.Items[flag]
+				if not it then ignored += 1; continue end
+				if type(entry) ~= "table" then return nil, "Invalid value for " .. flag end
+				local value, valid = {}, false
+				if it.t == "t" then
+					valid = type(entry.v) == "boolean" and (entry.c == nil or (it.col ~= nil and color(entry.c)))
+					value.v, value.c = entry.v, entry.c
+				elseif it.t == "s" then
+					valid, value.v = finite(entry.v), entry.v
+				elseif it.t == "i" then
+					valid, value.v = type(entry.v) == "string" and #entry.v <= 8192, entry.v
+				elseif it.t == "k" then
+					local okKey, key = pcall(function() return Enum.KeyCode[entry.v] end)
+					local okInput, input = pcall(function() return Enum.UserInputType[entry.v] end)
+					valid = type(entry.v) == "string" and #entry.v <= 64
+						and (entry.v == "None" or (okKey and key ~= nil) or (okInput and input ~= nil))
+						and (entry.m == nil or entry.m == "Toggle" or entry.m == "Hold" or entry.m == "Always")
+					value.v, value.m = entry.v, entry.m
+				elseif it.t == "c" then
+					valid, value.c = color(entry.c), entry.c
+				elseif it.t == "d" and type(entry.sel) == "table" then
+					local selection, size = {}, 0
+					valid = true
+					for index, name in pairs(entry.sel) do
+						size += 1
+						if size > 256 or not finite(index) or index % 1 ~= 0 or index < 1 or index > #entry.sel
+							or not ((type(name) == "string" and #name <= 512) or finite(name)) then valid = false; break end
+						selection[index] = name
+					end
+					if size ~= #entry.sel then valid = false end
+					value.sel = selection
+				end
+				if not valid then return nil, "Invalid value for " .. flag end
+				clean[flag], count = value, count + 1
+			end
+			if count == 0 then return nil, "No compatible settings found" end
+			return clean, nil, ignored
+		end
+		function ConfigTransfer.encode(data)
+			local clean, err = ConfigTransfer.validate(data)
+			if not clean then return nil, err end
+			local ok, json = pcall(function() return HttpService:JSONEncode({format = "MikuConfig", version = 1, items = clean}) end)
+			if not ok then return nil, "Could not encode config: " .. tostring(json):sub(1, 120) end
+			if #json > ConfigTransfer.maxJson then return nil, "Config is too large to share" end
+			return ConfigTransfer.prefix .. ConfigTransfer.base64Encode(json), nil, json
+		end
+		function ConfigTransfer.decode(text)
+			if type(text) ~= "string" or #text > ConfigTransfer.maxCode then return nil, "Config code is too large" end
+			text = text:gsub("^\239\187\191", ""):match("^%s*(.-)%s*$")
+			if text == "" then return nil, "Paste a config code or JSON first" end
+			if text:sub(1, #ConfigTransfer.prefix) == ConfigTransfer.prefix then
+				local err
+				text, err = ConfigTransfer.base64Decode(text:sub(#ConfigTransfer.prefix + 1):gsub("%s", ""))
+				if not text then return nil, err end
+			elseif text:sub(1, 1) ~= "{" then
+				return nil, "Use a MIKUCFG1 code or an exported JSON object (not a short ID/URL)"
+			end
+			if #text > ConfigTransfer.maxJson then return nil, "Config JSON is too large" end
+			local ok, data = pcall(function() return HttpService:JSONDecode(text) end)
+			if not ok then return nil, "Invalid config JSON" end
+			return ConfigTransfer.validate(data)
+		end
+	end
+
+	function Window:ExportConfig()
+		return ConfigTransfer.encode(Capture())
+	end
+	function Window:ImportConfig(text)
+		local data, err, ignored = ConfigTransfer.decode(text)
+		if not data then return false, err end
+		local restored, failed = Restore(data)
+		return failed == 0, string.format("Restored %d controls; skipped %d unknown; %d errors", restored, ignored, failed)
 	end
 
 	local function ReadConfig(n)
@@ -6231,6 +6373,119 @@ function Library:CreateWindow(opts)
 		right:AddButton({ Name = "Unload menu", Callback = function()
 			Library:Unload()
 		end })
+		local share = tab:AddSection("Share / import", "Left")
+		share:AddLabel({Name = "Copy your current settings, send the code."})
+		share:AddLabel({Name = "Paste another code below, then press Apply."})
+		local codeBox = share:AddTextbox({Name = "Config ID / JSON", Placeholder = "MIKUCFG1:... or JSON", Skip = true})
+		local fileBox = share:AddTextbox({Name = "Export / import file name", Default = "shared_config", Skip = true})
+		local status = share:AddLabel({Name = "Ready (portable code, no cloud server)"})
+		local function feedback(text)
+			status:Set(tostring(text), true)
+			self:Notify({Title = "Config sharing", Text = tostring(text), Duration = 6})
+		end
+		local function textOf(item)
+			local textbox = item.textbox
+			if textbox and textbox.Parent then return textbox.Text end
+			return item.v
+		end
+		local function fileName()
+			local name = tostring(textOf(fileBox) or ""):match("^%s*(.-)%s*$"):gsub("%.[Jj][Ss][Oo][Nn]$", "")
+			if #name == 0 or #name > 64 or not name:match("^[%w_%-]+$") then
+				return nil, "File name: use 1-64 Latin letters, digits, _ or -"
+			end
+			return name
+		end
+		local function fileApis()
+			local api = {}
+			for _, name in ipairs({"writefile", "readfile", "isfile", "isfolder", "makefolder"}) do
+				api[name] = getApi(name)
+				if type(api[name]) ~= "function" then return nil, "File API unavailable: " .. name .. "; use config codes instead" end
+			end
+			return api
+		end
+		share:AddButton({Name = "Copy config ID", Callback = function()
+			local code, err = self:ExportConfig()
+			if not code then feedback(err); return end
+			codeBox:Set(code, true)
+			local copied = false
+			for _, name in ipairs({"setclipboard", "toclipboard", "CopyToClipboard"}) do
+				local copy = getApi(name)
+				if type(copy) == "function" then
+					local ok, result = pcall(copy, code)
+					if ok and result ~= false then copied = true; break end
+				end
+			end
+			if copied then
+				feedback("Config ID copied (" .. #code .. " characters)")
+			else
+				pcall(function()
+					codeBox.textbox:CaptureFocus()
+					codeBox.textbox.CursorPosition, codeBox.textbox.SelectionStart = #code + 1, 1
+				end)
+				feedback("Clipboard unavailable; code is in the field. Select all and copy manually.")
+			end
+		end})
+		share:AddButton({Name = "Apply config ID / JSON", Callback = function()
+			local ok, message = self:ImportConfig(textOf(codeBox))
+			feedback((ok and "Applied: " or "Import: ") .. message)
+		end})
+		share:AddButton({Name = "Export current to JSON file", Callback = function()
+			local name, err = fileName()
+			if not name then feedback(err); return end
+			local api; api, err = fileApis()
+			if not api then feedback(err); return end
+			local code, json; code, err, json = self:ExportConfig()
+			if not code then feedback(err); return end
+			local dir = Folder .. "/exports"
+			local path = dir .. "/" .. name .. ".json"
+			local ok, result = pcall(function()
+				if not api.isfolder(Folder) then api.makefolder(Folder) end
+				if not api.isfolder(dir) then api.makefolder(dir) end
+				-- Never silently replace a shared or user-authored file.
+				local base, suffix = path, 1
+				while api.isfile(path) do
+					if suffix > 1000 then error("Too many export files with this name") end
+					path = base:gsub("%.json$", "_" .. suffix .. ".json")
+					suffix += 1
+				end
+				api.writefile(path, json)
+				if api.readfile(path) ~= json then error("Could not verify the exported file") end
+			end)
+			if ok then
+				fileBox:Set(path:match("([^/]+)%.json$"), true)
+				feedback("Saved in executor workspace: " .. path)
+			else feedback("Export failed: " .. tostring(result):sub(1, 160)) end
+		end})
+		share:AddButton({Name = "Import JSON file", Callback = function()
+			local name, err = fileName()
+			if not name then feedback(err); return end
+			local api; api, err = fileApis()
+			if not api then feedback(err); return end
+			local path = Folder .. "/exports/" .. name .. ".json"
+			local ok, text = pcall(function()
+				if not api.isfile(path) then error("File not found: " .. path) end
+				return api.readfile(path)
+			end)
+			if not ok then feedback("Import failed: " .. tostring(text):sub(1, 160)); return end
+			local applied, message = self:ImportConfig(text)
+			feedback((applied and "Applied file: " or "Import: ") .. message)
+		end})
+		share:AddButton({Name = "Save pasted code as preset", Callback = function()
+			local data, err = ConfigTransfer.decode(textOf(codeBox))
+			if not data then feedback(err); return end
+			local name = CleanName(textOf(nameBox))
+			if name == "" then feedback("Enter a Config name on the left first"); return end
+			if not FsReady() then feedback("File API unavailable; use Apply instead"); return end
+			local ok, result = pcall(function()
+				EnsureDirs()
+				if isfile(ConfigPath(name)) then error("Preset already exists; choose a new name") end
+				writefile(ConfigPath(name), HttpService:JSONEncode(data))
+			end)
+			if ok then RefreshList(name); feedback("Saved preset: " .. name .. "; press Load to apply")
+			else feedback("Save failed: " .. tostring(result):sub(1, 160)) end
+		end})
+		share:AddLabel({Name = "Files: executor workspace / BysterFX/exports"})
+		share:AddLabel({Name = "A code contains settings, not scripts or assets."})
 		RefreshList()
 		return tab
 	end
@@ -16821,6 +17076,10 @@ function api.report()
     out[#out + 1] = string.format("selection players=%d rejectedList=%d rejectedSameTeam=%d deadOrMissing=%d manual=%d hitboxFovDistanceOrWall=%d candidates=%d",
         aimSelectionStats.players or 0, aimSelectionStats.teamList or 0, aimSelectionStats.sameTeam or 0,
         aimSelectionStats.dead or 0, aimSelectionStats.manual or 0, aimSelectionStats.hitbox or 0, aimSelectionStats.candidates or 0)
+    out[#out + 1] = "selectedTeams=" .. table.concat(teamFilter.selection(config.targetTeams), " | ")
+    out[#out + 1] = "stateSelectedTeams=" .. table.concat(teamFilter.selection(state.targetTeams), " | ")
+    out[#out + 1] = string.format("localTeam=%s nativeTeam=%s neutral=%s",
+        tostring(teamNameForFilter(LP, LP and LP.Character)), tostring(LP and LP.Team), tostring(LP and LP.Neutral))
     for _, player in ipairs(Players:GetPlayers()) do
         if player ~= LP then
             local allowed, explicit = selectedTeamAllows(config.targetTeams, player, player.Character)
@@ -16828,6 +17087,9 @@ function api.report()
             local resolved,known,source=teamNameForFilter(player,player.Character)
             out[#out + 1] = string.format("team player=%s resolved=%s source=%s known=%s explicit=%s allowed=%s", player.Name,
                 resolved,tostring(source),tostring(known),tostring(explicit),tostring(not blocked))
+            out[#out + 1] = string.format("  nativeTeam=%s neutral=%s playerAttribute=%s characterAttribute=%s",
+                tostring(player.Team), tostring(player.Neutral), tostring(player:GetAttribute("Team")),
+                tostring(player.Character and player.Character:GetAttribute("Team")))
         end
     end
     out[#out + 1] = string.format("gunPayloads=%d redirected=%d shotsWithTarget=%d lastTarget=%s kick=%s guard=%d",
@@ -27458,7 +27720,7 @@ local function buildMenu()
     __mkTab("Skins", pageCosmetics, "Skins")
     __mkTab("Locked", pageLocked, "Locked")
     __mkTab("Settings", pageSettings, "Settings")
-    -- FlixUiLib built-in Config manager: native Configs tab (BysterFX/configs + autoload.txt)
+    -- Native Configs tab with explicit Save/Load and portable code/JSON sharing.
     W:AddConfigManager(pageSettings)
     __mkTab("Config", pageSettings, "About")
 
@@ -28589,7 +28851,7 @@ local function buildMenu()
         local secHelp = tabSettings:Section({ Name = "Controls", Side = "Right" })
         secHelp:Label({ Text = "RightShift — open / close the menu\nWatermark — drag the island to move it, hover to expand\nF7 — SCP HUD settings window (widgets / themes)\nSettings apply live for this session" })
         local secCfgNote = tabSettings:Section({ Name = "Configs", Side = "Right" })
-        secCfgNote:Label({ Text = "Presets live in the Configs tab on this page — create, save, load, delete." })
+        secCfgNote:Label({ Text = "Configs tab: Save/Load presets, Copy config ID, paste + Apply, or export/import JSON files." })
         local secFlix = tabSettings:Section({ Name = "FlixUiLib", Side = "Right" })
         setEls.flixWm = secFlix:Toggle({
             Name = "Flix watermark bar", Flag = "set_flix_wm", Value = false,
