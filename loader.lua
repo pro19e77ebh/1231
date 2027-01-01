@@ -715,7 +715,7 @@ label(discord,"Byster Hub Discord",72,10,240,24,16,text,bold)
 label(discord,"Join to get notified about script updates.",72,34,356,21,13,hex("DDD6F8"))
 
 local invite = box(discord,72,56,240,24,nil,nil,"TextBox")
-invite.Name, invite.Text = "InviteLink", "https://discord.gg/vpQdv3Bm"
+invite.Name, invite.Text = "InviteLink", "https://discord.gg/e4Gr5akS"
 invite.TextEditable, invite.ClearTextOnFocus = false,false
 invite.Font, invite.TextSize, invite.TextColor3 = medium,13,hex("B6BFFF")
 invite.TextXAlignment = Enum.TextXAlignment.Left
