@@ -412,7 +412,7 @@ local Config = {
     },
     aim = {
         targetTeams = {},
-        silent = false, fovPx = 200, showFov = false, wallCheck = true, teamCheck = true,
+        silent = false, fovPx = 200, showFov = false, wallCheck = true, wallbang = false, teamCheck = true,
         includeNPCs = false, raySpoof = true, indicator = true,
         targetPart = "Auto", hitChance = 100, headChance = 100, torsoChance = 100,
         rootChance = 100, maxDistance = 900, targetSCPs = false, autoReload = false,
@@ -2452,6 +2452,8 @@ local function bindToolConnections()
             local ok, c = pcall(function()
                 return obj.Activated:Connect(function()
                     lastToolActivateAt = clock()
+                    local wallbang = GENV.SCP_AIM_WALLBANG
+                    if wallbang then wallbang.noteShot(char, obj) end
                     onFire()
                 end)
             end)
@@ -2464,6 +2466,8 @@ local function bindToolConnections()
                 local ok2, c2 = pcall(function()
                     return obj.Activated:Connect(function()
                         lastToolActivateAt = clock()
+                        local wallbang = GENV.SCP_AIM_WALLBANG
+                        if wallbang then wallbang.noteShot(char, obj) end
                         onFire()
                     end)
                 end)
@@ -2517,6 +2521,14 @@ local function installHook()
     }
     local function wrapper(self, ...)
         local method = getmethod()
+        if method == "Raycast" then
+            local wallbang = GENV.SCP_AIM_WALLBANG
+            if wallbang then
+                local origin, direction, params = wallbang.prepare(self, ...)
+                if origin then return wallbang.cast(self, origin, direction, params) end
+            end
+            return oldNamecall(self, ...)
+        end
         if not interceptedMethods[method] then return oldNamecall(self, ...) end
         if method ~= "FireServer" and method ~= "ViewportPointToRay" and method ~= "ScreenPointToRay"
             and method ~= "Kick" and method ~= "AddItem" and self ~= Lighting and not isOurWorldFx(self) then
@@ -2611,6 +2623,7 @@ local function installHook()
     hookMetamethodFn = hookmm
     hookInstalled = true
     gunHookActive = true
+    GENV.SCP_WALLBANG_NAMECALL = true
 
     local indexWrapper = makeClosure(function(self, key)
         local entries = guards[self]
@@ -2659,6 +2672,7 @@ local function removeHook()
     end
     hookInstalled = false
     gunHookActive = false
+    GENV.SCP_WALLBANG_NAMECALL = nil
     oldNamecall, hookOldIndex, hookOldNewindex, hookMetamethodFn = nil, nil, nil, nil
     table.clear(guards)
 end
@@ -7879,6 +7893,7 @@ end
 -- Executor globals can live outside _G/getgenv on some clients.
 local DIRECT_API = {
     hookmetamethod = function() return hookmetamethod end,
+    hookfunction = function() return hookfunction end,
     firesignal = function() return firesignal end,
     getnamecallmethod = function() return getnamecallmethod end,
     checkcaller = function() return checkcaller end,
@@ -7943,6 +7958,7 @@ end
 env.SCP_AIM_REWRITE = nil
 env.SCP_AIM_RAY = nil
 env.SCP_AIM_CAM = nil
+env.SCP_AIM_WALLBANG = nil
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -7995,6 +8011,7 @@ local config = {
     maxDistance = 900,     -- studs
     teamCheck = true,
     wallCheck = true,
+    wallbang = false,
     includeNPCs = false,
     targetSCPs = false,
     targetPart = "Auto",
@@ -8061,7 +8078,7 @@ local UI_DEFAULTS = {
     menuNX = -1, menuNY = -1,
     palette = 1, motion = true, sparks = true, fps = true, watermark = true, zoom = 85,
     -- aim
-    silent = false, fovPx = 200, showFov = false, wallCheck = true, teamCheck = true,
+    silent = false, fovPx = 200, showFov = false, wallCheck = true, wallbang = false, teamCheck = true,
     includeNPCs = false, raySpoof = true, indicator = true,
     targetPart = "Auto", hitChance = 100, headChance = 100, torsoChance = 100,
     rootChance = 100, maxDistance = 900, targetSCPs = false,
@@ -8170,6 +8187,195 @@ local function wrap(fn)
     end
     return fn
 end
+
+-- Optimized oxi wallbang, scoped to this engine's selected target/aim plan.
+-- The existing FX __namecall owns colon calls; this optional function hook
+-- also covers weapon code that cached Workspace.Raycast directly.
+local wallbang = (function()
+    local wb = {
+        rawRaycast = workspace.Raycast, focused = true, redirects = 0,
+        -- Local ray-selection heuristics, not measured game/build constants.
+        nearOriginRadius = 120, pathRadius = 16, minAlignment = 0.70, maxSnapshotAge = 0.25,
+        snapshotBuffer = {}, paramsCache = {}, paramsNext = 1,
+        held = {}, heldCount = 0, shotUntil = 0,
+    }
+    local hookFn = resolveApi("hookfunction")
+    local function active()
+        return not stopped and enabled and config.wallbang == true and config.raySpoof ~= false
+    end
+    function wb.getParams(part, collisionGroup, respectCanCollide)
+        local cache = wb.paramsCache
+        if wb.paramsPart ~= part then
+            table.clear(cache)
+            wb.paramsPart, wb.paramsNext = part, 1
+        end
+        collisionGroup = collisionGroup or "Default"
+        respectCanCollide = respectCanCollide == true
+        for i = 1, #cache do
+            local entry = cache[i]
+            if entry.group == collisionGroup and entry.respect == respectCanCollide then return entry.params end
+        end
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Include
+        params.FilterDescendantsInstances = {part}
+        params.IgnoreWater = true
+        params.CollisionGroup = collisionGroup
+        params.RespectCanCollide = respectCanCollide
+        -- Never mutate a cached parameter object after returning it.
+        local index = wb.paramsNext
+        cache[index] = {group = collisionGroup, respect = respectCanCollide, params = params}
+        wb.paramsNext = index % 8 + 1
+        return params
+    end
+    function wb.cast(self, ...)
+        return (wb.original or wb.rawRaycast)(self, ...)
+    end
+    function wb.clear(resetInput)
+        wb.snapshot = nil
+        if resetInput then
+            table.clear(wb.held)
+            wb.heldCount, wb.shotUntil = 0, 0
+        end
+    end
+    function wb.noteShot(character, tool)
+        if active() and wb.focused and character == LP.Character and tool and tool.Parent == character then
+            wb.shotUntil = os.clock() + 0.50
+        end
+    end
+    function wb.update(target, plan, camera, tool)
+        wb.snapshot = nil
+        if not active() or not aimRayReady or not target or not plan or not plan.valid or not plan.clear
+            or plan.live ~= true or not camera or not tool then return end
+        local character, part = LP.Character, plan.part
+        if not character or tool.Parent ~= character or not target.character.Parent
+            or not part or not part.Parent or not part:IsDescendantOf(target.character)
+            or not target.humanoid or target.humanoid.Parent ~= target.character or target.humanoid.Health <= 0
+            or (target.player and target.player.Character ~= target.character) then return end
+        local snapshot = wb.snapshotBuffer
+        local root, humanoid = snapshot.localRoot, snapshot.localHumanoid
+        if snapshot.localCharacter ~= character or not root or root.Parent ~= character
+            or not humanoid or humanoid.Parent ~= character then
+            root = character:FindFirstChild("HumanoidRootPart")
+            humanoid = character:FindFirstChildOfClass("Humanoid")
+        end
+        if not root or not humanoid or humanoid.Health <= 0 then return end
+        snapshot.target, snapshot.plan, snapshot.partParent = target, plan, part.Parent
+        snapshot.localCharacter, snapshot.localRoot, snapshot.localHumanoid = character, root, humanoid
+        snapshot.camera, snapshot.cameraPosition, snapshot.rootPosition = camera, camera.CFrame.Position, root.Position
+        snapshot.tool, snapshot.updatedAt = tool, os.clock()
+        wb.snapshot = snapshot
+    end
+    local function finiteVector(value)
+        return typeof(value) == "Vector3" and value.X == value.X and value.Y == value.Y and value.Z == value.Z
+            and math.abs(value.X) < math.huge and math.abs(value.Y) < math.huge and math.abs(value.Z) < math.huge
+    end
+    -- Runs inside __namecall too: no nested Instance/Vector method calls.
+    function wb.prepare(self, origin, direction, rayParams)
+        if self ~= workspace or not active() or not wb.focused or not aimRayReady or config.hitChance <= 0
+            or not (wb.heldCount > 0 or os.clock() <= wb.shotUntil) or isCaller() then return nil end
+        local snapshot = wb.snapshot
+        local target, plan = currentTarget, aimRayCache
+        local now = os.clock()
+        if not snapshot or snapshot.target ~= target or snapshot.plan ~= plan or not plan
+            or plan.live ~= true or not plan.valid or not plan.clear or now > (plan.expiresAt or -1)
+            or now - snapshot.updatedAt > wb.maxSnapshotAge or LP.Character ~= snapshot.localCharacter
+            or snapshot.localRoot.Parent ~= snapshot.localCharacter
+            or snapshot.localHumanoid.Parent ~= snapshot.localCharacter or snapshot.localHumanoid.Health <= 0
+            or snapshot.tool.Parent ~= snapshot.localCharacter or workspace.CurrentCamera ~= snapshot.camera
+            or not target.character.Parent or not plan.part or not plan.part.Parent
+            or plan.part.Parent ~= snapshot.partParent or target.humanoid.Parent ~= target.character
+            or target.humanoid.Health <= 0
+            or (target.player and target.player.Character ~= target.character) then return nil end
+        local targetPosition = plan.pos
+        if not finiteVector(origin) or not finiteVector(direction) or not finiteVector(targetPosition)
+            or not finiteVector(snapshot.rootPosition) or not finiteVector(snapshot.cameraPosition)
+            or (rayParams ~= nil and typeof(rayParams) ~= "RaycastParams") then return nil end
+        local ox, oy, oz = origin.X, origin.Y, origin.Z
+        local root, camera = snapshot.rootPosition, snapshot.cameraPosition
+        local rx, ry, rz = ox - root.X, oy - root.Y, oz - root.Z
+        local cx, cy, cz = ox - camera.X, oy - camera.Y, oz - camera.Z
+        local tx, ty, tz = targetPosition.X - camera.X, targetPosition.Y - camera.Y, targetPosition.Z - camera.Z
+        local targetDistanceSq = tx * tx + ty * ty + tz * tz
+        if targetDistanceSq > config.maxDistance * config.maxDistance then return nil end
+        local nearRadiusSq = wb.nearOriginRadius * wb.nearOriginRadius
+        if rx * rx + ry * ry + rz * rz > nearRadiusSq and cx * cx + cy * cy + cz * cz > nearRadiusSq then
+            if targetDistanceSq <= 0.000001 then return nil end
+            local progress = (cx * tx + cy * ty + cz * tz) / targetDistanceSq
+            local px, py, pz = cx - tx * progress, cy - ty * progress, cz - tz * progress
+            if progress < 0 or progress > 1 or px * px + py * py + pz * pz > wb.pathRadius ^ 2 then return nil end
+        end
+        tx, ty, tz = targetPosition.X - ox, targetPosition.Y - oy, targetPosition.Z - oz
+        local dx, dy, dz = direction.X, direction.Y, direction.Z
+        local rayLengthSq, distanceSq = dx * dx + dy * dy + dz * dz, tx * tx + ty * ty + tz * tz
+        local alignment = dx * tx + dy * ty + dz * tz
+        if rayLengthSq <= 0.000001 or rayLengthSq == math.huge or distanceSq <= 0.000001
+            or distanceSq == math.huge or alignment < 0
+            or alignment * alignment < wb.minAlignment ^ 2 * rayLengthSq * distanceSq then return nil end
+        -- Hit chance/part chances are already applied by Miku's findTarget.
+        local params = wb.getParams(plan.part, rayParams and rayParams.CollisionGroup,
+            rayParams and rayParams.RespectCanCollide)
+        wb.redirects += 1
+        local scale = math.sqrt(rayLengthSq / distanceSq)
+        return origin, Vector3.new(tx * scale, ty * scale, tz * scale), params
+    end
+    function wb.install()
+        if not active() then return end
+        if not wb.original and type(hookFn) == "function" and not wb.installAttempted then
+            wb.installAttempted = true
+            local previous
+            local wrapped = wrap(function(self, ...)
+                local origin, direction, params = wb.prepare(self, ...)
+                if origin then return previous(self, origin, direction, params) end
+                return previous(self, ...)
+            end)
+            local ok, result = pcall(hookFn, wb.rawRaycast, wrapped)
+            if ok and type(result) == "function" then
+                previous, wb.original, wb.hook = result, result, wrapped
+            else
+                wb.installError = tostring(result)
+            end
+        end
+        if not wb.original and not env.SCP_WALLBANG_NAMECALL and not wb.warned then
+            wb.warned = true
+            add("WALLBANG", "No Raycast hook available; inspect the silent aim report.", true)
+        end
+    end
+    function wb.stop()
+        wb.clear(true)
+        if wb.original and type(hookFn) == "function" then
+            local ok, err = pcall(hookFn, wb.rawRaycast, wb.original)
+            if ok then wb.original, wb.hook = nil, nil else wb.installError = tostring(err) end
+        end
+        table.clear(wb.snapshotBuffer)
+        table.clear(wb.paramsCache)
+        wb.paramsPart = nil
+        if env.SCP_AIM_WALLBANG == wb then env.SCP_AIM_WALLBANG = nil end
+    end
+    local function fireInput(input)
+        return input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch or input.KeyCode == Enum.KeyCode.ButtonR2
+    end
+    trackConn(UserInputService.InputBegan:Connect(function(input, processed)
+        if processed or not active() or not wb.focused or UserInputService:GetFocusedTextBox() then return end
+        if fireInput(input) and not wb.held[input] then
+            wb.held[input], wb.heldCount = true, wb.heldCount + 1
+            wb.shotUntil = os.clock() + 0.50
+        end
+    end))
+    trackConn(UserInputService.InputEnded:Connect(function(input)
+        if wb.held[input] then
+            wb.held[input], wb.heldCount = nil, math.max(0, wb.heldCount - 1)
+            if wb.focused then wb.shotUntil = os.clock() + 0.50 end
+        end
+    end))
+    trackConn(UserInputService.WindowFocusReleased:Connect(function()
+        wb.focused = false
+        wb.clear(true)
+    end))
+    trackConn(UserInputService.WindowFocused:Connect(function() wb.focused = true end))
+    env.SCP_AIM_WALLBANG = wb
+    return wb
+end)()
 
 local function fmtArgs(...)
     local n = select("#", ...)
@@ -8283,7 +8489,7 @@ local function partScore(part, targetChar, center, camPos, fovSq, maxDistSq)
     if not part or not part:IsA("BasePart") then return nil, nil end
     local diff = camPos - part.Position
     if diff:Dot(diff) > maxDistSq then return nil, nil end
-    local useWall = config.wallCheck
+    local useWall = config.wallCheck and not (config.wallbang and config.raySpoof ~= false)
     local hitPoint
     if useWall then
         hitPoint = getVisibleHitPoint(part, targetChar)
@@ -8459,16 +8665,27 @@ local function computeAimRay(target)
     local dist = delta.Magnitude
     if dist < 1 then return nil end
     local dir = delta / dist
-    local params = RaycastParams.new()
-    pcall(function() params.FilterType = Enum.RaycastFilterType.Exclude end)
-    local filter = {}
+    local throughWalls = config.wallbang == true and config.raySpoof ~= false
+    local params
     local lc = LP and LP.Character
-    if lc then filter[#filter + 1] = lc end
-    params.FilterDescendantsInstances = filter
-    params.IgnoreWater = true
+    if throughWalls then
+        params = wallbang.getParams(part)
+    else
+        params = RaycastParams.new()
+        pcall(function() params.FilterType = Enum.RaycastFilterType.Exclude end)
+        local filter = {}
+        if lc then filter[#filter + 1] = lc end
+        params.FilterDescendantsInstances = filter
+        params.IgnoreWater = true
+    end
     local aimPos, hitPart = center, part
     local validHit = false
-    local hit = workspace:Raycast(camPos, dir * (dist + 3), params)
+    local hit
+    if throughWalls then
+        hit = wallbang.cast(workspace, camPos, dir * (dist + 3), params)
+    else
+        hit = workspace:Raycast(camPos, dir * (dist + 3), params)
+    end
     if hit and hit.Instance then
         local inst = hit.Instance
         -- only real body hitboxes are accepted as hit targets by the gun check
@@ -8480,7 +8697,7 @@ local function computeAimRay(target)
     end
     -- Server gun checks run from the character, not the third-person camera.
     local clear = true
-    if lc then
+    if lc and not throughWalls then
         local origin = camPos
         local head = lc:FindFirstChild("Head")
         local hrp = lc:FindFirstChild("HumanoidRootPart")
@@ -15963,10 +16180,12 @@ end)()
 
 applyState = function()
     -- aim
+    local wasWallbang, wasRaySpoof = config.wallbang == true, config.raySpoof ~= false
     if setSilent then setSilent(state.silent == true, true) end
     config.fovPx = math.clamp(tonumber(state.fovPx) or 200, 10, 2000)
     config.showFov = state.showFov and true or false
     config.wallCheck = state.wallCheck ~= false
+    config.wallbang = state.wallbang == true
     config.teamCheck = state.teamCheck and true or false
     config.targetTeams = type(state.targetTeams) == "table" and table.clone(state.targetTeams) or {}
     config.includeNPCs = state.includeNPCs and true or false
@@ -15979,6 +16198,16 @@ applyState = function()
     config.maxDistance = math.clamp(tonumber(state.maxDistance) or 900, 50, 2000)
     config.autoReload = state.autoReload and true or false
     config.raySpoof = state.raySpoof ~= false
+    if wasWallbang ~= config.wallbang or wasRaySpoof ~= config.raySpoof then
+        aimMotion.clear()
+        aimRayCache, aimRayReady, spoofRay, camRef = nil, false, nil, nil
+        env.SCP_AIM_RAY, env.SCP_AIM_CAM = nil, nil
+    end
+    if enabled and config.wallbang and config.raySpoof then
+        wallbang.install()
+    elseif wasWallbang then
+        wallbang.clear(true)
+    end
     config.indicator = state.indicator ~= false
     if marker then marker.Color = SAKURA.accent end
     if fovRing then fovRing.Color = SAKURA.accent end
@@ -16258,6 +16487,7 @@ renderConn = RunService.RenderStepped:Connect(function(dt)
     if menuTick then pcall(menuTick, dt) end
     if not enabled then
         aimMotion.clear()
+        wallbang.clear(true)
         currentTarget = nil
         aimRayCache = nil
         aimRayReady = false
@@ -16272,11 +16502,12 @@ renderConn = RunService.RenderStepped:Connect(function(dt)
         npcCacheAt = os.clock()
         pcall(refreshNPCs)
     end
-    local toolEquipped = false
+    local toolEquipped, equippedTool = false, nil
     local lcNow = LP and LP.Character
     if lcNow then
         local okT, toolNow = pcall(function() return lcNow:FindFirstChildOfClass("Tool") end)
         toolEquipped = okT and toolNow ~= nil
+        equippedTool = okT and toolNow or nil
     end
     local ok, target = pcall(findTarget)
     if not ok then aimSelectionStats.error = tostring(target) end
@@ -16299,6 +16530,7 @@ renderConn = RunService.RenderStepped:Connect(function(dt)
         end
     end
     if not aimRayReady then aimMotion.clear() end
+    wallbang.update(currentTarget, aimRayCache, workspace.CurrentCamera, equippedTool)
     env.SCP_AIM_RAY = spoofRay
     env.SCP_AIM_CAM = camRef
     updateIndicator(currentTarget)
@@ -16330,12 +16562,14 @@ setSilent = function(on, doLog)
     if on == enabled then return on end
     if on then
         enabled = true
+        wallbang.install()
         if doLog then
             add("STATE", string.format("silent aim ON fovPx=%d radiusPx=%.0f", config.fovPx, fovRadiusPx()), true)
         end
     else
         enabled = false
         aimMotion.clear()
+        wallbang.clear(true)
         currentTarget = nil
         aimRayCache = nil
         aimRayReady = false
@@ -16550,6 +16784,8 @@ function api.stats()
     return {
         gunPayloads = gunPayloads,
         redirected = redirected,
+        wallbang = config.wallbang,
+        wallbangRedirects = wallbang.redirects,
         shotsWithTarget = shotsWithTarget,
         lastTarget = lastTargetName,
         enabled = enabled,
@@ -16578,6 +16814,10 @@ function api.report()
         tostring(aimRayCache and aimRayCache.valid), tostring(aimRayCache and aimRayCache.clear),
         tostring(aimRayCache and aimRayCache.live), aimRayCache and (aimRayCache.expiresAt or 0) - os.clock() or 0,
         tostring(aimSelectionStats.error))
+    out[#out + 1] = string.format("wallbang=%s raySpoof=%s namecall=%s directHook=%s redirects=%d snapshot=%s focused=%s installError=%s",
+        tostring(config.wallbang), tostring(config.raySpoof), tostring(env.SCP_WALLBANG_NAMECALL == true),
+        tostring(wallbang.original ~= nil), wallbang.redirects, tostring(wallbang.snapshot ~= nil),
+        tostring(wallbang.focused), tostring(wallbang.installError))
     out[#out + 1] = string.format("selection players=%d rejectedList=%d rejectedSameTeam=%d deadOrMissing=%d manual=%d hitboxFovDistanceOrWall=%d candidates=%d",
         aimSelectionStats.players or 0, aimSelectionStats.teamList or 0, aimSelectionStats.sameTeam or 0,
         aimSelectionStats.dead or 0, aimSelectionStats.manual or 0, aimSelectionStats.hitbox or 0, aimSelectionStats.candidates or 0)
@@ -16608,6 +16848,7 @@ function api.stop()
     if stopped then return end
     stopped = true
     aimMotion.clear()
+    wallbang.stop()
     RunService:UnbindFromRenderStep(espBindName)
     enabled = false
     currentTarget = nil
@@ -17411,6 +17652,7 @@ local function engineApply()
     st.fovPx = a.fovPx
     st.showFov = a.showFov == true
     st.wallCheck = a.wallCheck ~= false
+    st.wallbang = a.wallbang == true
     st.teamCheck = a.teamCheck == true
     st.targetTeams = type(a.targetTeams) == "table" and table.clone(a.targetTeams) or {}
     st.includeNPCs = a.includeNPCs == true
@@ -28482,6 +28724,8 @@ local function buildMenu()
         aimToggle("Silent aim", "aim_silent", "silent")
         aimToggle("Show FOV ring", "aim_showfov", "showFov")
         aimToggle("Wall check", "aim_wallcheck", "wallCheck")
+        aimToggle("Shoot through walls", "aim_wallbang", "wallbang")
+        secAim:Label({Text = "Shoot through walls requires Silent aim + exact aim.\nOverrides Wall check only while enabled; server validation is unchanged."})
         aimToggle("Team check", "aim_teamcheck", "teamCheck")
         addTeamPicker(secAim, Config.aim, "targetTeams", "aim_targetteams")
         aimToggle("Include NPCs", "aim_npcs", "includeNPCs")
