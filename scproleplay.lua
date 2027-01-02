@@ -1,7 +1,7 @@
 
 --!nocheck
 --!nolint
-local VERSION = "2.7.8"
+local VERSION = "2.8.1"
 
 --==============================================================
 -- executor API + safe file API fallbacks (used by the embedded menu)
@@ -421,12 +421,16 @@ local Config = {
         rootChance = 100, maxDistance = 900, targetSCPs = false, autoReload = false,
         fireRateMult = 1,
         noSpread = false, fastReloadMult = 1,
+        fireWithoutAiming = false, sprintFiring = false,
+        knifeAura = false, knifeRadius = 7, knifeInterval = 0.6,
+        knifeTeamCheck = true, knifeWallCheck = true, knifeAutoEquip = false, knifeFaceTarget = true,
     },
     movement = {
         speedOn = false, speed = 44, noclip = false, antiAfk = false, spoof = false,
         speedHack = false, speedMult = 15, antiSlowdown = false,
         fly = false, flySpeed = 35,
         fling = false, flingV2 = false, flingPower = 300, flingRadius = 7,
+        flingAll = false, flingAllLoop = false,
     },
     esp = {
         espTeams = {},
@@ -446,6 +450,7 @@ local Config = {
         armorTextureOn = false, armorTextureId = "", armorColorOn = false, armorColor = "Pink", armorSkinOn = false, armorSkin = "Cyber Circuit",
         antiNameTag = false, fallReducer = false,
         autoBuy = false, autoBuyItem = "M9", autoHatch = false,
+        autoFarmXP = false,
         interactHack = false, interactPrompt = false,
     },
     cosmetics = {
@@ -2459,8 +2464,9 @@ diag.fireRate = (function()
         -- Based on the supplied 4C0F8FB0 capture, not on historical upvalue indices.
         -- No hooks, upvalue setters, remote payloads, decompile, loaders or anti-check bypass.
         local VERSION, GLOBAL = "0.1.6", "SCPWeaponLab2905"
-        if game.PlaceId ~= 5041144419 or game.GameId ~= 1742264997 or game.PlaceVersion ~= 2905 then
-            warn("[SCPWeaponLab] Only the observed place/universe/build 2905 is accepted.")
+        -- Trial compatibility only: Controller signatures still come from build 2905.
+        if game.PlaceId ~= 5041144419 or game.GameId ~= 1742264997 or game.PlaceVersion ~= 2906 then
+            warn("[SCPWeaponLab] Requires build 2906 (trial; Controller compatibility unverified).")
             return
         end
         local env = getfenv()
@@ -3144,6 +3150,8 @@ diag.fireRate = (function()
     local public = {}
     local lab, heartbeat, attempted, fault
     local selected, generation, nextTick = 1, 0, 0
+    local hipFire, sprintFire = false, false
+    local function requested() return selected > 1 or hipFire or sprintFire end
     local busy, dead = false, false
     local phase, reason = "off", "1x: original fire rate."
     local function notify()
@@ -3171,7 +3179,7 @@ diag.fireRate = (function()
         return character, controller, tool
     end
     local function work(token)
-        if dead or selected == 1 or token ~= generation then return end
+        if dead or not requested() or token ~= generation then return end
         -- Never compete for TBS leases with a separately running user lab.
         if rawget(GENV, "SCPWeaponLab2905") ~= nil then
             release(); attempted = nil
@@ -3196,7 +3204,7 @@ diag.fireRate = (function()
             lab = createLab()
             if not lab then
                 attempted = {character = character, controller = controller, tool = tool}
-                fault, phase, reason = true, "blocked", "SCP: Roleplay build 2905 is required."
+                fault, phase, reason = true, "blocked", "SCP: Roleplay build 2906 is required (trial compatibility)."
                 return
             end
         end
@@ -3226,11 +3234,18 @@ diag.fireRate = (function()
             if not ok then phase, reason = "blocked", tostring(why); return end
         end
         status = current.Status()
-        if not status.riskArmed then
+        if selected > 1 and not status.riskArmed then
             local ok, why = current.ArmRisk(true) -- Explicit slider >1 is the opt-in.
             if not ok then phase, reason = "waiting", tostring(why); return end
         end
         if dead or token ~= generation or lab ~= current then return end
+        for name, value in pairs({fireWithoutAiming = hipFire, sprintFiring = sprintFire}) do
+            if status.options[name] ~= value then
+                local ok, why = current.Set(name, value)
+                if dead or token ~= generation or lab ~= current then return end
+                if not ok then phase, reason = "waiting", tostring(why); return end
+            end
+        end
         if status.options.fireRateMult ~= selected or not status.engineActive then
             local ok, why = current.Set("fireRateMult", selected)
             if dead or token ~= generation or lab ~= current then return end
@@ -3254,29 +3269,34 @@ diag.fireRate = (function()
             reason = tostring(status.tool) .. ": selected-table TBS changed; firing/server unverified."
             if status.fireRate.limited then reason ..= " " .. status.fireRate.limitReason end
         else
-            phase, reason = "waiting", status.waitingReason ~= "" and status.waitingReason or "Waiting for a validated weapon frame."
+            if status.contextOK and (hipFire or sprintFire) and status.engineActive then
+                phase, reason = "active", "Native held-fire enabled; fresh left click required. Ammo, reload and game checks remain."
+            else
+                phase, reason = "waiting", status.waitingReason ~= "" and status.waitingReason or "Waiting for a validated weapon frame."
+            end
         end
     end
-    public.Set = function(value)
+    public.Set = function(value, updateFireOptions)
         if dead then return false, "Unloaded." end
         if type(value) ~= "number" or value ~= value or value < 1 or value > 3 then
             return false, "Finite multiplier 1..3 required."
         end
-        if value == selected then return true end -- Duplicate UI callbacks must not cancel a yielding bind.
+        if value == selected and not updateFireOptions then return true end -- Duplicate UI callbacks must not cancel a yielding bind.
         selected, generation, nextTick = value, generation + 1, 0
         Config.aim.fireRateMult = value
         -- Executor inspection can yield even inside Set. Invalidate that whole
         -- private instance so an older continuation cannot install a stale rate.
         local refused = lab and lab.Status().fireRate.refusal ~= ""
         if busy or fault == "rate-refused" or refused then release(); attempted, fault = nil, nil end
-        if value == 1 then
+        if not requested() then
             disconnect(); release(); attempted, fault = nil, nil
             phase, reason = "off", "1x: original fire rate."
         else
             phase, reason = "waiting", "Automatic weapon binding requested."
+            if lab and value == 1 then lab.Set("fireRateMult", 1); lab.ArmRisk(false) end
             if not heartbeat then
                 heartbeat = RunService.Heartbeat:Connect(function()
-                    if dead or busy or selected == 1 or clock() < nextTick then return end
+                    if dead or busy or not requested() or clock() < nextTick then return end
                     nextTick, busy = clock() + 0.25, true
                     local token = generation
                     local ok, err = pcall(work, token)
@@ -3294,17 +3314,30 @@ diag.fireRate = (function()
         notify()
         return true
     end
+    public.SetFireOption = function(name, value)
+        if dead then return false, "Unloaded." end
+        if (name ~= "fireWithoutAiming" and name ~= "sprintFiring") or type(value) ~= "boolean" then
+            return false, "Supported firing option and boolean required."
+        end
+        local old = name == "fireWithoutAiming" and hipFire or name == "sprintFiring" and sprintFire
+        if value == old then return true end
+        if name == "fireWithoutAiming" then hipFire = value else sprintFire = value end
+        Config.aim[name] = value
+        if lab and not busy then lab.Set(name, value) end
+        return public.Set(selected, true)
+    end
     public.Retry = function()
         if dead then return false, "Unloaded." end
         generation, attempted, fault, nextTick = generation + 1, nil, nil, 0
         release()
-        phase, reason = selected == 1 and "off" or "waiting", "Retry requested; 1x remains OFF."
+        phase, reason = requested() and "waiting" or "off", "Retry requested; 1x leaves the original fire rate."
         notify()
         return true
     end
     public.Status = function()
         return {selected = selected, phase = phase, reason = reason, busy = busy, policy = "captured-client-cap",
-            enabled = selected > 1 and not dead, unloaded = dead, lab = lab and lab.Status() or nil}
+            enabled = requested() and not dead, fireWithoutAiming = hipFire, sprintFiring = sprintFire,
+            unloaded = dead, lab = lab and lab.Status() or nil}
     end
     public.Text = function()
         local state = public.Status()
@@ -3323,8 +3356,9 @@ diag.fireRate = (function()
     end
     public.Stop = function()
         if dead then return end
-        dead, selected, generation = true, 1, generation + 1
+        dead, selected, hipFire, sprintFire, generation = true, 1, false, false, generation + 1
         Config.aim.fireRateMult = 1
+        Config.aim.fireWithoutAiming, Config.aim.sprintFiring = false, false
         disconnect(); release()
         phase, reason = "off", "Unloaded; original values restored where unchanged by another writer."
         notify(); public.OnChange = nil
@@ -3341,7 +3375,8 @@ diag.weaponExtras = (function()
     local spread, reload
     local stopped = false
     local function prerequisites()
-        assert(game.PlaceId == 5041144419 and game.PlaceVersion == 2905, "Unsupported place/build (requires 2905)")
+        -- Trial compatibility only; existing build-2905 line checks are unchanged.
+        assert(game.PlaceId == 5041144419 and game.PlaceVersion == 2906, "Unsupported place/build (requires 2906; trial compatibility)")
         local hook = globals.hookfunction or env.hookfunction
         assert(type(hook) == "function" and debug and type(debug.info) == "function", "Requires hookfunction and debug.info")
         local scripts = LP:FindFirstChild("PlayerScripts")
@@ -3550,8 +3585,24 @@ local function installHook()
         if method == "Raycast" then
             local wallbang = GENV.SCP_AIM_WALLBANG
             if wallbang then
+                wallbang.rays = (wallbang.rays or 0) + 1
                 local origin, direction, params = wallbang.prepare(self, ...)
-                if origin then return wallbang.cast(self, origin, direction, params) end
+                if origin then
+                    local args = table.pack(...)
+                    args[1], args[2], args[3] = origin, direction, params
+                    -- Same forwarding path as standalone: preserve __namecall
+                    -- semantics instead of calling the raw Raycast function.
+                    local result = oldNamecall(self, table.unpack(args, 1, math.max(3, args.n)))
+                    if wallbang.recordHit then wallbang.recordHit(result) end
+                    if wallbang.observeRay then wallbang.observeRay(direction, result, true) end
+                    return result
+                end
+            end
+            if wallbang and wallbang.observeRay then
+                local _, direction = ...
+                local result = oldNamecall(self, ...)
+                wallbang.observeRay(direction, result, false)
+                return result
             end
             return oldNamecall(self, ...)
         end
@@ -3594,6 +3645,14 @@ local function installHook()
                 local item = ...
                 if isOurWorldFx(item) then return nil end
             elseif method == "ViewportPointToRay" or method == "ScreenPointToRay" then
+                local wallbang = GENV.SCP_AIM_WALLBANG
+                if wallbang and wallbang.rayOnly and wallbang.rayOnly() then
+                    local ray = wallbang.cameraRay(self, ...)
+                    if ray then return ray end
+                    -- Do not fall back to the ordinary, always-published silent
+                    -- ray when the wallbang firing/lifecycle guard rejects it.
+                    return oldNamecall(self, ...)
+                end
                 -- Silent aim: hand the game's own gun code a ray toward the
                 -- target part. Camera CFrame is never changed.
                 local spoofRay = GENV.SCP_AIM_RAY
@@ -3624,6 +3683,8 @@ local function installHook()
                         local argCount = select("#", ...)
                         local newPayload, newPart = rewrite(payload, muzzle, hitPart, payloadIndex, argCount)
                         if newPayload ~= nil then
+                            local wb = GENV.SCP_AIM_WALLBANG
+                            if wb and wb.observeGun then wb.observeGun(payload, hitPart, payloadIndex, argCount, true) end
                             local args = table.pack(...)
                             args[payloadIndex] = newPayload
                             if newPart ~= nil then
@@ -3636,6 +3697,8 @@ local function installHook()
                             return oldNamecall(self, table.unpack(args, 1, argCount))
                         end
                     end
+                    local wb = GENV.SCP_AIM_WALLBANG
+                    if wb and wb.observeGun then wb.observeGun(payload, hitPart, payloadIndex, select("#", ...), false) end
                     enqueueShot(payload, muzzle, hitPart)
                 end
             end
@@ -9466,20 +9529,94 @@ local function wrap(fn)
     return fn
 end
 
--- Optimized oxi wallbang, scoped to this engine's selected target/aim plan.
--- The existing FX __namecall owns colon calls; this optional function hook
--- also covers weapon code that cached Workspace.Raycast directly.
+-- Ray-only wallbang (STW_2906_test ray approach), scoped to Miku's aim plan.
+-- Never pairs a native hit with a rewritten network payload.
+-- Namecall only, like standalone. Cached direct Raycast calls are untouched.
 local wallbang = (function()
     local wb = {
         rawRaycast = workspace.Raycast, focused = true, redirects = 0,
+        rays = 0, nativeHits = 0, cameraRays = 0,
+        rejects = {}, gunRequests = 0, rewrittenRequests = 0, keptRequests = 0,
+        diagnosticAt = 0, reportedRequests = 0, reportedRedirects = 0, lastGate = "not checked",
+        rayKinds = {}, rayTraceCounts = {}, timeoutRequests = 0, hitRequests = 0,
         -- Local ray-selection heuristics, not measured game/build constants.
-        nearOriginRadius = 120, pathRadius = 16, minAlignment = 0.70, maxSnapshotAge = 0.25,
+        nearOriginRadius = 120, minAlignment = 0.90, maxSnapshotAge = 0.15,
         snapshotBuffer = {}, paramsCache = {}, paramsNext = 1,
         held = {}, heldCount = 0, shotUntil = 0,
     }
-    local hookFn = resolveApi("hookfunction")
     local function active()
         return not stopped and enabled and config.wallbang == true and config.raySpoof ~= false
+    end
+    function wb.rayOnly() return config.wallbang == true end
+    local function reject(reason)
+        wb.lastGate = reason
+        wb.rejects[reason] = (wb.rejects[reason] or 0) + 1
+        return nil
+    end
+    function wb.observeGun(payload, hitPart, payloadIndex, argCount, rewritten)
+        -- Observe only; never change/copy the game's arguments here.
+        wb.gunRequests += 1
+        if argCount == 1 then wb.timeoutRequests += 1
+        elseif typeof(hitPart) == "Instance" then wb.hitRequests += 1 end
+        if rewritten then wb.rewrittenRequests += 1 else wb.keptRequests += 1 end
+        wb.lastRequest = {wallbang = config.wallbang == true, rewritten = rewritten,
+            payloadIndex = payloadIndex, argCount = argCount, hitPart = hitPart,
+            selectedPart = aimRayCache and aimRayCache.part,
+            selectedName = currentTarget and currentTarget.name or "none"}
+    end
+    function wb.observeRay(direction, result, redirected)
+        if isCaller() or not active() or typeof(direction) ~= "Vector3" then return end
+        local length = direction.Magnitude
+        if length ~= length or length == math.huge then return end
+        local key = (length <= 10 and "short" or "long") .. (redirected and ":redirected" or ":original")
+            .. (result and ":hit" or ":miss")
+        wb.rayKinds[key] = (wb.rayKinds[key] or 0) + 1
+        local count = wb.rayTraceCounts[key] or 0
+        if count >= 2 then return end
+        wb.rayTraceCounts[key] = count + 1
+        -- Called AFTER forwarding; inspect call sites without issuing namecalls.
+        local stack = {}
+        if debug and type(debug.info) == "function" then
+            for level = 3, 6 do
+                local ok, source, line, name = pcall(debug.info, level, "sln")
+                if ok and source then stack[#stack + 1] = tostring(source) .. ":" .. tostring(line) .. ":" .. tostring(name) end
+            end
+        end
+        queueLog("RAYTRACE", string.format("localOnly=true kind=%s length=%.3f result=%s selected=%s gate=%s caller=%s",
+            key, length, tostring(result and result.Instance), tostring(aimRayCache and aimRayCache.part),
+            wb.lastGate, table.concat(stack, " <- ")), false)
+    end
+    function wb.diagnostic(force)
+        local now = os.clock()
+        if not force and (now - wb.diagnosticAt < 3
+            or (wb.reportedRequests == wb.gunRequests and wb.reportedRedirects == wb.redirects)) then return end
+        wb.diagnosticAt, wb.reportedRequests, wb.reportedRedirects = now, wb.gunRequests, wb.redirects
+        local snapshot, request = wb.snapshot, wb.lastRequest
+        local reasons = {}
+        for reason, count in pairs(wb.rejects) do reasons[#reasons + 1] = reason .. "=" .. count end
+        table.sort(reasons)
+        local line = string.format("revision=ray-diag-3 silent=%s wallbang=%s exact=%s namecall=%s target=%s part=%s tool=%s held=%d focused=%s gate=%s rays=%d redirects=%d nativeHits=%d cameraRays=%d requests=%d kept=%d rewritten=%d",
+            tostring(enabled), tostring(config.wallbang), tostring(config.raySpoof), tostring(env.SCP_WALLBANG_NAMECALL == true),
+            tostring(currentTarget and currentTarget.name), tostring(aimRayCache and aimRayCache.partName),
+            tostring(snapshot and snapshot.tool and snapshot.tool.Name), wb.heldCount, tostring(wb.focused), wb.lastGate,
+            wb.rays, wb.redirects, wb.nativeHits, wb.cameraRays, wb.gunRequests, wb.keptRequests, wb.rewrittenRequests)
+        if request then
+            line ..= string.format(" lastRequest:wallbang=%s rewritten=%s args=%d payloadIndex=%d hitMatchesSelected=%s target=%s",
+                tostring(request.wallbang), tostring(request.rewritten), request.argCount, request.payloadIndex,
+                tostring(request.hitPart ~= nil and request.hitPart == request.selectedPart), request.selectedName)
+        end
+        queueLog("RAYDIAG", line, false)
+        queueLog("RAYDIAG", "localOnly=true rejects=" .. table.concat(reasons, "; ")
+            .. " targetPart=" .. tostring(config.targetPart) .. " hitChance=" .. tostring(config.hitChance)
+            .. " head/torso/root=" .. tostring(config.headChance) .. "/" .. tostring(config.torsoChance) .. "/" .. tostring(config.rootChance), false)
+        local kinds = {}
+        for key, count in pairs(wb.rayKinds) do kinds[#kinds + 1] = key .. "=" .. count end
+        table.sort(kinds)
+        queueLog("RAYDIAG", "revision=ray-trace-4 timeoutRequests=" .. wb.timeoutRequests .. " typedHitRequests=" .. wb.hitRequests
+            .. " raysByKind=" .. table.concat(kinds, "; "), false)
+        queueLog("RAYDIAG", "revision=ray-preview-5 projectilePlan=" .. tostring(aimRayReady)
+            .. " cameraPreview=" .. tostring(aimRayCache and aimRayCache.cameraValid)
+            .. " localOnly=true serverAcceptance=unknown", false)
     end
     function wb.getParams(part, collisionGroup, respectCanCollide)
         local cache = wb.paramsCache
@@ -9506,7 +9643,8 @@ local wallbang = (function()
         return params
     end
     function wb.cast(self, ...)
-        return (wb.original or wb.rawRaycast)(self, ...)
+        -- Internal preview query only; game namecalls forward via oldNamecall.
+        return wb.rawRaycast(self, ...)
     end
     function wb.clear(resetInput)
         wb.snapshot = nil
@@ -9517,7 +9655,7 @@ local wallbang = (function()
     end
     function wb.noteShot(character, tool)
         if active() and wb.focused and character == LP.Character and tool and tool.Parent == character then
-            wb.shotUntil = os.clock() + 0.50
+            wb.shotUntil = os.clock() + 0.25
         end
     end
     function wb.update(target, plan, camera, tool)
@@ -9548,82 +9686,89 @@ local wallbang = (function()
             and math.abs(value.X) < math.huge and math.abs(value.Y) < math.huge and math.abs(value.Z) < math.huge
     end
     -- Runs inside __namecall too: no nested Instance/Vector method calls.
-    function wb.prepare(self, origin, direction, rayParams)
-        if self ~= workspace or not active() or not wb.focused or not aimRayReady or config.hitChance <= 0
-            or not (wb.heldCount > 0 or os.clock() <= wb.shotUntil) or isCaller() then return nil end
+    function wb.ready()
+        if isCaller() then return nil end
+        if not active() then return reject("inactive") end
+        if not wb.focused then return reject("unfocused") end
+        if not aimRayReady or config.hitChance <= 0 then return reject("noAimPlan") end
+        if not (wb.heldCount > 0 or os.clock() <= wb.shotUntil) then return reject("notFiring") end
         local snapshot = wb.snapshot
         local target, plan = currentTarget, aimRayCache
         local now = os.clock()
-        if not snapshot or snapshot.target ~= target or snapshot.plan ~= plan or not plan
-            or plan.live ~= true or not plan.valid or not plan.clear or now > (plan.expiresAt or -1)
-            or now - snapshot.updatedAt > wb.maxSnapshotAge or LP.Character ~= snapshot.localCharacter
+        if not snapshot or snapshot.target ~= target or snapshot.plan ~= plan or not plan then return reject("snapshotMismatch") end
+        if plan.live ~= true or not plan.valid or not plan.clear or now > (plan.expiresAt or -1)
+            or now - snapshot.updatedAt > wb.maxSnapshotAge then return reject("expiredPlan") end
+        if LP.Character ~= snapshot.localCharacter
             or snapshot.localRoot.Parent ~= snapshot.localCharacter
             or snapshot.localHumanoid.Parent ~= snapshot.localCharacter or snapshot.localHumanoid.Health <= 0
             or snapshot.tool.Parent ~= snapshot.localCharacter or workspace.CurrentCamera ~= snapshot.camera
             or not target.character.Parent or not plan.part or not plan.part.Parent
             or plan.part.Parent ~= snapshot.partParent or target.humanoid.Parent ~= target.character
             or target.humanoid.Health <= 0
-            or (target.player and target.player.Character ~= target.character) then return nil end
-        local targetPosition = plan.pos
+            or (target.player and target.player.Character ~= target.character) then return reject("lifecycle") end
+        wb.lastGate = "ready"
+        return snapshot
+    end
+    function wb.cameraRay(self, x, y, depth)
+        local snapshot = wb.ready()
+        if not snapshot or self ~= snapshot.camera then return nil end
+        -- Standalone keeps projectile redirection alive when its native camera
+        -- preview misses, but does not invent a surface ray for the camera.
+        if snapshot.plan.cameraValid == false then return reject("cameraPreviewMiss") end
+        if type(x) ~= "number" or x ~= x or math.abs(x) == math.huge
+            or type(y) ~= "number" or y ~= y or math.abs(y) == math.huge
+            or (depth ~= nil and (type(depth) ~= "number" or depth ~= depth or depth < 0 or depth == math.huge)) then return nil end
+        wb.cameraRays += 1
+        return Ray.new(snapshot.plan.origin + snapshot.plan.dir * (depth or 0), snapshot.plan.dir)
+    end
+    function wb.recordHit(result)
+        local snapshot = wb.snapshot
+        if result and snapshot and result.Instance == snapshot.plan.part then wb.nativeHits += 1 end
+    end
+    function wb.prepare(self, origin, direction, rayParams)
+        if self ~= workspace then return nil end
+        local snapshot = wb.ready()
+        if not snapshot then return nil end
+        local plan = snapshot.plan
+        local targetPosition = plan.part.Position
         if not finiteVector(origin) or not finiteVector(direction) or not finiteVector(targetPosition)
             or not finiteVector(snapshot.rootPosition) or not finiteVector(snapshot.cameraPosition)
-            or (rayParams ~= nil and typeof(rayParams) ~= "RaycastParams") then return nil end
+            or (rayParams ~= nil and typeof(rayParams) ~= "RaycastParams") then return reject("invalidRay") end
+        -- Match the standalone ray test: leave unfamiliar collision policies alone.
+        if rayParams and (rayParams.CollisionGroup ~= "Default" or rayParams.RespectCanCollide) then return reject("collisionPolicy") end
         local ox, oy, oz = origin.X, origin.Y, origin.Z
         local root, camera = snapshot.rootPosition, snapshot.cameraPosition
         local rx, ry, rz = ox - root.X, oy - root.Y, oz - root.Z
         local cx, cy, cz = ox - camera.X, oy - camera.Y, oz - camera.Z
         local tx, ty, tz = targetPosition.X - camera.X, targetPosition.Y - camera.Y, targetPosition.Z - camera.Z
         local targetDistanceSq = tx * tx + ty * ty + tz * tz
-        if targetDistanceSq > config.maxDistance * config.maxDistance then return nil end
+        if targetDistanceSq > config.maxDistance * config.maxDistance then return reject("cameraRange") end
         local nearRadiusSq = wb.nearOriginRadius * wb.nearOriginRadius
         if rx * rx + ry * ry + rz * rz > nearRadiusSq and cx * cx + cy * cy + cz * cz > nearRadiusSq then
-            if targetDistanceSq <= 0.000001 then return nil end
-            local progress = (cx * tx + cy * ty + cz * tz) / targetDistanceSq
-            local px, py, pz = cx - tx * progress, cy - ty * progress, cz - tz * progress
-            if progress < 0 or progress > 1 or px * px + py * py + pz * pz > wb.pathRadius ^ 2 then return nil end
+            return reject("distantOrigin")
         end
         tx, ty, tz = targetPosition.X - ox, targetPosition.Y - oy, targetPosition.Z - oz
         local dx, dy, dz = direction.X, direction.Y, direction.Z
         local rayLengthSq, distanceSq = dx * dx + dy * dy + dz * dz, tx * tx + ty * ty + tz * tz
         local alignment = dx * tx + dy * ty + dz * tz
-        if rayLengthSq <= 0.000001 or rayLengthSq == math.huge or distanceSq <= 0.000001
-            or distanceSq == math.huge or alignment < 0
-            or alignment * alignment < wb.minAlignment ^ 2 * rayLengthSq * distanceSq then return nil end
+        if rayLengthSq < 0.01 or rayLengthSq == math.huge or distanceSq < 0.01
+            or distanceSq == math.huge or distanceSq > config.maxDistance ^ 2 or alignment <= 0
+            or alignment * alignment < wb.minAlignment ^ 2 * rayLengthSq * distanceSq then return reject("lengthRangeAlignment") end
         -- Hit chance/part chances are already applied by Miku's findTarget.
-        local params = wb.getParams(plan.part, rayParams and rayParams.CollisionGroup,
-            rayParams and rayParams.RespectCanCollide)
+        local params = wb.getParams(plan.part)
         wb.redirects += 1
         local scale = math.sqrt(rayLengthSq / distanceSq)
         return origin, Vector3.new(tx * scale, ty * scale, tz * scale), params
     end
     function wb.install()
         if not active() then return end
-        if not wb.original and type(hookFn) == "function" and not wb.installAttempted then
-            wb.installAttempted = true
-            local previous
-            local wrapped = wrap(function(self, ...)
-                local origin, direction, params = wb.prepare(self, ...)
-                if origin then return previous(self, origin, direction, params) end
-                return previous(self, ...)
-            end)
-            local ok, result = pcall(hookFn, wb.rawRaycast, wrapped)
-            if ok and type(result) == "function" then
-                previous, wb.original, wb.hook = result, result, wrapped
-            else
-                wb.installError = tostring(result)
-            end
-        end
-        if not wb.original and not env.SCP_WALLBANG_NAMECALL and not wb.warned then
+        if not env.SCP_WALLBANG_NAMECALL and not wb.warned then
             wb.warned = true
-            add("WALLBANG", "No Raycast hook available; inspect the silent aim report.", true)
+            add("WALLBANG", "Namecall Raycast hook unavailable; direct hook intentionally disabled for standalone parity.", true)
         end
     end
     function wb.stop()
         wb.clear(true)
-        if wb.original and type(hookFn) == "function" then
-            local ok, err = pcall(hookFn, wb.rawRaycast, wb.original)
-            if ok then wb.original, wb.hook = nil, nil else wb.installError = tostring(err) end
-        end
         table.clear(wb.snapshotBuffer)
         table.clear(wb.paramsCache)
         wb.paramsPart = nil
@@ -9637,13 +9782,13 @@ local wallbang = (function()
         if processed or not active() or not wb.focused or UserInputService:GetFocusedTextBox() then return end
         if fireInput(input) and not wb.held[input] then
             wb.held[input], wb.heldCount = true, wb.heldCount + 1
-            wb.shotUntil = os.clock() + 0.50
+            wb.shotUntil = os.clock() + 0.25
         end
     end))
     trackConn(UserInputService.InputEnded:Connect(function(input)
         if wb.held[input] then
             wb.held[input], wb.heldCount = nil, math.max(0, wb.heldCount - 1)
-            if wb.focused then wb.shotUntil = os.clock() + 0.50 end
+            wb.shotUntil = 0
         end
     end))
     trackConn(UserInputService.WindowFocusReleased:Connect(function()
@@ -9882,6 +10027,10 @@ local function findTarget()
     local maxDist = tonumber(config.maxDistance) or 900
     local maxDistSq = maxDist * maxDist
     local best, bestScore = nil, math.huge
+    local previous = currentTarget
+    local lockDuringFire = config.wallbang == true and wallbang.focused
+        and (wallbang.heldCount > 0 or os.clock() <= wallbang.shotUntil)
+    local locked = false
 
     local want = manualTarget
     local function consider(name, plr, ch)
@@ -9895,11 +10044,17 @@ local function findTarget()
         -- A deliberate allowlist must not be vetoed by the legacy teammate toggle.
         if not explicit and config.teamCheck and plr and sameTeam(plr, ch) then stats.sameTeam += 1; return end
         local part, score, point = chooseTargetPart(ch, center, camPos, fovSq, maxDistSq)
+        local keep = lockDuringFire and previous and previous.character == ch and previous.player == plr
+        if keep and previous.part and previous.part.Parent and previous.part:IsDescendantOf(ch) then
+            local keptScore, keptPoint = partScore(previous.part, ch, center, camPos, fovSq, maxDistSq)
+            if keptScore and keptPoint then part, score, point = previous.part, keptScore, keptPoint end
+        end
         if not part or not score or not point then stats.hitbox += 1; return end
         stats.candidates += 1
-        if score >= bestScore then return end
+        if locked or (score >= bestScore and not keep) then return end
         local dist = (point - camPos).Magnitude
         if dist > maxDist then return end
+        locked = keep == true
         local screen = cam:WorldToViewportPoint(point)
         bestScore = score
         best = {
@@ -9977,7 +10132,7 @@ local function findTarget()
 end
 
 -- Builds the spoofed camera ray + the exact surface point where that ray
--- meets the target head (used both by the ray hook and the payload rewrite).
+-- meets the selected body part (wallbang uses rays only; ordinary aim keeps its rewrite).
 -- Called from RenderStepped only; never from inside the __namecall hook.
 local function computeAimRay(target)
     if not target or not target.character then return nil end
@@ -9986,12 +10141,13 @@ local function computeAimRay(target)
     local cam = workspace.CurrentCamera
     if not cam then return nil end
     local camPos = cam.CFrame.Position
-    local center = (target.partPos or part.Position) + config.aimOffset
+    local throughWalls = config.wallbang == true and config.raySpoof ~= false
+    -- Standalone aims at the selected part centre before the native surface query.
+    local center = throughWalls and part.Position or ((target.partPos or part.Position) + config.aimOffset)
     local delta = center - camPos
     local dist = delta.Magnitude
     if dist < 1 then return nil end
     local dir = delta / dist
-    local throughWalls = config.wallbang == true and config.raySpoof ~= false
     local params
     local lc = LP and LP.Character
     if throughWalls then
@@ -10009,7 +10165,7 @@ local function computeAimRay(target)
     local validHit = false
     local hit
     if throughWalls then
-        hit = wallbang.cast(workspace, camPos, dir * (dist + 3), params)
+        hit = wallbang.cast(workspace, camPos, dir * (dist + 2), params)
     else
         hit = workspace:Raycast(camPos, dir * (dist + 3), params)
     end
@@ -10064,7 +10220,8 @@ local function computeAimRay(target)
     target.aimPos = aimPos
     target.hitPart = hitPart
     return { origin = camPos, dir = dir, part = hitPart, partName = partName,
-        pos = aimPos, clear = clear, valid = validHit }
+        pos = aimPos, clear = clear, valid = throughWalls or validHit,
+        cameraValid = validHit, staticRay = throughWalls }
 end
 
 local aimMotion = (function()
@@ -10091,6 +10248,14 @@ local aimMotion = (function()
     end
     local function publish(nextPlan, target, camera)
         if not nextPlan or not nextPlan.valid or not nextPlan.clear then clear(); return nextPlan end
+        if nextPlan.staticRay then
+            -- Standalone freezes its camera/surface ray until the next render.
+            -- Do not let ordinary silent aim's CFrame observers alter that ray.
+            clear()
+            plan = nextPlan
+            nextPlan.live, nextPlan.expiresAt = true, os.clock() + 0.15
+            return nextPlan
+        end
         if watchedPart ~= nextPlan.part or watchedCamera ~= camera or watchedCharacter ~= target.character then
             clear()
             watchedPart, watchedCamera, watchedCharacter = nextPlan.part, camera, target.character
@@ -10511,7 +10676,7 @@ local aimRuntime = (function()
         boundHumanoid = humanoid
         local okConn, conn = pcall(function()
             return humanoid.Died:Connect(function()
-                if stopped or runtimeStopped then return end
+                if stopped or runtimeStopped or localDead then return end
                 localDead = true
                 dropDead()
                 pcall(add, "AIM", "local character died; aim paused until respawn", true)
@@ -11632,9 +11797,12 @@ local flyInput = { forward = false, backward = false, left = false, right = fals
 local FlingV2 = { Active = false, FlingRadius = 7, WalkSpeed = 16, FlingPower = 300 }
 local flinging = false
 local FlingV2ImpulseUntil = 0
+local flingAllActive = false
 
 local function refreshCollision()
-    if config.noclip or flyActive or FlingV2.Active or flinging then
+    if flingAllActive then
+        setNoclip(false)
+    elseif config.noclip or flyActive or FlingV2.Active or flinging then
         setNoclip(true)
     else
         setNoclip(false)
@@ -11831,11 +11999,33 @@ end
 
 -- ---- Teleport (path-replay tp) ----
 local teleportId = 0
-local function advancedTeleport(tx, ty, tz)
-    local char = LP.Character or LP.CharacterAdded:Wait()
-    local hrp = char:WaitForChild("HumanoidRootPart")
+local activeRoute = nil
+local function cancelTeleport(reason, expected)
+    if expected and activeRoute ~= expected then return end
+    teleportId = teleportId + 1
+    if activeRoute then
+        activeRoute.done, activeRoute.ok, activeRoute.reason = true, false, reason or "Cancelled"
+        activeRoute = nil
+    end
+end
+local function advancedTeleport(tx, ty, tz, guard, owner)
+    for _, v in ipairs({tx, ty, tz}) do
+        if type(v) ~= "number" or v ~= v or math.abs(v) > 1000000 then return nil, "Invalid destination" end
+    end
+    local char = LP.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if stopped or not hrp or not hum or hum.Health <= 0 then return nil, "Living character required" end
+    cancelTeleport("Replaced by another route")
     teleportId = teleportId + 1
     local myId = teleportId
+    local route = {done = false, ok = false, owner = owner or "manual", character = char}
+    activeRoute = route
+    local function valid()
+        return not stopped and teleportId == myId and LP.Character == char
+            and hrp.Parent == char and hum.Parent == char and hum.Health > 0
+            and (not guard or guard())
+    end
     local y1 = -80
     local step, delay = 4.5, 0.1
     local bs, life = 4, 5
@@ -11860,9 +12050,9 @@ local function advancedTeleport(tx, ty, tz)
         local pos = hrp.Position
         local dir = (destY > pos.Y) and 1 or -1
         while (dir == 1 and pos.Y < destY) or (dir == -1 and pos.Y > destY) do
-            if teleportId ~= myId then return false end
+            if not valid() then return false end
             local y = pos.Y + dir * step
-            if math.abs(y - destY) < step then y = destY end
+            if dir == 1 then y = math.min(y, destY) else y = math.max(y, destY) end
             pos = Vector3.new(pos.X, y, pos.Z)
             hrp.CFrame = CFrame.new(pos)
             block(pos)
@@ -11878,20 +12068,27 @@ local function advancedTeleport(tx, ty, tz)
         if dist < 1 then return true end
         local dir = delta.Unit
         for i = 1, math.ceil(dist / step) do
-            if teleportId ~= myId then return false end
+            if not valid() then return false end
             local newPos = pos + dir * math.min(i * step, dist)
             hrp.CFrame = CFrame.new(newPos)
             block(newPos)
             task.wait(delay)
         end
+        if not valid() then return false end
         hrp.CFrame = CFrame.new(destX, y1, destZ)
         return true
     end
     task.spawn(function()
-        if not moveY(y1) then return end
-        if not moveXZ(tx, tz) then return end
-        moveY(ty)
+        local ok, result = pcall(function()
+            return valid() and moveY(y1) and moveXZ(tx, tz) and moveY(ty) and valid()
+        end)
+        if not route.done then
+            route.done, route.ok = true, ok and result == true
+            route.reason = route.ok and "Arrived" or (ok and "Character/route cancelled" or tostring(result))
+        end
+        if activeRoute == route then activeRoute = nil end
     end)
+    return route
 end
 
 -- ---- Anti NameTag ----
@@ -11951,6 +12148,9 @@ local function updateFallParams()
 end
 
 -- ---- Auto Buy ----
+-- Build 2905 ItemShopHandler: shared 0.5s PurchaseItem guard across cards.
+-- Extra 0.05s is a local scheduling margin, not a measured server cooldown.
+local BUY_DISPATCH_GAP = 0.55
 local buyAliases = { ["Kv-45"] = { "Kv-45", "KV-45", "KV 45", "Kv45" },
     Vest = { "Vest", "Armor", "Armour" }, Armor = { "Vest", "Armor", "Armour" } }
 local allBuyItems = { "Knife", "M9", "BR-762", "Pistol", "Kv-45", "Spas - 12" }
@@ -12012,6 +12212,7 @@ local BuyShopCache = (function()
     local utility, pg, states, conns = nil, nil, {}, {}
     local searches, rebuilds, visits = 0, 0, 0
     local promptAnchors, recentPrompt = {}, nil
+    local quietUntil = 0
     local wakeCallback, wakePending, wakeGeneration = nil, false, 0
     local aliases = {}
     local names = table.clone(allBuyItems); names[#names + 1] = "Vest"
@@ -12051,6 +12252,9 @@ local BuyShopCache = (function()
             local target = list or conns
             target[#target + 1] = signal:Connect(callback)
         end)
+    end
+    local function clicked()
+        quietUntil = math.max(quietUntil, os.clock() + BUY_DISPATCH_GAP)
     end
     local function position(object)
         if not object or not object:IsDescendantOf(workspace) then return nil end
@@ -12218,10 +12422,19 @@ local BuyShopCache = (function()
         disconnect(state.conns)
         state.entries, state.dirty, state.nextScan, state.scanned = {}, false, os.clock() + 0.5, true
         rebuilds += 1
+        local watched = {}
+        local function watchClick(object)
+            if object and object:IsA("GuiButton") and not watched[object] then
+                watched[object] = true
+                -- Native PurchaseItem listens to MouseButton1Click, not Activated.
+                event(object, "MouseButton1Click", clicked, false, state.conns)
+            end
+        end
         -- ixa.txt GUI path, scoped to two shops. Never enter models/ViewportFrames.
         local queue, index = {state.content}, 1
         while index <= #queue and index <= 256 do
             local object = queue[index]; index += 1; visits += 1
+            watchClick(object)
             local function markDirty() state.dirty = true end
             event(object, "ChildAdded", markDirty, false, state.conns)
             event(object, "ChildRemoved", markDirty, false, state.conns)
@@ -12234,6 +12447,7 @@ local BuyShopCache = (function()
             end
             local item = purchase and purchase:IsA("GuiButton") and cardItem(object)
             if item then
+                watchClick(purchase)
                 state.entries[item] = state.entries[item] or {}
                 local entry = {button = purchase, card = object, content = state.content, shop = state.shop,
                     item = item, nearState = state.nearState}
@@ -12249,8 +12463,11 @@ local BuyShopCache = (function()
         end
     end
     local function allowed(entry, verifyLabel)
+        prepare()
         if not entry or entry.button.Parent ~= entry.card
             or entry.shop.Parent ~= utility or entry.content.Parent ~= entry.shop
+            or utility:FindFirstChild(entry.shop.Name) ~= entry.shop
+            or entry.shop:FindFirstChild("Content") ~= entry.content
             or (entry.shop.Name ~= "Jerry" and entry.shop.Name ~= "Alex")
             or not entry.card:IsDescendantOf(entry.content)
             or not visibleBuyButton(entry.button, pg) then return false, "Open the shop" end
@@ -12267,13 +12484,17 @@ local BuyShopCache = (function()
     local function get(item)
         prepare()
         local reason = "Open the shop showing " .. item
+        local foundButton, foundEntry
         for _, state in ipairs(states) do
             local open = state.content and visibleBuyButton(state.content, pg) or false
             if open and not state.wasOpen then
+                -- Covers clicks made before this shop's listeners were installed.
+                clicked()
                 -- Associate an actual local interaction with the shop it just opened.
                 local record = recentPrompt
-                if record and os.clock() - record.at <= 1.5
-                    and (not record.key or record.key == identity(state.shop.Name)) then
+                -- Captured build: interacting with NPC Alex opens Utility.Jerry.
+                -- Correlate the actual recent local interaction, not vendor/UI names.
+                if record and os.clock() - record.at <= 1.5 then
                     usePrompt(state.nearState, record)
                 end
             end
@@ -12286,13 +12507,14 @@ local BuyShopCache = (function()
                     if not entry.button.Parent then state.dirty = true; state.nextScan = 0 end
                     if visibleBuyButton(entry.button, pg) then
                         local ok, why = allowed(entry)
-                        if ok then return entry.button, entry end
-                        reason = why
+                        if ok and not foundButton then foundButton, foundEntry = entry.button, entry
+                        elseif not ok then reason = why end
                     end
                 end
             end
         end
-        return nil, nil, reason
+        -- Visit both open shops before returning, so manual clicks share one gate.
+        return foundButton, foundEntry, reason
     end
     local function cleanup()
         wakeGeneration += 1; wakePending = false
@@ -12302,6 +12524,7 @@ local BuyShopCache = (function()
     end
     return {get = get, allowed = allowed, invalidate = invalidate, changed = changed, cleanup = cleanup,
         setWake = function(callback) wakeCallback = callback end, notify = wake,
+        readyAt = function() return quietUntil end,
         diagnostics = function()
             local info = {"firesignal=" .. tostring(type(resolveApi("firesignal")) == "function")}
             for index, name in ipairs({"Jerry", "Alex"}) do
@@ -12326,16 +12549,23 @@ local function buyItem(item, onDispatch, expectedButton, expectedEntry)
     if not allowed then return false, why end
     local fire = resolveApi("firesignal")
     if type(fire) ~= "function" then return false, "firesignal unavailable" end
-    if onDispatch then onDispatch("GUI") end
+    if onDispatch then
+        local proceed, blocker = onDispatch("GUI")
+        if proceed == false then return false, blocker or "Purchase cancelled before dispatch" end
+    end
     local ok, message = pcall(fire, purchase.MouseButton1Click)
     return ok, ok and ("Open-shop purchase invoked: " .. purchase:GetFullName() .. "; awaiting ownership")
         or ("Shop callback failed: " .. tostring(message))
 end
 
 local BuyQueue = (function()
-    local attempts, completed, visibleButtons, character, signature = {}, {}, {}, nil, nil
-    local status = "Idle"
-    local active = false
+    local public = {}
+    local attempts, completed, character, signature = {}, {}, nil, nil
+    local status, summary = "Idle", "Auto Buy: off"
+    local active, generation, inFlight = false, 0, nil
+    -- Reset/reopen/GUI replacement cannot erase an issued callback or cooldown.
+    local nextDispatchAt, lastNotify, lastSummary = 0, -math.huge, nil
+    local RETRY_DELAY, CONFIRM_TIMEOUT, MAX_ATTEMPTS = 3, 2.5, 3
     local function selection()
         local result, seen = {}, {}
         local source = config.autoBuyItems
@@ -12353,14 +12583,17 @@ local BuyQueue = (function()
         return result
     end
     local function reset()
-        attempts, completed, visibleButtons, signature = {}, {}, {}, nil
-        status = "Reset"
+        generation += 1
+        attempts, completed, signature = {}, {}, nil
+        status, summary = "Reset", "Auto Buy: retries reset"
     end
     local function update(now)
         if not config.autoBuy then
             if active then reset(); BuyShopCache.cleanup(); active = false end
+            summary = "Auto Buy: off"
             return
         end
+        if not active then nextDispatchAt = math.max(nextDispatchAt, now + BUY_DISPATCH_GAP) end
         active = true
         local ch = currentCharacter()
         local items = selection()
@@ -12369,75 +12602,117 @@ local BuyQueue = (function()
             reset(); character, signature = ch, key
         end
         local hum = ch and ch:FindFirstChildOfClass("Humanoid")
-        if not hum or hum.Health <= 0 then status = "Waiting for character"; return end
-        if #items == 0 then status = "Select guns and/or Vest"; return end
-        local confirmed, requested, details = 0, 0, {}
+        if not hum or hum.Health <= 0 then status = "Waiting for character"; summary = "Auto Buy: " .. status; return end
+        if #items == 0 then status = "Select guns and/or Vest"; summary = "Auto Buy: " .. status; return end
+        local confirmed, details, candidate = 0, {}, nil
         for _, item in ipairs(items) do
             local attempt = attempts[item]
-            local button, entry, blockedReason = findBuyButton(item)
-            if visibleButtons[item] ~= button and not (attempt and attempt.running) then
-                attempts[item], attempt = nil, nil
-            end
-            visibleButtons[item] = button
             if hasBoughtItem(item) then
                 if attempt then
                     completed[item] = string.format("%s: %s -> ownership %.2fs%s", item, attempt.mode or "queued",
-                        math.max(0, now - attempt.startedAt), attempt.returnedAt and
-                        string.format(", callback returned %.2fs", math.max(0, attempt.returnedAt - attempt.startedAt)) or ", callback active at ownership confirmation")
+                        math.max(0, now - (attempt.dispatchedAt or now)), attempt.returnedAt and
+                        string.format(", callback returned %.2fs", math.max(0, attempt.returnedAt - (attempt.dispatchedAt or now))) or ", callback active at ownership confirmation")
                 end
                 attempts[item] = nil; confirmed += 1
             else
+                completed[item] = nil
+                local button, entry, blockedReason = findBuyButton(item)
                 if attempt and attempt.pendingUntil and now >= attempt.pendingUntil then
                     attempt.pendingUntil = nil
-                    attempt.reason = "Unconfirmed: distance, funds or server rules"
+                    attempt.reason = "Ownership not observed; funds/access/server acceptance unknown"
                 end
-                if button and (not attempt or (not attempt.running and attempt.count < 3 and now >= attempt.nextAt)) then
-                    attempt = {count = (attempt and attempt.count or 0) + 1, nextAt = now + 3,
-                        startedAt = now, running = true, reason = "Queued in current batch"}
-                    attempts[item] = attempt
-                    requested += 1
-                    local thisAttempt, selectedKey, selectedCharacter = attempt, signature, ch
-                    task.spawn(function()
-                        if stopped or not config.autoBuy or signature ~= selectedKey or attempts[item] ~= thisAttempt
-                            or currentCharacter() ~= selectedCharacter then return end
-                        local called, ok, reason = pcall(buyItem, item, function(mode)
-                            thisAttempt.mode, thisAttempt.dispatchedAt = mode, os.clock()
-                            thisAttempt.reason = mode .. " request started; waiting for ownership"
-                        end, button, entry)
-                        if not called then ok, reason = false, "Shop request error: " .. tostring(ok) end
-                        if attempts[item] ~= thisAttempt then return end
-                        thisAttempt.running, thisAttempt.returnedAt = false, os.clock()
-                        thisAttempt.reason = tostring(reason)
-                        thisAttempt.nextAt = os.clock() + 3
-                        if ok then thisAttempt.pendingUntil = os.clock() + 2.5
-                        end
-                    end)
+                local count = attempt and attempt.count or 0
+                if button and (not candidate or count < candidate.count) and (not attempt or (not attempt.running
+                    and attempt.count < MAX_ATTEMPTS and now >= attempt.nextAt)) then
+                    -- Prefer not-yet-tried items, even after a long worker pause.
+                    candidate = {item = item, button = button, entry = entry, count = count}
                 end
                 if attempt then
-                    local elapsed = math.max(0, now - attempt.startedAt)
-                    local phase = attempt.running and "callback active" or "awaiting ownership"
-                    details[#details + 1] = string.format("%s [%d/3, %s, %.2fs, %s]: %s", item,
-                        attempt.count, attempt.mode or "queued", elapsed, phase, attempt.reason)
+                    local elapsed = math.max(0, now - (attempt.dispatchedAt or now))
+                    local phase = attempt.running and "callback active" or attempt.count >= MAX_ATTEMPTS
+                        and not attempt.pendingUntil and "retry limit" or "awaiting ownership/retry"
+                    details[#details + 1] = string.format("%s [%d/%d, %s, %.2fs, %s]: %s", item,
+                        attempt.count, MAX_ATTEMPTS, attempt.mode or "queued", elapsed, phase, attempt.reason)
                 else details[#details + 1] = item .. ": " .. tostring(blockedReason or "open its shop/card") end
             end
         end
-        if confirmed == #items then status = "All selected items confirmed"
-        elseif next(attempts) == nil then status = "Waiting for open shop; " .. table.concat(details, " | ")
-        else status = (requested > 0 and ("Batch queued (" .. requested .. "); ") or "Waiting/retry limit; ") .. table.concat(details, " | ") end
+        local gate = math.max(nextDispatchAt, BuyShopCache.readyAt())
+        if confirmed == #items then
+            summary = "Auto Buy: " .. confirmed .. "/" .. #items .. " owned"
+            status = "All selected items confirmed"
+        else
+            local phase = inFlight and ("callback active: " .. inFlight.item)
+                or now < gate and string.format("client cooldown %.2fs", gate - now)
+                or candidate and ("next: " .. candidate.item) or "waiting/retry limit"
+            summary = string.format("Auto Buy: %d/%d owned | %s", confirmed, #items, phase)
+            status = summary .. " | " .. table.concat(details, " | ")
+        end
+        if not candidate or inFlight or now < gate or stopped then return end
+        if type(resolveApi("firesignal")) ~= "function" then
+            status = status .. " | firesignal unavailable"; summary = "Auto Buy: firesignal unavailable"; return
+        end
+        local item = candidate.item
+        local attempt = attempts[item] or {count = 0, nextAt = 0}
+        attempt.running, attempt.reason = true, "Queued; not yet dispatched"
+        attempts[item] = attempt
+        local flight = {item = item, generation = generation, character = ch, key = signature}
+        inFlight = flight
+        task.spawn(function()
+            local function valid()
+                local h = ch:FindFirstChildOfClass("Humanoid")
+                return not stopped and config.autoBuy and generation == flight.generation
+                    and signature == flight.key and table.concat(selection(), "|") == flight.key
+                    and attempts[item] == attempt and currentCharacter() == ch and h and h.Health > 0
+                    and not hasBoughtItem(item)
+            end
+            local dispatched = false
+            local called, ok, reason = pcall(function()
+                if not valid() then return false, "Cancelled before dispatch" end
+                return buyItem(item, function(mode)
+                    local at = os.clock()
+                    if not valid() or at < math.max(nextDispatchAt, BuyShopCache.readyAt()) then
+                        return false, "Cancelled or client cooldown changed before dispatch"
+                    end
+                    dispatched = true
+                    nextDispatchAt = at + BUY_DISPATCH_GAP
+                    attempt.count += 1
+                    attempt.mode, attempt.dispatchedAt = mode, at
+                    attempt.reason = "GUI callback invoked; waiting for ownership, not proof of purchase"
+                    return true
+                end, candidate.button, candidate.entry)
+            end)
+            if inFlight == flight then inFlight = nil end
+            if generation ~= flight.generation or attempts[item] ~= attempt then return end
+            if not called then ok, reason = false, "Shop request error: " .. tostring(ok) end
+            attempt.running, attempt.returnedAt = false, os.clock()
+            attempt.reason = tostring(reason)
+            if dispatched then
+                attempt.nextAt = attempt.returnedAt + RETRY_DELAY
+                if ok then attempt.pendingUntil = attempt.returnedAt + CONFIRM_TIMEOUT end
+            elseif attempt.count == 0 then attempts[item] = nil end
+        end)
     end
     local function step(now)
         local ok, message = pcall(update, now)
-        if not ok then status = "Auto buy error: " .. tostring(message) end
+        if not ok then status = "Auto buy error: " .. tostring(message); summary = status end
+        if public.OnChange and summary ~= lastSummary and now - lastNotify >= 0.25 then
+            lastNotify, lastSummary = now, summary
+            pcall(public.OnChange, summary)
+        end
     end
-    return {step = step, reset = reset, status = function()
+    public.step, public.reset, public.selection = step, reset, selection
+    public.summary = function() return summary end
+    public.status = function()
             local timings = {}; for _, value in pairs(completed) do timings[#timings + 1] = value end; table.sort(timings)
             local counters = BuyShopCache.metrics()
             local cache = active and string.format(" | cache: rebuilds=%d visits=%d spatial=%d", counters.rebuilds, counters.visits, counters.spatialQueries) or ""
             return status .. (#timings > 0 and (" | timings: " .. table.concat(timings, " | ")) or "")
-                .. cache .. " | " .. BuyShopCache.diagnostics()
-        end, selection = selection,
-        metrics = BuyShopCache.metrics,
-        cleanup = function() reset(); active = false; BuyShopCache.cleanup() end}
+                .. cache .. " | GUI gap >= " .. BUY_DISPATCH_GAP .. "s; ownership is client-observed"
+                .. " | " .. BuyShopCache.diagnostics()
+        end
+    public.metrics = BuyShopCache.metrics
+    public.cleanup = function() reset(); active = false; BuyShopCache.cleanup(); public.OnChange = nil end
+    return public
 end)()
 BuyShopCache.setWake(BuyQueue.step)
 
@@ -12752,24 +13027,24 @@ local FlingV2Flip = 1
 local flingDied = nil
 local flingParts = {}
 local flingPlatformStand = nil
+local flingHumanoid, flingMover, flingAssemblyRoot = nil, nil, nil
+local flingGeneration = 0
 local function unfling()
     if not flinging then return end
     flinging = false
+    flingGeneration = flingGeneration + 1
     if flingDied then
         pcall(function() flingDied:Disconnect() end)
         flingDied = nil
     end
-    local ch = currentCharacter()
-    local root = ch and ch:FindFirstChild("HumanoidRootPart")
-    if root then
-        for _, v in ipairs(root:GetChildren()) do
-            if v:IsA("BodyAngularVelocity") or v:IsA("AngularVelocity") or string.find(v.Name, "BysterFling") then
-                pcall(function() v:Destroy() end)
-            end
-        end
+    if flingMover then pcall(function() flingMover:Destroy() end); flingMover = nil end
+    if flingAssemblyRoot then
+        pcall(function() flingAssemblyRoot.AssemblyAngularVelocity = Vector3.zero end)
+        flingAssemblyRoot = nil
     end
-    local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+    local hum = flingHumanoid
     if hum then pcall(function() hum.PlatformStand = flingPlatformStand or false end) end
+    flingHumanoid = nil
     for part, original in pairs(flingParts) do
         pcall(function()
             if part and part.Parent then
@@ -12781,13 +13056,16 @@ local function unfling()
     end
     refreshCollision()
 end
-local function startFling()
+local function startFling(useAssembly)
     unfling()
     local ch = currentCharacter()
     local root = ch and ch:FindFirstChild("HumanoidRootPart")
-    if not root then return end
+    local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+    if not root or not hum or hum.Health <= 0 then return false end
     flinging = true
-    local hum = ch:FindFirstChildOfClass("Humanoid")
+    flingGeneration = flingGeneration + 1
+    local generation = flingGeneration
+    flingHumanoid = hum
     if hum then
         flingPlatformStand = hum.PlatformStand
         pcall(function() hum.PlatformStand = true end)
@@ -12808,22 +13086,36 @@ local function startFling()
         end
     end
     refreshCollision()
-    local bambam = Instance.new("BodyAngularVelocity")
-    bambam.Name = "BysterFling" .. tostring(math.random(1000, 9999))
-    bambam.Parent = root
-    bambam.AngularVelocity = Vector3.new(0, 99999, 0)
-    bambam.MaxTorque = Vector3.new(0, math.huge, 0)
-    bambam.P = math.huge
+    local bambam
+    if useAssembly then
+        -- Fling All avoids the legacy body-mover class flagged by the captured client.
+        -- This does NOT establish which check caused a kick, or bypass server physics checks.
+        flingAssemblyRoot = root
+    else
+        bambam = Instance.new("BodyAngularVelocity")
+        flingMover = bambam
+        bambam.Name = "BysterFling" .. tostring(math.random(1000, 9999))
+        bambam.Parent = root
+        bambam.AngularVelocity = Vector3.new(0, 99999, 0)
+        bambam.MaxTorque = Vector3.new(0, math.huge, 0)
+        bambam.P = math.huge
+    end
+    local function angular(value)
+        if useAssembly then root.AssemblyAngularVelocity = value
+        elseif bambam and bambam.Parent then bambam.AngularVelocity = value end
+    end
     if hum then flingDied = hum.Died:Connect(unfling) end
     task.spawn(function()
-        while flinging and root and root.Parent and bambam and bambam.Parent do
-            pcall(function() bambam.AngularVelocity = Vector3.new(0, 99999, 0) end)
+        while flinging and generation == flingGeneration and LP.Character == ch and root.Parent
+            and (useAssembly or bambam.Parent) do
+            pcall(angular, Vector3.new(0, 99999, 0))
             task.wait(0.2)
-            if not flinging then break end
-            pcall(function() bambam.AngularVelocity = Vector3.new(0, 0, 0) end)
+            if not flinging or generation ~= flingGeneration then break end
+            pcall(angular, Vector3.zero)
             task.wait(0.1)
         end
     end)
+    return true
 end
 local function fixFlingV2Joints(ch)
     if not ch then return end
@@ -13032,6 +13324,335 @@ local function setFly(on)
     refreshCollision()
 end
 
+-- @MIKU_RAGE_BEGIN@
+local rage = (function()
+    local public = {}
+    local shared = shared
+    do
+        local ok, runtimeShared = pcall(function() return getrenv().shared end)
+        if ok and type(runtimeShared) == "table" then shared = runtimeShared end
+    end
+    local dead, focused = false, true
+    local farm = {phase = "off", reason = "Disabled", escapes = 0}
+    local all = {phase = "off", reason = "Disabled"}
+    local knife = {phase = "off", reason = "Disabled", swings = 0, nextAt = 0, scanAt = 0}
+    local spawnBusy = false
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local function supported()
+        return game.PlaceId == 5041144419 and game.PlaceVersion == 2905
+    end
+    local function finite(v)
+        return v and v.X == v.X and v.Y == v.Y and v.Z == v.Z
+            and math.abs(v.X) < 1000000 and math.abs(v.Y) < 1000000 and math.abs(v.Z) < 1000000
+    end
+    local function living(player)
+        local ch = player and player.Character
+        local root = ch and ch:FindFirstChild("HumanoidRootPart")
+        local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+        if ch and ch.Parent and root and root:IsA("BasePart") and hum and hum.Health > 0
+            and finite(root.Position) then return ch, root, hum end
+    end
+    local function inputReady()
+        return focused and not UserInputService:GetFocusedTextBox() and not shared.InMenu
+    end
+    local function movementConflict()
+        return flyActive or FlingV2.Active or Config.movement.fly or Config.movement.fling
+            or Config.movement.flingV2 or Config.camera.spinbot
+    end
+    local function releaseKnife()
+        local tool = knife.pressed
+        knife.pressed = nil
+        if tool then pcall(function() tool:Deactivate() end) end
+    end
+    local function restoreKnife()
+        releaseKnife()
+        local previous, equipped = knife.previous, knife.equipped
+        knife.previous, knife.equipped = nil, nil
+        local ch, _, hum = living(LP)
+        if equipped and ch and equipped.Parent == ch then
+            local backpack = LP:FindFirstChildOfClass("Backpack")
+            if previous and previous.Parent == backpack then pcall(function() hum:EquipTool(previous) end)
+            else pcall(function() hum:UnequipTools() end) end
+        end
+    end
+    local function stopAll(reason)
+        if flingAllActive then
+            flingAllActive = false
+            pcall(unfling)
+            local ch, root = living(LP)
+            if ch == all.character and root and all.origin then
+                pcall(function()
+                    root.AssemblyLinearVelocity = Vector3.zero
+                    root.AssemblyAngularVelocity = Vector3.zero
+                    root.CFrame = all.origin
+                end)
+            end
+            refreshCollision()
+        end
+        all.character, all.origin, all.players, all.target = nil, nil, nil, nil
+        all.phase, all.reason = "off", reason or "Disabled"
+    end
+    local function stopFarm(reason)
+        if farm.route then cancelTeleport(reason, farm.route); farm.route = nil end
+        farm.character, farm.arrivedAt, farm.spawnRequested, farm.escapedAt, farm.spawnError = nil, nil, nil, nil, nil
+        farm.phase, farm.reason = "off", reason or "Disabled"
+    end
+    local function knifeTarget(player, ch, root, radius)
+        if player == LP or player.Parent ~= Players then return end
+        local tc, tr = living(player)
+        if not tc or tc:FindFirstChildOfClass("ForceField") then return end
+        if not teamFilter.allows(Config.aim.targetTeams, player, tc) then return end
+        if Config.aim.knifeTeamCheck then
+            local own, ownKnown = teamFilter.name(LP, ch)
+            local other, otherKnown = teamFilter.name(player, tc)
+            if not ownKnown or not otherKnown or teamFilter.normalize(own) == teamFilter.normalize(other) then return end
+        end
+        local distance = (tr.Position - root.Position).Magnitude
+        if distance > radius then return end
+        if Config.aim.knifeWallCheck then
+            local origin = ch:FindFirstChild("Head") or root
+            local target = tc:FindFirstChild("UpperTorso") or tc:FindFirstChild("Torso") or tr
+            local filter = {ch}
+            if workspace.CurrentCamera then filter[#filter + 1] = workspace.CurrentCamera end
+            params.FilterDescendantsInstances = filter
+            local hit = workspace:Raycast(origin.Position, target.Position - origin.Position, params)
+            if hit and not hit.Instance:IsDescendantOf(tc) then return end
+        end
+        return tr, distance
+    end
+    local function stepKnife(now)
+        if knife.pressed and now >= knife.releaseAt then releaseKnife() end
+        if not Config.aim.knifeAura then restoreKnife(); knife.phase, knife.reason = "off", "Disabled"; return end
+        if not supported() then restoreKnife(); knife.phase, knife.reason = "blocked", "Build 2905 required"; return end
+        local ch, root, hum = living(LP)
+        if not ch or not inputReady() or activeRoute or flingAllActive or flinging or movementConflict() then
+            restoreKnife(); knife.phase, knife.reason = "waiting", "Character, focus or movement busy"; return
+        end
+        if now < knife.nextAt then return end
+        if now < knife.scanAt then return end
+        knife.scanAt = now + 0.1
+        local radius = math.clamp(tonumber(Config.aim.knifeRadius) or 7, 1, 12)
+        local best, bestRoot, bestDistance
+        for _, player in ipairs(Players:GetPlayers()) do
+            local tr, distance = knifeTarget(player, ch, root, radius)
+            if tr and (not bestDistance or distance < bestDistance) then best, bestRoot, bestDistance = player, tr, distance end
+        end
+        if not best then restoreKnife(); knife.phase, knife.reason = "waiting", "No eligible player in radius"; return end
+        local tool = ch:FindFirstChild("Knife")
+        if not tool and Config.aim.knifeAutoEquip then
+            local backpack = LP:FindFirstChildOfClass("Backpack")
+            tool = backpack and backpack:FindFirstChild("Knife")
+            if tool and tool:IsA("Tool") then
+                knife.previous = ch:FindFirstChildOfClass("Tool")
+                knife.equipped = tool
+                hum:EquipTool(tool)
+                knife.nextAt = now + 0.2
+                return
+            end
+        end
+        if not tool or not tool:IsA("Tool") or tool.Parent ~= ch or not tool.Enabled then
+            knife.phase, knife.reason = "waiting", "Equip Knife or enable auto equip"; return
+        end
+        if tool:GetAttribute("Ready") == false or ch:GetAttribute("Attacking")
+            or (tool:GetAttribute("ServerCooldown") and (tool:GetAttribute("CooldownEndsAt") or 0) > workspace:GetServerTimeNow()) then return end
+        -- Revalidate immediately before native activation; no guessed melee remote/payload.
+        local fresh = knifeTarget(best, ch, root, radius)
+        if LP.Character ~= ch or fresh ~= bestRoot or not inputReady() or not Config.aim.knifeAura then return end
+        if Config.aim.knifeFaceTarget then
+            local target = Vector3.new(bestRoot.Position.X, root.Position.Y, bestRoot.Position.Z)
+            if (target - root.Position).Magnitude > 0.01 then root.CFrame = CFrame.lookAt(root.Position, target) end
+        end
+        knife.pressed, knife.releaseAt = tool, now + 0.05
+        knife.nextAt = now + math.clamp(tonumber(Config.aim.knifeInterval) or 0.6, 0.2, 2)
+        tool:Activate()
+        knife.swings = knife.swings + 1
+        knife.phase, knife.reason = "active", "Native activations: " .. knife.swings .. "; damage unverified"
+    end
+    local function stepAll(now)
+        if not Config.movement.flingAll then if flingAllActive then stopAll() end; return end
+        if not supported() or not inputReady() or movementConflict() or Config.extras.autoFarmXP or activeRoute then
+            stopAll("Focus/movement conflict or unsupported build")
+            all.phase = "blocked"
+            return
+        end
+        local ch, root = living(LP)
+        if not ch or root.Anchored then stopAll("Waiting for living, unanchored character"); return end
+        if all.phase == "done" then return end
+        if flingAllActive and ch ~= all.character then stopAll("Character replaced") end
+        if not flingAllActive then
+            all.character, all.origin, all.players, all.index = ch, root.CFrame, Players:GetPlayers(), 0
+            all.nextAt, all.deadline = 0, now + 180
+            flingAllActive = true
+            if not startFling(true) then stopAll("Fling initialization failed"); return end
+        end
+        if now >= all.deadline then
+            stopAll("Pass timeout"); all.phase = "done"; return
+        end
+        if now >= all.nextAt then
+            all.index = all.index + 1
+            if all.index > #all.players then
+                if Config.movement.flingAllLoop then
+                    all.players, all.index, all.nextAt, all.deadline = Players:GetPlayers(), 0, now + 2, now + 180
+                    all.target = nil
+                    return
+                end
+                stopAll("Pass finished; physics result unverified"); all.phase = "done"; return
+            end
+            all.target, all.nextAt = all.players[all.index], now + 1.2
+        end
+        local target = all.target
+        if not target and now < all.nextAt then return end
+        local tc, tr = living(target)
+        if target == LP or not target or target.Parent ~= Players or not tc or tr.Anchored
+            or tc:FindFirstChildOfClass("ForceField") then all.nextAt = now; return end
+        if not flinging then stopAll("Fling ended"); all.phase = "done"; return end
+        root.CFrame = CFrame.new(tr.Position + Vector3.new(0, 0, 0.5)) * root.CFrame.Rotation
+        root.AssemblyLinearVelocity = tr.AssemblyLinearVelocity
+        all.phase, all.reason = "active", target.Name .. " (" .. all.index .. "/" .. #all.players .. ")"
+    end
+    local function stepFarm(now)
+        if not Config.extras.autoFarmXP then if farm.phase ~= "off" then stopFarm() end; return end
+        if not supported() then stopFarm("Build 2905 required"); farm.phase = "blocked"; return end
+        if not focused or movementConflict() or Config.movement.flingAll or flingAllActive or flinging then
+            stopFarm("Focus/movement conflict"); farm.phase = "waiting"; return
+        end
+        local ch, root = living(LP)
+        if not ch then
+            if farm.character then stopFarm("Waiting for respawn") end
+            farm.phase, farm.reason = "waiting", "Waiting for Class - D character"; return
+        end
+        if farm.character ~= ch then stopFarm("New character"); farm.character = ch end
+        if not LP.Team or LP.Team.Name ~= "Class - D" then
+            if farm.route then cancelTeleport("Not Class - D", farm.route); farm.route = nil end
+            farm.phase, farm.reason = "waiting", "Select Class - D; other roles are not automated"; return
+        end
+        if ch:HasTag("Escaped") then
+            if not farm.escapedAt then
+                if farm.route then cancelTeleport("Escaped observed", farm.route); farm.route = nil end
+                farm.escapedAt, farm.escapes = now, farm.escapes + 1
+            end
+            farm.phase, farm.reason = "escaped", "Escaped observed: " .. farm.escapes .. "; XP award unverified"
+            if farm.spawnError then farm.phase, farm.reason = "blocked", farm.spawnError; return end
+            if farm.spawnRequested then
+                farm.phase, farm.reason = "waiting", "Waiting for native respawn"
+                if now - farm.spawnAt > 25 then farm.phase, farm.reason = "blocked", "Native respawn not observed; Retry required" end
+                return
+            end
+            if now - farm.escapedAt < 3 or spawnBusy or UserInputService:GetFocusedTextBox() then return end
+            if type(shared.SelectTeam) ~= "function" or type(shared.MenuSpawnPlayer) ~= "function" then
+                farm.phase, farm.reason = "blocked", "Native menu helpers unavailable"; return
+            end
+            farm.spawnRequested, farm.spawnAt = true, now
+            public._spawnClassD(ch)
+            return
+        end
+        if farm.spawnRequested then
+            farm.phase, farm.reason = "waiting", "Waiting for native respawn"
+            if now - farm.spawnAt > 25 then farm.phase, farm.reason = "blocked", "Native respawn not observed; Retry required" end
+            return
+        end
+        if farm.phase == "blocked" then return end
+        if shared.InMenu or UserInputService:GetFocusedTextBox() then
+            if farm.route then cancelTeleport("Menu/text input", farm.route); farm.route = nil end
+            farm.phase, farm.reason = "waiting", "Close menu/text input"; return
+        end
+        if farm.route then
+            if not farm.route.done then farm.phase, farm.reason = "route", "Flying under map to Helipad (Y=-80)"; return end
+            local route = farm.route
+            farm.route = nil
+            if not route.ok then farm.phase, farm.reason = "blocked", route.reason .. "; Retry required"; return end
+            farm.arrivedAt = now
+        end
+        if farm.arrivedAt then
+            farm.phase, farm.reason = "waiting", "At Helipad; waiting for Escaped tag"
+            if now - farm.arrivedAt > 25 then farm.phase, farm.reason = "blocked", "Escaped tag not observed in 25s; Retry required" end
+            return
+        end
+        if activeRoute then farm.phase, farm.reason = "waiting", "Manual route owns movement"; return end
+        local destination
+        for _, location in ipairs(teleportLocations) do if location[1] == "Helipad" then destination = location; break end end
+        if not destination then farm.phase, farm.reason = "blocked", "Helipad destination missing"; return end
+        farm.route, farm.reason = advancedTeleport(destination[2], destination[3], destination[4], function()
+            return not dead and Config.extras.autoFarmXP and focused and not movementConflict()
+                and not Config.movement.flingAll and not flinging and not shared.InMenu
+                and not UserInputService:GetFocusedTextBox() and LP.Team and LP.Team.Name == "Class - D"
+        end, "farm")
+        farm.phase = farm.route and "route" or "blocked"
+    end
+    -- Native helper may yield inside InvokeServer. Never launch a second in-flight spawn.
+    local generation = 0
+    public._spawnClassD = function(ch)
+        if spawnBusy then return end
+        spawnBusy = true
+        local token = generation
+        task.spawn(function()
+            local ok, err = pcall(function()
+                if dead or stopped or token ~= generation or not Config.extras.autoFarmXP or LP.Character ~= ch then return end
+                shared.SelectTeam("Class - D")
+                if dead or stopped or token ~= generation or not Config.extras.autoFarmXP or LP.Character ~= ch
+                    or not focused or UserInputService:GetFocusedTextBox() or movementConflict() or Config.movement.flingAll then return end
+                shared.MenuSpawnPlayer("Class - D")
+            end)
+            spawnBusy = false
+            if not ok and not dead and token == generation then
+                farm.spawnError = tostring(err):sub(1, 250) .. "; Retry required"
+                farm.phase, farm.reason = "blocked", farm.spawnError
+            end
+        end)
+    end
+    public.Sync = function()
+        if not Config.extras.autoFarmXP then generation = generation + 1; stopFarm() end
+        if not Config.movement.flingAll or movementConflict() or Config.extras.autoFarmXP then stopAll(); all.phase = "off" end
+        if not Config.aim.knifeAura then restoreKnife(); knife.phase = "off" end
+    end
+    public.IsFlingAll = function() return flingAllActive end
+    public.Retry = function()
+        generation = generation + 1
+        stopFarm("Retry"); stopAll("Retry"); restoreKnife()
+    end
+    public.Text = function()
+        return "Knife: " .. knife.phase .. " | " .. knife.reason .. "\nXP: " .. farm.phase .. " | " .. tostring(farm.reason)
+            .. "\nFling all: " .. all.phase .. " | " .. all.reason
+    end
+    public.Report = function() print("[MikuRage2905] " .. public.Text()) end
+    local steps = {stepAll, stepFarm, stepKnife}
+    local lastNotify = 0
+    public.Step = function(now)
+        if dead or stopped then return end
+        for _, step in ipairs(steps) do
+            local ok, err = pcall(step, now)
+            if not ok then
+                Config.aim.knifeAura, Config.extras.autoFarmXP, Config.movement.flingAll = false, false, false
+                public.Sync()
+                knife.reason, farm.reason, all.reason = tostring(err):sub(1, 250), tostring(err):sub(1, 250), tostring(err):sub(1, 250)
+                warn("[MikuRage2905] " .. tostring(err)); break
+            end
+        end
+        if public.OnChange and now - lastNotify >= 0.5 then
+            lastNotify = now
+            pcall(public.OnChange, public.Text())
+        end
+    end
+    public.Stop = function()
+        if dead then return end
+        dead, generation = true, generation + 1
+        stopFarm("Unloaded"); stopAll("Unloaded"); restoreKnife(); cancelTeleport("Unloaded")
+        public.OnChange = nil
+    end
+    trackConn(UserInputService.WindowFocusReleased:Connect(function()
+        focused = false; generation = generation + 1
+        stopFarm("Focus lost"); stopAll("Focus lost"); restoreKnife()
+    end))
+    trackConn(UserInputService.WindowFocused:Connect(function() focused = true end))
+    trackConn(LP.CharacterRemoving:Connect(function()
+        generation = generation + 1
+        stopFarm("Character removing"); stopAll("Character removing"); restoreKnife(); cancelTeleport("Character removing")
+    end))
+    return public
+end)()
+-- @MIKU_RAGE_END@
+
 -- ---- background loops: auto reload / auto buy / auto hatch / interactions ----
 task.spawn(function()
     while not stopped do
@@ -13066,6 +13687,7 @@ end)
 local lastFlingV2Fix = 0
 local lastAutoHatch = 0
 local function heartbeatFeatures(now)
+    rage.Step(now)
     if config.fallReducer then
         local root = currentRoot()
         if root and root.Parent then
@@ -13167,6 +13789,7 @@ end))
 
 return {
     refreshCollision = refreshCollision,
+    rage = rage,
     heartbeatFeatures = heartbeatFeatures,
     clearScpEsp = clearScpEsp,
     updateScpEsp = updateScpEsp,
@@ -17780,6 +18403,10 @@ applyState = function()
     config.autoReload = state.autoReload and true or false
     config.raySpoof = state.raySpoof ~= false
     if wasWallbang ~= config.wallbang or wasRaySpoof ~= config.raySpoof then
+        queueLog("RAYDIAG", "settings changed: silent=" .. tostring(enabled) .. " wallbang=" .. tostring(config.wallbang)
+            .. " exact=" .. tostring(config.raySpoof) .. " revision=ray-diag-3", false)
+    end
+    if wasWallbang ~= config.wallbang or wasRaySpoof ~= config.raySpoof then
         aimMotion.clear()
         aimRayCache, aimRayReady, spoofRay, camRef = nil, false, nil, nil
         env.SCP_AIM_RAY, env.SCP_AIM_CAM = nil, nil
@@ -17888,8 +18515,9 @@ applyState = function()
     F.FlingV2.FlingRadius = config.flingRadius
     local wantFlingV2 = state.flingV2 and true or false
     if wantFlingV2 ~= F.FlingV2.Active then F.setFlingV2(wantFlingV2) end
+    F.rage.Sync()
     if state.fling and not F.isFlinging() then F.startFling()
-    elseif not state.fling and F.isFlinging() then F.unfling() end
+    elseif not state.fling and F.isFlinging() and not F.rage.IsFlingAll() then F.unfling() end
     config.fling = state.fling and true or false
     config.flingV2 = F.FlingV2.Active
     local wantFly = state.fly and true or false
@@ -17921,7 +18549,8 @@ applyState = function()
     config.autoHatch = state.autoHatch and true or false
     config.interactHack = state.interactHack and true or false
     config.interactPrompt = state.interactPrompt and true or false
-    if config.autoBuy and not wasAutoBuy then F.buyQueue.step(os.clock()) end
+    -- Apply disable/selection changes immediately, before a queued GUI call can run.
+    if config.autoBuy or wasAutoBuy then F.buyQueue.step(os.clock()) end
     F.refreshCollision()
     -- spoof stays armed whenever the humanoid spoof option is on
     walkSpoofOn = config.spoof
@@ -18012,6 +18641,12 @@ end
 local function aimRewriteFireServer(payload, muzzle, hitPart, payloadIndex, argCount)
     gunPayloads += 1
     if not enabled or not aimRayReady or config.raySpoof == false then return nil end
+    if config.wallbang == true then
+        -- Controller 2906 sends the projectile's launch aim endpoint, NOT its
+        -- impact surface. Ray mode must preserve every request form/argument,
+        -- including timeout requests without hitPart. Do not guess a pairing.
+        return nil
+    end
     local target = currentTarget
     local plan = aimRayCache
     if not target or not plan or not plan.valid or not plan.clear or not plan.part
@@ -18033,12 +18668,13 @@ local function aimRewriteFireServer(payload, muzzle, hitPart, payloadIndex, argC
     return out, plan.part
 end
 env.SCP_AIM_REWRITE = aimRewriteFireServer
-add("AIM", "silent aim ready: aim ray redirect + FireServer payload rewrite via existing wrapper (no camera snap)", true)
+add("AIM", "silent aim ready: ray-preview-5; projectile gate independent of native camera preview; wallbang payload unchanged", true)
 
 --==============================================================
 -- render loop: target preview + indicator + NPC cache
 --==============================================================
 local function flushPendingLogs()
+    wallbang.diagnostic(false)
     if #pendingLogs == 0 then return end
     local q = pendingLogs
     pendingLogs = {}
@@ -18082,8 +18718,8 @@ api.config = config
 
 function api.teleport(x, y, z)
     if type(x) ~= "number" or type(y) ~= "number" or type(z) ~= "number" then return false end
-    F.advancedTeleport(x, y, z)
-    return true
+    if Config.movement.flingAll or Config.extras.autoFarmXP then return false end
+    return F.advancedTeleport(x, y, z) ~= nil
 end
 
 function api.fly(on)
@@ -18339,6 +18975,8 @@ function api.stats()
 end
 
 function api.report()
+    wallbang.diagnostic(true)
+    flushPendingLogs()
     local out = {}
     out[#out + 1] = string.format("=== SCP HEAD SILENT AIM REPORT v%s ===", VERSION)
     out[#out + 1] = string.format("time=%.3f place=%s user=%s",
@@ -18356,6 +18994,9 @@ function api.report()
         tostring(config.wallbang), tostring(config.raySpoof), tostring(env.SCP_WALLBANG_NAMECALL == true),
         tostring(wallbang.original ~= nil), wallbang.redirects, tostring(wallbang.snapshot ~= nil),
         tostring(wallbang.focused), tostring(wallbang.installError))
+    out[#out + 1] = "wallbangMethod=ray-only payloadRewrite=" .. (config.wallbang and "off (wallbang)" or "ordinary silent aim")
+    out[#out + 1] = string.format("wallbangRevision=standalone-parity-2 namecallOnly=true rays=%d nativeHits=%d cameraRays=%d held=%d",
+        wallbang.rays, wallbang.nativeHits, wallbang.cameraRays, wallbang.heldCount)
     out[#out + 1] = string.format("selection players=%d rejectedList=%d rejectedSameTeam=%d deadOrMissing=%d manual=%d hitboxFovDistanceOrWall=%d candidates=%d",
         aimSelectionStats.players or 0, aimSelectionStats.teamList or 0, aimSelectionStats.sameTeam or 0,
         aimSelectionStats.dead or 0, aimSelectionStats.manual or 0, aimSelectionStats.hitbox or 0, aimSelectionStats.candidates or 0)
@@ -18392,6 +19033,7 @@ end
 function api.stop()
     if stopped then return end
     stopped = true
+    F.rage.Stop()
     aimRuntime.stop()
     aimMotion.clear()
     wallbang.stop()
@@ -19193,6 +19835,8 @@ local function engineApply()
     local a, m, e, wx, se, wp, ex, cs, hd =
         Config.aim, Config.movement, Config.esp, Config.worldExtra,
         Config.scpEsp, Config.weapon, Config.extras, Config.cosmetics, Config.hud
+    diag.fireRate.SetFireOption("fireWithoutAiming", a.fireWithoutAiming == true)
+    diag.fireRate.SetFireOption("sprintFiring", a.sprintFiring == true)
     -- aim
     st.silent = a.silent == true
     st.fovPx = a.fovPx
@@ -30271,7 +30915,7 @@ local function buildMenu()
         aimToggle("Show FOV ring", "aim_showfov", "showFov")
         aimToggle("Wall check", "aim_wallcheck", "wallCheck")
         aimToggle("Shoot through walls", "aim_wallbang", "wallbang")
-        secAim:Label({Text = "Shoot through walls requires Silent aim + exact aim.\nOverrides Wall check only while enabled; server validation is unchanged."})
+        secAim:Label({Text = "Shoot through walls: namecall-only / standalone-parity-2.\nNo network payload rewrite. Requires Silent aim + exact aim."})
         aimToggle("Team check", "aim_teamcheck", "teamCheck")
         addTeamPicker(secAim, Config.aim, "targetTeams", "aim_targetteams")
         aimToggle("Include NPCs", "aim_npcs", "includeNPCs")
@@ -30316,10 +30960,15 @@ local function buildMenu()
         end})
         secRate:Button({Name = "Retry weapon binding", Callback = function() fireRate.Retry() end})
         secRate:Button({Name = "Print firerate report", Callback = function() fireRate.Report() end})
-        secRate:Label({Text = "1x = OFF. Above 1x binds the held gun automatically, including after respawn.\nRequested is capped per gun using captured client rate conditions. Effective TBS multiplier is shown above, not guaranteed RPM. Native game checks are unchanged.\nSCP: Roleplay build 2905 only. Table writes do not prove firing/server acceptance; kicks remain possible.\nUnload any standalone SCPWeaponLab2905 first."})
+        secRate:Label({Text = "1x = OFF. Above 1x binds the held gun automatically, including after respawn.\nRequested is capped per gun using captured client rate conditions. Effective TBS multiplier is shown above, not guaranteed RPM. Native game checks are unchanged.\nSCP: Roleplay build 2906 trial; Controller compatibility unverified. Table writes do not prove firing/server acceptance; kicks remain possible.\nUnload any standalone SCPWeaponLab2905 first."})
         -- @MIKU_FIRERATE_UI_END@
 
         local secWeapons = tabAim:Section({ Name = "Weapon extras", Side = "Right" })
+        secWeapons:Toggle({Name = "Shooting without aiming", Flag = "aim_hipfire", Value = Config.aim.fireWithoutAiming,
+            Callback = function(v) Config.aim.fireWithoutAiming = v; engineApply() end})
+        secWeapons:Toggle({Name = "Shoot while sprinting", Flag = "aim_sprintfire", Value = Config.aim.sprintFiring,
+            Callback = function(v) Config.aim.sprintFiring = v; engineApply() end})
+        secWeapons:Label({Text = "Hipfire / sprint fire also work at 1x firerate. Fresh left click required.\nRelease on focus loss; ammo and reload checks remain."})
         secWeapons:Toggle({
             Name = "No spread (shotgun)", Flag = "aim_nospread", Value = Config.aim.noSpread,
             Callback = function(v) diag.weaponExtras.SetSpread(v) end,
@@ -30329,7 +30978,29 @@ local function buildMenu()
             Value = Config.aim.fastReloadMult,
             Callback = function(v) diag.weaponExtras.SetReload(v) end,
         })
-        secWeapons:Label({Text = "Build 2905 only. 1x reload = OFF; changes apply to new reloads.\nNo spread: shotgun only. Other weapons' fast reload is unverified.\nDisabling leaves forwarding hooks; an active reload timer is not restored."})
+        secWeapons:Label({Text = "Build 2906 trial; existing build-2905 Controller checks unchanged. 1x reload = OFF; changes apply to new reloads.\nNo spread: shotgun only. Other weapons' fast reload is unverified.\nDisabling leaves forwarding hooks; an active reload timer is not restored."})
+
+        local secKnife = tabAim:Section({Name = "Knife Kill Aura", Side = "Left"})
+        for _, setting in ipairs({
+            {"Knife Kill Aura", "aim_knifeaura", "knifeAura"},
+            {"Knife team check", "aim_knifeteam", "knifeTeamCheck"},
+            {"Knife wall check", "aim_knifewall", "knifeWallCheck"},
+            {"Auto equip Knife", "aim_knifeequip", "knifeAutoEquip"},
+            {"Face knife target", "aim_knifeface", "knifeFaceTarget"},
+        }) do
+            local key = setting[3]
+            secKnife:Toggle({Name = setting[1], Flag = setting[2], Value = Config.aim[key],
+                Callback = function(v) Config.aim[key] = v; engineApply() end})
+        end
+        secKnife:Slider({Name = "Knife radius", Flag = "aim_kniferadius", Min = 1, Max = 12, Precise = 1, Unit = " studs",
+            Value = Config.aim.knifeRadius, Callback = function(v) Config.aim.knifeRadius = v end})
+        secKnife:Slider({Name = "Knife interval", Flag = "aim_knifeinterval", Min = 0.2, Max = 2, Precise = 2, Unit = " s",
+            Value = Config.aim.knifeInterval, Callback = function(v) Config.aim.knifeInterval = v end})
+        secKnife:Label({Text = "Uses target teams above; no camera FOV requirement. Native Knife activation only.\nRadius / interval are local settings, not confirmed server reach / cooldown. Damage unverified."})
+        if ENGINE.F.rage then
+            secKnife:Button({Name = "Print rage / farm report", Callback = ENGINE.F.rage.Report})
+            secKnife:Button({Name = "Retry farm / fling pass", Callback = ENGINE.F.rage.Retry})
+        end
 
         local secAim2 = tabAim:Section({ Name = "Hit chances", Side = "Right" })
         secAim2:Slider({
@@ -30361,7 +31032,7 @@ local function buildMenu()
             Callback = function() pcall(ENGINE.api.report) end,
         })
         secAim2:Label({
-            Text = "Silent aim redirects the gun's aim ray and rewrites its FireServer payload to the target part/point.\nCamera never moves; FOV ring + target marker are drawn on screen.",
+            Text = "Silent aim redirects the gun's aim ray. Shoot through walls keeps network payload unchanged; ordinary silent aim keeps its payload rewrite.\nCamera never moves; FOV ring + target marker are drawn on screen.",
         })
     end
 
@@ -30422,6 +31093,11 @@ local function buildMenu()
             Name = "Fling V2 (body impulse)", Flag = "mv_flingv2", Value = Config.movement.flingV2,
             Callback = function(v) Config.movement.flingV2 = v; engineApply() end,
         })
+        secMove2:Toggle({Name = "Fling All Players", Flag = "mv_flingall", Value = Config.movement.flingAll,
+            Callback = function(v) Config.movement.flingAll = v; engineApply() end})
+        secMove2:Toggle({Name = "Repeat fling passes", Flag = "mv_flingallloop", Value = Config.movement.flingAllLoop,
+            Callback = function(v) Config.movement.flingAllLoop = v end})
+        secMove2:Label({Text = "Fling All: experimental assembly-velocity mode, no legacy BodyAngularVelocity.\nOne bounded pass; returns to starting point. Disable competing movement modes.\nNOT verified against anticheat: high angular velocity and position changes may still kick/ban.\nNo anticheat callbacks or reporting are disabled; server physics acceptance is unknown."})
         secMove2:Slider({
             Name = "Fling power", Flag = "mv_flingpower", Min = 100, Max = 600, Precise = 0,
             Value = Config.movement.flingPower,
@@ -30476,6 +31152,16 @@ local function buildMenu()
                 if t then ENGINE.api.teleport(t[2], t[3], t[4]) end
             end,
         })
+        local secFarm = tabMove:Section({Name = "Class D Auto Farm XP", Side = "Right"})
+        secFarm:Toggle({Name = "Auto Farm XP (Class D)", Flag = "ex_autofarmxp", Value = Config.extras.autoFarmXP,
+            Callback = function(v) Config.extras.autoFarmXP = v; engineApply() end})
+        secFarm:Label({Text = "Start as Class - D. Uses the existing Helipad route: down to Y=-80, across, then up.\nWaits for Escaped, then requests Class - D using native menu helpers. No instant teleport.\nDisable Fly / Fling / Spinbot. XP award and respawn acceptance need live validation."})
+        if ENGINE.F.rage then
+            local rageStatus = secFarm:Label({Text = ENGINE.F.rage.Text()})
+            ENGINE.F.rage.OnChange = function(text) rageStatus:SetText(text) end
+            secFarm:Button({Name = "Print farm status", Callback = ENGINE.F.rage.Report})
+            secFarm:Button({Name = "Retry blocked farm", Callback = ENGINE.F.rage.Retry})
+        end
     end
 
     --================ ESP tab (SCP.txt engine) ================
@@ -30588,7 +31274,11 @@ local function buildMenu()
         secRp:Button({Name = "Print auto buy status", Callback = function()
             if ENGINE.F.buyQueue then print("[Auto buy] " .. ENGINE.F.buyQueue.status()) end
         end})
-        secRp:Label({Text = "ixa GUI path: Utility > Jerry/Alex > Content > item > Purchase (or its action button).\nGuns + Vest start together only with an open nearby shop (12 studs max, or a smaller prompt range).\nOpen via the shop prompt after loading. Print auto buy status shows API, cards and exact blockers."})
+        if ENGINE.F.buyQueue then
+            local abStatus = secRp:Label({Text = ENGINE.F.buyQueue.summary()})
+            ENGINE.F.buyQueue.OnChange = function(text) abStatus:SetText(text) end
+        end
+        secRp:Label({Text = "Open Jerry/Alex normally and stay within its prompt range (12 studs maximum).\nSelected guns + Vest are queued ONE AT A TIME, at least 0.55s apart, including observed manual clicks.\n3 attempts per item; closing/reopening or replacing cards does not reset retries.\nOnly inventory/armor confirms ownership. Use Reset purchase retries to retry explicitly."})
         local secArmor = tabExtra:Section({Name = "Custom armor skins", Side = "Right"})
         secArmor:Toggle({Name = "Custom armor skin", Flag = "ex_armorskinon", Value = Config.extras.armorSkinOn,
             Callback = function(v) Config.extras.armorSkinOn = v; engineApply() end})
