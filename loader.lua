@@ -1,6 +1,6 @@
 -- Byster Hub · cinematic startup loader. Standalone LocalScript for StarterPlayerScripts.
 -- One loader for RoChess!, DOORS, SCP: Roleplay, Violence District,
--- Hypershot, Forsaken, Bee Swarm Simulator, Evade, Fisch and Infectious Smile: every bound game is gated
+-- Hypershot, Forsaken, Bee Swarm Simulator, Evade, Fisch, Infectious Smile and Ohio: every bound game is gated
 -- by its places list (and by universe ID for secondary places), DOORS is allowed
 -- only outside listed games (no Place ID binding), and any other unbound script
 -- can add its own places list here.
@@ -111,6 +111,24 @@ end
 -- https://games.roblox.com/v1/games?universeIds=2157872230
 -- https://develop.roblox.com/v1/universes/2157872230/places?limit=100
 local entries = {
+    {
+        key = "ohio",
+        name = "Ohio",
+        title = "Ohio",
+        publisher = "DevvGames",
+        universeId = 2820580801,
+        places = {
+            {id = 7239319209, name = "Ohio"},
+        },
+        iconName = "OhioIcon",
+        scriptUrl = "https://raw.githubusercontent.com/pro19e77ebh/1231/refs/heads/main/ohio.lua",
+        chunkName = "@BysterOhio",
+        assistant = "Ohio assistant",
+        openText = "Ohio is open",
+        startingText = "Starting the Ohio helper…",
+        accent = "48D9CB",
+        accent2 = "73A7FF",
+    },
     {
         key = "infectioussmile",
         name = "Infectious Smile",
@@ -396,12 +414,12 @@ local unsupported = {
     key = "hub",
     name = "Byster Hub",
     title = "Byster Hub",
-    publisher = "RoChess! · DOORS · SCP: Roleplay · Violence District · Hypershot · Forsaken · Bee Swarm Simulator · Evade · Fisch · Infectious Smile",
+    publisher = "RoChess! · DOORS · SCP: Roleplay · Violence District · Hypershot · Forsaken · Bee Swarm Simulator · Evade · Fisch · Infectious Smile · Ohio",
     universeId = 0,
     places = {},
     iconName = "LoaderIcon",
     chunkName = "@BysterHub",
-    assistant = "RoChess! · DOORS · SCP · Violence · Hypershot · Forsaken · Bee Swarm Simulator · Evade · Fisch · Infectious Smile loader",
+    assistant = "RoChess! · DOORS · SCP · Violence · Hypershot · Forsaken · Bee Swarm Simulator · Evade · Fisch · Infectious Smile · Ohio loader",
     openText = "Unsupported place",
     startingText = "Starting the script…",
     accent = "FF9CBD",
